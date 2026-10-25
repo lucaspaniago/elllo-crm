@@ -48,6 +48,9 @@ const CHAMADORES: Record<string, string> = {
     "o 403 org_suspended vira false em `responder`/`enviaArquivo` (atender.ts): no envio do menu, tratado:false sem estado gravado e o despacho segue para o gate, que nega a org parada; no meio do menu, cai para a fila e grava 'concluído', que vence em 24 h — nada é retentado",
   "lib/ouvidoria/whatsapp.ts":
     "envio best-effort do fluxo: o 403 org_suspended (e qualquer falha de envio) vira log e o fluxo segue — sem fila, sem retentativa e sem desfecho gravado; a manifestação só nasce na confirmação",
+  // Fork elllo.
+  "lib/escalacao/sondagem-de-sentimento.ts":
+    "o handler do clima já pula a org parada; na corrida, o envio recusado limpa a chave, devolve o silêncio e segue para a passagem — nada gravado que sobreviva",
 };
 
 const PORTA = "app/api/v1/messages/_handler.ts";
