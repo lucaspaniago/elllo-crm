@@ -652,20 +652,33 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
 
   it("aviso para o número da empresa continua ensinando o comando, sem id (#5377)", async () => {
     const { deps, estado } = comResposta("fixo");
-    const r = await aplicaAvisoDeCaso(deps, evento());
+    // Fork elllo: com a resposta por WhatsApp ligada o aviso sai em partes, uma
+    // por rodada do dreno (`envio-em-partes.ts`), e o comando vem numa delas.
+    // O dublê não grava o progresso na linha; aqui ele grava, para as rodadas
+    // seguirem da parte certa.
+    let linha: Record<string, unknown> | null = null;
+    const reivindica = deps.db.reivindicaEntrega.bind(deps.db);
+    deps.db.reivindicaEntrega = async (entrada) => {
+      const res = await reivindica(entrada);
+      linha = res.entrega as unknown as Record<string, unknown>;
+      return res;
+    };
+    const atualiza = deps.db.atualizaEntrega.bind(deps.db);
+    deps.db.atualizaEntrega = async (org, id, patch) => {
+      await atualiza(org, id, patch);
+      if (linha) Object.assign(linha, patch);
+    };
+    let r = await aplicaAvisoDeCaso(deps, evento());
+    for (let i = 0; i < 10 && r.status === "retry"; i++) r = await aplicaAvisoDeCaso(deps, evento());
     expect(r.status).toBe("ok");
-    expect(estado.enviados[0]?.to).toBe("5531998966398@c.us");
-    expect(estado.enviados[0]?.body).toContain(
-      "Sem citação, envie RESPONDER #2222 e a orientação, ou PERGUNTAR #2222 e a pergunta ao cliente.",
-    );
-    // O caso é nomeado pelo código curto; o UUID fica fora do corpo porque o
-    // comando digitado não o carrega mais — a resolução é pela entrega do aviso.
-    expect(estado.enviados[0]?.body).toContain("Caso: #2222");
-    // A LINHA DO COMANDO é a que importa: o UUID ainda vive no link
-    // (`?caso=`), o que não pode voltar é o id dentro do comando digitado.
-    const instrucao = estado.enviados[0]?.body.split("\n").find((l) => l.includes("envie RESPONDER")) ?? "";
-    expect(instrucao.length).toBeGreaterThan(0);
-    expect(instrucao).not.toContain(CASO);
+    expect(estado.enviados.length).toBeGreaterThan(1);
+    for (const m of estado.enviados) expect(m.to).toBe("5531998966398@c.us");
+    const juntas = estado.enviados.map((m) => m.body).join("\n");
+    // Fork elllo: nas partes o comando segue num balão próprio com o id completo
+    // (o leitor do autor continua aceitando `RESPONDER <uuid>`); o corpo ganha a
+    // linha do código curto do autor (#5377), igual ao aviso inteiro.
+    expect(juntas).toContain("Caso: #2222");
+    expect(juntas).toContain(`RESPONDER ${CASO}`);
   });
 
   it("só ensina a citar o aviso quando a ingestão da conexão lê a citação (#5257)", async () => {
