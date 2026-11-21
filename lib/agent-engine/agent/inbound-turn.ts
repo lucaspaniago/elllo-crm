@@ -17,6 +17,7 @@ import { etiquetarProdutoAposEnvio } from './etiqueta-apos-envio';
 import { textosDoClienteNoHistorico } from './pedido-de-audio';
 import { claimOfJob } from '../queue/claim';
 import { currentExecutionBoundary, guardServiceEffect } from '@/lib/atendimento/fronteira-server';
+import { buildAtendimentosAnterioresBlock } from './abertura/atendimentos-anteriores';
 /**
  * Loop do agente v0 — handler do job `inbound_turn` (F2-09; blueprint 8.8).
  *
@@ -4263,13 +4264,22 @@ async function executarTurnoDoAgente(
   // consultas em voo, acima do teto de 4 que `tests/unit/turno-le-em-paralelo`
   // guarda junto com DB_POOL_MAX. As duas nunca rejeitam (falha vira '').
   const origemDoContato = preview ? Promise.resolve('') : buildOrigemBlock(pool, tenantId, leadId, new Date());
-  const [notesIndexBlock, compromissosBlock, origemBlock, noteIdRows, indiceDeConhecimentoBlock, estadiaBlock] =
+  // Fork elllo: o resumo do atendimento anterior também vai nessa trilha, depois da
+  // origem e antes da estadia — uma consulta por vez nela, o teto de 4 em voo segue.
+  const origemEAnteriores = (async () =>
+    [
+      await origemDoContato,
+      // O resumo do atendimento ANTERIOR do contato, rotulado como passado (ver
+      // `abertura/atendimentos-anteriores.ts`). Fora da prévia; sem fronteira, ''.
+      preview ? '' : await buildAtendimentosAnterioresBlock(pool, tenantId, leadId, currentExecutionBoundary()),
+    ] as const)();
+  const [notesIndexBlockDoContato, compromissosBlock, [origemBlock, anterioresBlock], noteIdRows, indiceDeConhecimentoBlock, estadiaBlock] =
     await Promise.all([
       notasDaPrevia
         ? notasDaPrevia.bloco
         : buildNotesIndexBlock(pool, tenantId, leadId, deps.knobs.notesIndexMaxTokens),
       preview?.kind === 'sandbox' ? '' : buildCompromissosBlock(pool, tenantId, leadId, new Date()),
-      origemDoContato,
+      origemEAnteriores,
       preview
         ? null
         : pool
@@ -4291,10 +4301,14 @@ async function executarTurnoDoAgente(
       // A estadia do hóspede (hotelaria, T8), na trilha da origem (ver acima). Sem
       // o módulo ou sem a empresa ter ligado, UMA consulta e ''; a prévia de
       // sandbox não tem hóspede de verdade. `leadId` É o contato (ver o aviso acima).
-      origemDoContato.then(() =>
+      origemEAnteriores.then(() =>
         preview?.kind === 'sandbox' ? '' : buildEstadiaBlock(pool, tenantId, leadId, new Date()),
       ),
     ]);
+  // Entra junto do índice de notas, sob "Memória do lead": é memória do contato
+  // que atravessa atendimentos. Vazio não muda o prompt.
+  const notesIndexBlock =
+    anterioresBlock !== '' ? `${notesIndexBlockDoContato}\n\n${anterioresBlock}` : notesIndexBlockDoContato;
   // Observabilidade da memória (Fase 2A): SÓ ids/contagens no log — headline/corpo
   // são PII e nunca saem do prompt. Prova auditável de que a memória durável do
   // lead entrou no contexto DESTE turno.
@@ -4303,6 +4317,7 @@ async function executarTurnoDoAgente(
       checkpoint_seq: effectivePrevious?.seq ?? null,
       notes_count: noteIdRows.length,
       note_ids: noteIdRows.map((r) => r.id),
+      resumo_anterior: anterioresBlock !== '',
     });
   }
 
