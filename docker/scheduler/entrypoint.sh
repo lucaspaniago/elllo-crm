@@ -168,7 +168,6 @@ CRONS="
 # relatório do dia local. Se a instalação estava parada na hora, sai na primeira
 # rodada depois. A linha única por organização e dia segura a repetição.
 */15 * * * *|90|api/v1/cron/relatorio-operacao-diario
-*/10 * * * *|90|api/v1/cron/apanhado-do-dono
 # A DATA DO FUNIL (#989). Mesma cadência e mesmo motivo do aniversário: de hora
 # em hora, e quem decide o momento é o relógio de parede de CADA organização —
 # a rodada só age naquela que marca a hora da varredura. Minuto diferente do
@@ -213,6 +212,9 @@ CRONS="
 # regra. Não instalado, a rota sai na primeira linha; sem regra ativa do
 # gatilho, não lê reserva nenhuma. Minuto 41, fora das outras varreduras.
 41 * * * *|120|api/v1/cron/hotelaria-data-da-estadia
+# Fork elllo (9004): o apanhado das 7h ao dono. No FIM da lista, para não mover as
+# linhas que a documentação do autor cita por número (data-retention, media-retention).
+*/10 * * * *|90|api/v1/cron/apanhado-do-dono
 "
 
 # CRONTAB_PATH é ponto de injeção do teste (tests/shell/scheduler-entrypoint.test.sh).
