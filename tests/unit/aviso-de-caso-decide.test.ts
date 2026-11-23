@@ -201,6 +201,28 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// Fork elllo: com a resposta por WhatsApp ligada, o aviso sai em PARTES, uma por rodada
+// do dreno (`montarPartesDoAvisoDeCaso`). Roda as rodadas até o fim e devolve a última.
+// O banco falso deste arquivo não guarda o que `atualizaEntrega` grava; aqui ele passa a
+// guardar (como o banco de verdade), para a rodada seguinte ver `partes_enviadas`.
+async function ateOFim(deps: Parameters<typeof aplicaAvisoDeCaso>[0], ev: Parameters<typeof aplicaAvisoDeCaso>[1]) {
+  let entrega: Record<string, unknown> | null = null;
+  const reivindica = deps.db.reivindicaEntrega.bind(deps.db);
+  const atualiza = deps.db.atualizaEntrega.bind(deps.db);
+  deps.db.reivindicaEntrega = async (x) => {
+    const r = await reivindica(x);
+    entrega ??= (r.entrega as unknown as Record<string, unknown>) ?? null;
+    return { ...r, entrega: entrega as never };
+  };
+  deps.db.atualizaEntrega = async (org, id, patch) => {
+    await atualiza(org, id, patch);
+    if (entrega) entrega = { ...entrega, ...(patch as Record<string, unknown>) };
+  };
+  let r = await aplicaAvisoDeCaso(deps, ev);
+  for (let i = 0; r.status === "retry" && i < 12; i++) r = await aplicaAvisoDeCaso(deps, ev);
+  return r;
+}
+
 describe("aviso ao suporte — nenhum desfecho é `error`", () => {
   it("evento de outro tipo sai `skipped`", async () => {
     const { deps } = monta();
@@ -750,7 +772,7 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
       expect(estado.enviados[0]?.body).toContain("Responder aqui não chega ao cliente");
     });
 
-    it("sem responsável com número, recua ao número da empresa e ensina o comando sem id (#5377)", async () => {
+    it("sem responsável com número, recua ao número da empresa e ensina o comando (fork: em partes, com o id)", async () => {
       const { deps, estado, reivindicadas } = comRetorno("responsavel");
       deps.db.carregaMundoDoAviso = async () => ({
         conversa: { assigned_to_user_id: null, assignee_kind: null },
@@ -758,38 +780,26 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
         contato: null,
         whatsapps: new Map(),
       });
-      expect((await aplicaAvisoDeCaso(deps, retorno())).status).toBe("ok");
+      expect((await ateOFim(deps, retorno())).status).toBe("ok");
       expect(estado.enviados[0]?.to).toBe("5531998966398@c.us");
-      // #5377: o corpo não carrega mais o UUID. O caso continua respondível —
-      // quem responde é o destinatário e o caso é o do último aviso entregue a
-      // ele, então a IDENTIFICAÇÃO mudou de lugar: está na entrega, não no texto.
-      expect(estado.enviados[0]?.body).toContain(
-        "Sem citação, envie RESPONDER #2222 e a orientação, ou PERGUNTAR #2222 e a pergunta ao cliente.",
-      );
-      expect(estado.enviados[0]?.body).toContain("Caso: #2222");
-      // A LINHA DO COMANDO é a que importa: o UUID ainda vive no link
-      // (`?caso=`), o que não pode voltar é o id dentro do comando digitado.
-      const instrucao = estado.enviados[0]?.body.split("\n").find((l) => l.includes("envie RESPONDER")) ?? "";
-      expect(instrucao.length).toBeGreaterThan(0);
-      expect(instrucao).not.toContain(CASO);
+      // Fork elllo: em partes, o comando segue com o id completo e o ciclo
+      // (`RESPONDER <id> ATUALIZACAO <evento>`, que o leitor do autor ainda aceita);
+      // o corpo ganha a linha do código curto (#5377), como o aviso inteiro.
+      const juntas = estado.enviados.map((e) => e.body).join("\n");
+      expect(juntas).toContain("Caso: #2222");
+      expect(juntas).toContain(`RESPONDER ${CASO} ATUALIZACAO ${RESPOSTA}`);
       // A entrega nasce com o id do evento do ciclo: é dela que
       // `comandoPeloCodigoDoAviso` lê o `update_event_id` que a RPC exige.
       expect(reivindicadas).toMatchObject([{ caseEventId: RESPOSTA }]);
     });
 
-    it("no modo fixo vai ao número da empresa com o comando sem id (#5377)", async () => {
+    it("no modo fixo vai ao número da empresa com o comando preso à resposta", async () => {
       const { deps, estado, reivindicadas } = comRetorno("fixo");
-      expect((await aplicaAvisoDeCaso(deps, retorno())).status).toBe("ok");
+      expect((await ateOFim(deps, retorno())).status).toBe("ok");
       expect(estado.enviados[0]?.to).toBe("5531998966398@c.us");
-      expect(estado.enviados[0]?.body).toContain(
-        "Sem citação, envie RESPONDER #2222 e a orientação, ou PERGUNTAR #2222 e a pergunta ao cliente.",
-      );
-      expect(estado.enviados[0]?.body).toContain("Caso: #2222");
-      // A LINHA DO COMANDO é a que importa: o UUID ainda vive no link
-      // (`?caso=`), o que não pode voltar é o id dentro do comando digitado.
-      const instrucao = estado.enviados[0]?.body.split("\n").find((l) => l.includes("envie RESPONDER")) ?? "";
-      expect(instrucao.length).toBeGreaterThan(0);
-      expect(instrucao).not.toContain(CASO);
+      const juntas = estado.enviados.map((e) => e.body).join("\n");
+      expect(juntas).toContain("Caso: #2222");
+      expect(juntas).toContain(`PERGUNTAR ${CASO} ATUALIZACAO ${RESPOSTA}`);
       expect(reivindicadas).toMatchObject([{ caseEventId: RESPOSTA }]);
     });
 
