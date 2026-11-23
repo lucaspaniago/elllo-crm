@@ -196,7 +196,7 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
   "send_message": { tokens: 422, motivo: "Medição do merge (#4129 + Spec 25 R4): `material_id` e a descrição do anexo da empresa entram no envio nativo ANTES da `imagem_url`, cujo bloco já estava na main — 422 é o peso real dos dois, não a soma dos dois tetos" },
   "update_lead_state": { tokens: 240, motivo: BASE },
   "schedule_followup": { tokens: 200, motivo: BASE },
-  "save_lead_note": { tokens: 229, motivo: BASE },
+  "save_lead_note": { tokens: 427, motivo: "+198 do dossiê do contato (fork elllo, 9005): a categoria com o significado de cada uma e a regra de não guardar o que a pessoa contou de terceiros" },
   "get_lead_note": { tokens: 99, motivo: BASE },
   "search_knowledge": { tokens: 131, motivo: BASE },
   // #4133: nasceu com o modo `leitura_direta` (índice no contexto + leitura do
@@ -283,7 +283,8 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
 // não somado à mão.
 // +41 do `phone_whatsapp` em `crm_start_conversation_and_send` (DES-1950). MEDIDO neste
 // head sobre a main de 2026-11-26 (`b2b5d4c0d`, que tinha 47945): 47986 = 47945 + 41.
-const TETO_TOTAL = 47986;
+// Fork elllo: +198 do `save_lead_note` com o dossiê do contato (9005).
+const TETO_TOTAL = 48184;
 
 const VARIANTE = "schedule_followup (com negócio)";
 
