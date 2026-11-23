@@ -221,7 +221,7 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
   "send_message": { tokens: 454, motivo: "Medição do merge (#4129 + Spec 25 R4): `material_id` e a descrição do anexo da empresa entram no envio nativo ANTES da `imagem_url`, cujo bloco já estava na main — 422 é o peso real dos dois, não a soma dos dois tetos; +32 do campo `citando` (#4880, ponto 2), MEDIDO pelo próprio teste: o modelo precisa do rótulo no esquema, e a descrição foi encurtada ao mínimo que ainda diz de onde ele vem e o que acontece sem ele" },
   "update_lead_state": { tokens: 240, motivo: BASE },
   "schedule_followup": { tokens: 200, motivo: BASE },
-  "save_lead_note": { tokens: 229, motivo: BASE },
+  "save_lead_note": { tokens: 427, motivo: "+198 do dossiê do contato (fork elllo, 9005): a categoria com o significado de cada uma e a regra de não guardar o que a pessoa contou de terceiros" },
   "get_lead_note": { tokens: 99, motivo: BASE },
   "search_knowledge": { tokens: 131, motivo: BASE },
   // #4133: nasceu com o modo `leitura_direta` (índice no contexto + leitura do
@@ -380,7 +380,9 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
 // Feegow (#4783): 55772 no catálogo combinado, medidos pelo teste após o merge da main 322bdb10f2.
 // +18 de `vencidos` em `crm_get_pipeline_forecast`. MEDIDO pelo próprio teste nesta árvore: 55790.
 // +18 de `incluir_fluxos` em `crm_list_stages` (#6436). MEDIDO pelo próprio teste nesta árvore: 55808.
-const TETO_TOTAL = 55808;
+// Fork elllo: +198 do `save_lead_note` com o dossiê do contato (9005).
+// Rebase sobre a v1.156.0 (teto do autor 55808): 55808 + (50043 - 49845) = 56006.
+const TETO_TOTAL = 56006;
 
 const VARIANTE = "schedule_followup (com negócio)";
 
