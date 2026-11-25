@@ -217,7 +217,7 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
   "ler_documento": { tokens: 142, motivo: "ferramenta nova do modo leitura_direta (#4133), medida na criação (2026-11-06)" },
   "request_human_handoff": { tokens: 510, motivo: BASE },
   "read_skill_reference": { tokens: 154, motivo: BASE },
-  "open_human_case": { tokens: 384, motivo: BASE },
+  "open_human_case": { tokens: 664, motivo: "+280 do aviso natural ao dono (fork elllo): o campo opcional aviso_ao_dono (texto com o emoji por tipo e a pergunta de decisão, a ação proposta e o compromisso que a Helô do Hermes põe na agenda)" },
   "provide_case_update": { tokens: 102, motivo: BASE },
   "send_template": { tokens: 227, motivo: BASE },
   "schedule_followup (com negócio)": { tokens: 314, motivo: BASE },
@@ -319,8 +319,10 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
 // +228 e +362 das DUAS ferramentas de "mensagens do aparelho a ignorar" (`crm_get_`/`crm_set_ignored_device_messages`),
 // só de administrador. MEDIDO pelo próprio teste sobre a main de 2026-12-02 (`9de46c2c91`, que tinha 48818),
 // não somado à mão: 49408 = 48818 + 228 + 362.
-// Fork elllo: +198 do `save_lead_note` com o dossiê do contato (9005).
-const TETO_TOTAL = 49606;
+// Fork elllo: +198 do `save_lead_note` com o dossiê do contato (9005) e +280 do
+// `aviso_ao_dono` em `open_human_case` (aviso natural): 47986 + 478 = 48464.
+// Rebase sobre a v1.133.0 (teto do autor 49408): 49408 + (48464 - 47986) = 49886.
+const TETO_TOTAL = 49886;
 
 const VARIANTE = "schedule_followup (com negócio)";
 
