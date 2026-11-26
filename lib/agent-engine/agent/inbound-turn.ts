@@ -183,7 +183,7 @@ import {
 import { consultarAntesDeResponder } from './consulta-obrigatoria';
 import { buildOrigemBlock } from './abertura/origem-do-contato';
 import { buildEstadiaBlock } from './estadia-do-contato';
-import { buildRecadosAbertosBlock } from './abertura/recados-abertos';
+import { buildRecadosAbertosBlock, sondarEMissaoLigado } from './abertura/recados-abertos';
 import { agendaNoFechamento } from './abertura/agenda-no-fechamento';
 import { applyScheduleFollowup, type FollowupWindowKnobs } from './schedule-followup';
 import { podeExporScheduleFollowup } from '@/lib/followup/callback-policy';
@@ -324,6 +324,7 @@ import {
 import { criarEfeitoDasEscrituras } from '@/lib/ai/runtime/efeito-das-escritas';
 import { lerAgendaDaRevisao, type EvidenciaDeAgendamento } from '@/lib/ai/runtime/recibos-de-agendamento';
 import { ferramentasDeRegistroDoAgente } from '../guardrails/registro-sem-efeito';
+import { horariosCitados } from '../guardrails/horario-da-agenda';
 import { isStatusSendable } from '../../channels/meta/template-binding';
 import { capabilitiesOf } from '@/lib/channels/capabilities';
 import { renderTemplateBody } from '@/lib/channels/meta/render-template';
@@ -2437,6 +2438,12 @@ export interface AgentTurnInput {
   conversationId: string;
   /** Id da mensagem que criou o job inbound; não é usado por follow-ups. */
   inboundMessageId?: string;
+  /**
+   * Fork elllo (voz2): a nota do dono no caso CONCLUÍDO, na volta do caso (só com a org em
+   * SONDAR_E_MISSAO_ORGS). Os dias e horários dela contam como do contato no gate de horário,
+   * e a promessa que só a repete passa no semântico — ver `guardrails/voz-da-helo.ts`.
+   */
+  decisaoDoDono?: string;
   /**
    * A apresentação do catálogo retomada no início do job foi vetada por um gate
    * de envio: o turno segue pelo modelo, sem a ferramenta, e as mensagens dela
@@ -4735,6 +4742,24 @@ async function executarTurnoDoAgente(
     ativo: agentConfig !== null && temFerramentaDeAgenda(agentConfig.toolIds),
     log: runLog,
   });
+  // Fork elllo (voz2): a voz da Helô (forma das travas) e a decisão do dono na volta do caso.
+  // Por cima da foto do autor (`agendaDoTurno.paraOEnvio()`): os horários que a decisão do
+  // dono cita contam como do contato, e a saída na voz da Helô vai marcada para a trava.
+  const vozDaHelo = sondarEMissaoLigado(tenantId);
+  const decisaoDoDono = vozDaHelo && input.decisaoDoDono ? input.decisaoDoDono : undefined;
+  const horariosDaAgenda = (): NonNullable<GateContext['horariosDaAgenda']> => {
+    const foto = agendaDoTurno.paraOEnvio();
+    return {
+      ...foto,
+      doContato: [
+        ...foto.doContato,
+        ...(decisaoDoDono === undefined
+          ? []
+          : horariosCitados(decisaoDoDono, new Date(), foto.fuso).map((c) => new Date(c.instante).toISOString())),
+      ],
+      ...(vozDaHelo ? { saidaNaVozDaHelo: true } : {}),
+    };
+  };
   // ── O PREDICADO ÚNICO DO EFEITO (#3333) ────────────────────────────────────────────────
   //
   // Uma instância por turno. A ponte das tools MCP (`buildMcpTurnTools` → `pickToolsFromMcp`
@@ -4787,7 +4812,7 @@ async function executarTurnoDoAgente(
       ferramentas: agentConfig === null ? [] : ferramentasDeAgendaDoAgente(agentConfig.toolIds),
       toolCalledThisTurn: agendaDoTurno.foiChamada(),
     },
-    horariosDaAgenda: (await agendaDoTurno.compromissosLidos, agendaDoTurno.paraOEnvio()),
+    horariosDaAgenda: (await agendaDoTurno.compromissosLidos, horariosDaAgenda()),
     // #3333 — o gate lê o predicado único do efeito no momento do envio (as tools do
     // modelo rodam em passos anteriores do MESMO loop, então o coletor já está certo).
     // `registroDoTurno()` devolve o MESMO `efeitosDoTurno` que a ponte alimenta.
@@ -5914,6 +5939,8 @@ async function executarTurnoDoAgente(
             // Fork elllo (9005): fica armada também no re-run do fail-safe (que só desarma o
             // vocabulário interno) — ver `notaDoLucasGate`.
             ...(trechosDoLucas !== undefined ? { trechosDoLucas } : {}),
+            ...(vozDaHelo ? { vozDaHelo: true } : {}),
+            ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
             followup: {
               disponivel: rawTools.schedule_followup !== undefined,
               agendadoNesteTurno: estadoDoTurno.followupAgendadoNesteTurno,
@@ -7406,7 +7433,9 @@ async function executarTurnoDoAgente(
                 ferramentas: previewContext.agenda?.ferramentas ?? [],
                 toolCalledThisTurn: agendaDoTurno.foiChamada(),
               },
-              horariosDaAgenda: agendaDoTurno.paraOEnvio(),
+              horariosDaAgenda: horariosDaAgenda(),
+              ...(vozDaHelo ? { vozDaHelo: true } : {}),
+              ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
               // Síncrono: sem a leitura das enviadas fora da janela — o Testar pode mostrar
               // um veto que a produção resolveria com elas.
               lastroComercial: lastroDoTurno(),
@@ -8736,6 +8765,7 @@ export async function runAgentPreview(
         tracoDoTurno: { coletor, desfecho },
         channelSessionId: preview.channelId ?? '',
         conversationId: preview.context.context.conversation_id ?? '',
+        ...(preview.decisaoDoDono !== undefined ? { decisaoDoDono: preview.decisaoDoDono } : {}),
         buildOpening: ({
           previous,
           leadState,
