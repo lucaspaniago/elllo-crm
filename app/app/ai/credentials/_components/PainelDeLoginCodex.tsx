@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 
 import {
   conectarLoginCodex,
@@ -11,6 +11,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useT } from "@/hooks/i18n/useT";
+// Fork elllo (pkce1): o verifier de cada link mostrado fica no navegador.
+import {
+  esquecerVerifierDoLink,
+  guardarVerifierDoLink,
+  stateDoLink,
+  stateDoRetornoColado,
+  storageDoNavegador,
+  verifierGuardado,
+} from "@/lib/ai/credenciais/verifier-do-link";
 import { irAoDesafioDeMfa } from "@/lib/auth/ir-ao-desafio-de-mfa";
 import {
   MENSAGEM_DA_RECUSA_DE_ESCRITA,
@@ -59,12 +68,21 @@ export function PainelDeLoginCodex({
   const [conectouAgora, setConectouAgora] = useState(false);
   const [pendente, startTransition] = useTransition();
 
+  // Fork elllo (pkce1): cada renderização no servidor traz um par PKCE novo.
+  // Guardamos o verifier deste link pelo `state` dele: se o navegador recarregar
+  // a tela (o Safari do iPhone faz isso ao voltar da aba anônima), o endereço
+  // colado ainda acha o verifier do link que de fato foi aberto.
+  useEffect(() => {
+    const state = stateDoLink(url);
+    if (state) guardarVerifierDoLink(storageDoNavegador(), state, codeVerifier, Date.now());
+  }, [url, codeVerifier]);
+
   /** As falhas que as actions devolvem — na voz de quem opera a VPS. */
   const NOSSAS_MENSAGENS: Record<string, string> = {
     invalid_input:
       "O código colado não tem cara de código. Cole o endereço inteiro que o navegador mostrou.",
     troca_recusada:
-      "A OpenAI recusou o código. Ele é de uso único: gere o link de novo e cole o código novo.",
+      "A OpenAI recusou o código. Ele vale uma vez só e só com o link que o gerou: recarregue esta página para ter um link novo, abra esse link, entre na conta e cole o endereço novo aqui, nesta mesma aba.",
     plano_nao_autorizado:
       "Esta conta não concedeu os escopos necessários para usar modelos pela assinatura. Gere um link novo, autorize o acesso e conecte novamente.",
     identidade_invalida:
@@ -93,9 +111,15 @@ export function PainelDeLoginCodex({
   function conectar() {
     setErro(null);
     const limpo = codigo.trim();
+    // Fork elllo (pkce1): o verifier do link cujo `state` veio no endereço
+    // colado; sem entrada guardada (ou sem storage), o da prop, como antes.
+    const storage = storageDoNavegador();
+    const stateColado = stateDoRetornoColado(limpo);
+    const guardado = stateColado ? verifierGuardado(storage, stateColado, Date.now()) : null;
     startTransition(async () => {
-      const r = await conectarLoginCodex({ codigo: limpo, codeVerifier });
+      const r = await conectarLoginCodex({ codigo: limpo, codeVerifier: guardado ?? codeVerifier });
       if (r.ok) {
+        if (stateColado) esquecerVerifierDoLink(storage, stateColado, Date.now());
         setConectouAgora(true);
         setCodigo("");
         return;

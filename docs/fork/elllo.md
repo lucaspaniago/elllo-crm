@@ -440,6 +440,24 @@ Hermes (D0–D3); aqui a ficha é `lead_notes`.
 - **No rebase:** a pasta `lib/acervo/`, a rota, a porta em `operacao.ts`, `e("acervo")` em `areas.ts`, as ações
   `acervo.previewed`/`acervo.recorded` em `lib/audit/actions.ts`, a variável em `env.ts`/`.env.example`.
 
+### O — o verifier do link da assinatura do ChatGPT sobrevive à recarga da tela (28/11/2026)
+
+- **O defeito:** a tela IA › Credenciais cria um par PKCE novo a cada renderização no servidor. No iPhone, voltar da
+  aba anônima (onde se entra na conta do ChatGPT) recarrega a tela: o painel mandava o verifier do par novo com o
+  `code` do par antigo, a OpenAI recusava (`troca_recusada`) e a segunda tentativa achava o nonce queimado
+  (`estado_invalido`). Aconteceu três vezes seguidas num iPhone.
+- **A correção, só no cliente** (`lib/ai/credenciais/verifier-do-link.ts`): o painel guarda no `localStorage`
+  (`siwc:verifier-por-state:v1`) o mapa `state -> {verifier, expira}` de cada link mostrado, por 15 minutos (o `state`
+  vale 10), no máximo 10 entradas, e limpa as vencidas. Ao colar, o `state` do endereço acha o verifier guardado; sem
+  entrada, vale o da prop, como antes. Conectou, a entrada sai. Todo acesso ao storage tem try/catch: aba privada ou
+  storage bloqueado caem no comportamento antigo. Sem migration e sem mudar o formato do `state`.
+- **Segurança:** o verifier já ia no HTML; o `state` é assinado com empresa e pessoa e o nonce é de uso único.
+- **Texto:** `troca_recusada` agora diz para recarregar a página, abrir o link novo e colar o endereço na mesma aba
+  (es em `lib/i18n/dicionario.ts`, tr em `lib/i18n/traducoes/tr.json`).
+- **Teste que quebra:** `tests/unit/credentials-painel-login-codex-verifier.test.tsx`.
+- **No rebase:** o arquivo novo; em `PainelDeLoginCodex.tsx`, o import, o `useEffect` e as linhas de `conectar`
+  marcadas "Fork elllo (pkce1)", e a frase de `troca_recusada` nos dois dicionários.
+
 ## Migrations do fork (faixa 9xxx)
 
 | Arquivo | O quê |
