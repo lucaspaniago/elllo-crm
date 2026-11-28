@@ -454,9 +454,25 @@ Hermes (D0–D3); aqui a ficha é `lead_notes`.
 - **Segurança:** o verifier já ia no HTML; o `state` é assinado com empresa e pessoa e o nonce é de uso único.
 - **Texto:** `troca_recusada` agora diz para recarregar a página, abrir o link novo e colar o endereço na mesma aba
   (es em `lib/i18n/dicionario.ts`, tr em `lib/i18n/traducoes/tr.json`).
-- **Teste que quebra:** `tests/unit/credentials-painel-login-codex-verifier.test.tsx`.
+- **O porquê no log** (28/11/2026, depois de o iPhone recusar de novo): o `ErroDeToken` guarda a `fala` da OpenAI
+  (`error`, `error_description` cortado em 300, e num 200 incompleto só os NOMES dos campos). O catch da troca em
+  `conectarLoginCodex` registra `console.warn("[login-codex] ...")` com motivo, status, a fala, o tamanho do
+  verifier, `verifier_do_storage` e `entrada_no_storage` (`usada`/`vencida`/`ausente`/`sem_storage`/`sem_state`, que
+  o painel manda), `segundos_desde_o_link` (pelo prazo do `state`) e o `client_id` (público). Nada de code, verifier,
+  state nem token. Sem os escopos do plano, outro aviso lista os escopos concedidos.
+- **`sem_refresh`:** 200 com `access_token` e sem `refresh_token` (a doc da OpenAI diz que o refresh só vem com
+  `offline_access` concedido) deixa de cair em `troca_recusada` e ganha texto próprio.
+- **Conferido na doc da OpenAI** (`developers.openai.com/siwc/token-sharing-open-source/sign-in.md`, 28/11/2026): a
+  autorização nova vai com `client_id=dynamic_agent_client`; a troca usa o `oaiapp_...` que volta no retorno, o mesmo
+  `redirect_uri` e o mesmo `resource`, e só `client_id`, `code`, `code_verifier`, `redirect_uri`, `resource` (sem
+  `ext_agent_host_id`). O código já faz assim. **Dúvida:** depois de um `invalid_grant`, a doc manda reautorizar com
+  o client_id emitido, mas a tela volta a `dynamic_agent_client` enquanto nada foi gravado.
+- **Teste que quebra:** `tests/unit/credentials-painel-login-codex-verifier.test.tsx` e
+  `tests/unit/login-codex-log-da-troca.test.ts`.
 - **No rebase:** o arquivo novo; em `PainelDeLoginCodex.tsx`, o import, o `useEffect` e as linhas de `conectar`
-  marcadas "Fork elllo (pkce1)", e a frase de `troca_recusada` nos dois dicionários.
+  marcadas "Fork elllo (pkce1)", e as frases de `troca_recusada`/`sem_refresh` nos dicionários; em
+  `pkce-da-assinatura.ts`, `FalaDoProvedor`/`falaDoProvedor` e o 4º parâmetro do `ErroDeToken`; em
+  `conectarLoginCodex.ts`, os campos opcionais do schema, `segundosDesdeOLink` e os dois `console.warn`.
 
 ## Migrations do fork (faixa 9xxx)
 

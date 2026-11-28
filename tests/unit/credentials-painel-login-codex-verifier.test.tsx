@@ -21,6 +21,7 @@ import {
   MAXIMO_DE_ENTRADAS,
   VALIDADE_DO_VERIFIER_MS,
   guardarVerifierDoLink,
+  procurarVerifier,
   stateDoLink,
   stateDoRetornoColado,
   verifierGuardado,
@@ -63,6 +64,15 @@ async function colarEConectar(texto: string) {
   return (conectar.mock.calls.at(-1)![0] as { codeVerifier: string }).codeVerifier;
 }
 
+/** O que o painel contou ao servidor sobre a origem do verifier (vai ao log). */
+function origemMandada() {
+  const { verifierDoStorage, entradaNoStorage } = conectar.mock.calls.at(-1)![0] as {
+    verifierDoStorage?: boolean;
+    entradaNoStorage?: string;
+  };
+  return { verifierDoStorage, entradaNoStorage };
+}
+
 function mapaGuardado(): Record<string, { verifier: string; expira: number }> {
   return JSON.parse(localStorage.getItem(CHAVE_DOS_VERIFIERS) ?? "{}");
 }
@@ -85,6 +95,7 @@ describe("o painel guarda o verifier de cada link pelo state", () => {
     mostrar("state-B", VERIFIER_B);
 
     expect(await colarEConectar(coladoDo("state-A"))).toBe(VERIFIER_A);
+    expect(origemMandada()).toEqual({ verifierDoStorage: true, entradaNoStorage: "usada" });
   });
 
   it("o endereço do link atual segue usando o verifier atual", async () => {
@@ -105,6 +116,7 @@ describe("o painel guarda o verifier de cada link pelo state", () => {
     mostrar("state-B", VERIFIER_B);
 
     expect(await colarEConectar(coladoDo("state-A"))).toBe(VERIFIER_B);
+    expect(origemMandada()).toEqual({ verifierDoStorage: false, entradaNoStorage: "sem_storage" });
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -134,6 +146,7 @@ describe("o painel guarda o verifier de cada link pelo state", () => {
     mostrar("state-B", VERIFIER_B);
 
     expect(await colarEConectar(coladoDo("state-A"))).toBe(VERIFIER_B);
+    expect(origemMandada()).toEqual({ verifierDoStorage: false, entradaNoStorage: "ausente" });
     // E a vencida foi limpa quando o link novo foi guardado.
     expect(Object.keys(mapaGuardado())).toEqual(["state-B"]);
   });
@@ -177,6 +190,14 @@ describe("a leitura do state e o mapa no navegador", () => {
     expect(Object.keys(mapaGuardado())).toHaveLength(MAXIMO_DE_ENTRADAS);
     expect(verifierGuardado(localStorage, `s${MAXIMO_DE_ENTRADAS + 4}`, t0 + 20)).toBe(`v${MAXIMO_DE_ENTRADAS + 4}`);
     expect(verifierGuardado(localStorage, "s0", t0 + 20)).toBeNull();
+  });
+
+  it("a procura diz o que achou: usada, vencida, ausente ou sem storage", () => {
+    guardarVerifierDoLink(localStorage, "s", "v", 0);
+    expect(procurarVerifier(localStorage, "s", 1)).toEqual({ verifier: "v", situacao: "usada" });
+    expect(procurarVerifier(localStorage, "s", VALIDADE_DO_VERIFIER_MS)).toEqual({ verifier: null, situacao: "vencida" });
+    expect(procurarVerifier(localStorage, "outro", 1)).toEqual({ verifier: null, situacao: "ausente" });
+    expect(procurarVerifier(null, "s", 1)).toEqual({ verifier: null, situacao: "sem_storage" });
   });
 
   it("lixo no storage não quebra: lê nada e grava por cima", () => {
