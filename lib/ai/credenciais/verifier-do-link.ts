@@ -128,20 +128,36 @@ export function guardarVerifierDoLink(
   }
 }
 
+/**
+ * O que a procura achou — vai ao log do servidor (só a situação, nunca o
+ * verifier), para saber se a reserva da prop foi usada e por quê.
+ */
+export type SituacaoDoVerifier = "usada" | "vencida" | "ausente" | "sem_storage";
+
+/** Procura o verifier deste `state` e diz o que achou. */
+export function procurarVerifier(
+  storage: StorageDoVerifier | null,
+  state: string,
+  agora: number,
+): { verifier: string | null; situacao: SituacaoDoVerifier } {
+  if (!storage) return { verifier: null, situacao: "sem_storage" };
+  try {
+    const achada = lerEntradas(storage).find(([s]) => s === state)?.[1];
+    if (!achada) return { verifier: null, situacao: "ausente" };
+    if (achada.expira <= agora) return { verifier: null, situacao: "vencida" };
+    return { verifier: achada.verifier, situacao: "usada" };
+  } catch {
+    return { verifier: null, situacao: "sem_storage" };
+  }
+}
+
 /** O verifier guardado para este `state`, se ainda não venceu. */
 export function verifierGuardado(
   storage: StorageDoVerifier | null,
   state: string,
   agora: number,
 ): string | null {
-  if (!storage) return null;
-  try {
-    const achada = lerEntradas(storage).find(([s]) => s === state)?.[1];
-    if (!achada || achada.expira <= agora) return null;
-    return achada.verifier;
-  } catch {
-    return null;
-  }
+  return procurarVerifier(storage, state, agora).verifier;
 }
 
 /** Apaga a entrada deste `state` (e as vencidas), depois de conectar. */
