@@ -15,10 +15,10 @@ import { useT } from "@/hooks/i18n/useT";
 import {
   esquecerVerifierDoLink,
   guardarVerifierDoLink,
+  procurarVerifier,
   stateDoLink,
   stateDoRetornoColado,
   storageDoNavegador,
-  verifierGuardado,
 } from "@/lib/ai/credenciais/verifier-do-link";
 import { irAoDesafioDeMfa } from "@/lib/auth/ir-ao-desafio-de-mfa";
 import {
@@ -83,6 +83,8 @@ export function PainelDeLoginCodex({
       "O código colado não tem cara de código. Cole o endereço inteiro que o navegador mostrou.",
     troca_recusada:
       "A OpenAI recusou o código. Ele vale uma vez só e só com o link que o gerou: recarregue esta página para ter um link novo, abra esse link, entre na conta e cole o endereço novo aqui, nesta mesma aba.",
+    sem_refresh:
+      "A OpenAI aceitou o login, mas não liberou o acesso contínuo da conta (veio sem o refresh token). Confira se entrou com a conta que tem a assinatura paga do ChatGPT e se autorizou todos os acessos pedidos. Depois recarregue esta página, abra o link novo e cole o endereço novo aqui, nesta mesma aba.",
     plano_nao_autorizado:
       "Esta conta não concedeu os escopos necessários para usar modelos pela assinatura. Gere um link novo, autorize o acesso e conecte novamente.",
     identidade_invalida:
@@ -115,9 +117,15 @@ export function PainelDeLoginCodex({
     // colado; sem entrada guardada (ou sem storage), o da prop, como antes.
     const storage = storageDoNavegador();
     const stateColado = stateDoRetornoColado(limpo);
-    const guardado = stateColado ? verifierGuardado(storage, stateColado, Date.now()) : null;
+    const procura = stateColado ? procurarVerifier(storage, stateColado, Date.now()) : null;
+    const guardado = procura?.verifier ?? null;
     startTransition(async () => {
-      const r = await conectarLoginCodex({ codigo: limpo, codeVerifier: guardado ?? codeVerifier });
+      const r = await conectarLoginCodex({
+        codigo: limpo,
+        codeVerifier: guardado ?? codeVerifier,
+        verifierDoStorage: guardado !== null,
+        entradaNoStorage: procura?.situacao ?? "sem_state",
+      });
       if (r.ok) {
         if (stateColado) esquecerVerifierDoLink(storage, stateColado, Date.now());
         setConectouAgora(true);

@@ -16,10 +16,11 @@ import { lerOuCriarHostIdSiwc } from "@/lib/ai/credenciais/host-siwc";
 import {
   CLIENTE_DINAMICO_SIWC,
   ENDPOINT_DE_JWKS,
+  ErroDeToken,
   lerRetornoColado,
   trocarCodigoPorTokens,
 } from "@/lib/ai/pontos/pkce-da-assinatura";
-import { verificarEstado } from "@/lib/agenda/google/estado";
+import { VALIDADE_DO_ESTADO_MS, verificarEstado } from "@/lib/agenda/google/estado";
 import { audit } from "@/lib/audit";
 import { podeAdministrarEmpresa } from "@/lib/auth/pode-administrar-empresa";
 import { loadAuthUser, mfaEmDivida, resolveActiveOrg } from "@/lib/auth/server";
@@ -59,6 +60,9 @@ import { createAdminClient } from "@/lib/supabase/admin";
 const entradaSchema = z.object({
   codigo: z.string().min(1).max(4096),
   codeVerifier: z.string().min(43).max(128),
+  // Fork elllo (pkce1): só para o log — o verifier veio do storage do navegador?
+  verifierDoStorage: z.boolean().optional(),
+  entradaNoStorage: z.enum(["usada", "vencida", "ausente", "sem_storage", "sem_state"]).optional(),
 });
 
 export type ConectarLoginCodexResult = { ok: true } | { ok: false; error: string };
@@ -117,6 +121,10 @@ export async function conectarLoginCodex(
   });
   if (erroDoNonce) return { ok: false, error: erroDoNonce.code === "23505" ? "estado_invalido" : "banco" };
 
+  // Fork elllo (pkce1): segundos entre a emissão do link e a troca (o `state`
+  // vence `VALIDADE_DO_ESTADO_MS` depois de emitido) — só para o log.
+  const segundosDesdeOLink = Math.round((Date.now() - (estado.expiraEmMs - VALIDADE_DO_ESTADO_MS)) / 1000);
+
   let tokens: Awaited<ReturnType<typeof trocarCodigoPorTokens>>;
   try {
     tokens = await trocarCodigoPorTokens({
@@ -124,16 +132,56 @@ export async function conectarLoginCodex(
       codeVerifier: parsed.data.codeVerifier,
       clientId,
     });
-  } catch {
+  } catch (erro) {
     // Sem detalhe na resposta: o corpo do provedor pode carregar material da
     // credencial, e a tela só precisa saber que a troca não deu.
+    //
+    // Fork elllo (pkce1): o log do servidor diz o PORQUÊ, sem segredo nenhum:
+    // nada de code, verifier, state nem token — só o que a OpenAI respondeu
+    // (`error`/`error_description`, ou os NOMES dos campos de um 200
+    // incompleto), o tamanho do verifier, de onde ele veio e o client_id
+    // (público). Um 200 sem `refresh_token` vira erro próprio (`sem_refresh`).
+    const fala = erro instanceof ErroDeToken ? erro.fala : {};
+    console.warn(
+      "[login-codex] a troca do código foi recusada",
+      JSON.stringify({
+        organizationId: activeOrg.orgId,
+        motivo: erro instanceof ErroDeToken ? erro.motivo : "excecao",
+        status: erro instanceof ErroDeToken ? erro.status : null,
+        ...(erro instanceof ErroDeToken && erro.motivo === "rede" ? { rede: erro.message.slice(0, 200) } : {}),
+        ...(erro instanceof ErroDeToken ? {} : { excecao: erro instanceof Error ? erro.name : typeof erro }),
+        error: fala.error ?? null,
+        error_description: fala.errorDescription ?? null,
+        sem_access_token: fala.semAccess ?? null,
+        sem_refresh_token: fala.semRefresh ?? null,
+        campos_recebidos: fala.camposRecebidos ?? null,
+        tamanho_do_verifier: parsed.data.codeVerifier.length,
+        verifier_do_storage: parsed.data.verifierDoStorage ?? null,
+        entrada_no_storage: parsed.data.entradaNoStorage ?? null,
+        segundos_desde_o_link: segundosDesdeOLink,
+        client_id: clientId,
+        client_id_da_autorizacao: clientIdEsperado,
+      }),
+    );
+    if (fala.semRefresh) return { ok: false, error: "sem_refresh" };
     return { ok: false, error: "troca_recusada" };
   }
 
-  if (!tokens.id_token || !tokens.scopes?.includes("chatgpt.tokens.use.direct")) {
-    return { ok: false, error: "plano_nao_autorizado" };
-  }
-  if (!tokens.scopes.includes("resource.invoke")) {
+  if (
+    !tokens.id_token ||
+    !tokens.scopes?.includes("chatgpt.tokens.use.direct") ||
+    !tokens.scopes.includes("resource.invoke")
+  ) {
+    // Fork elllo (pkce1): os escopos concedidos são nomes públicos, sem segredo.
+    console.warn(
+      "[login-codex] a troca deu certo, mas sem os escopos do plano",
+      JSON.stringify({
+        organizationId: activeOrg.orgId,
+        tem_id_token: Boolean(tokens.id_token),
+        escopos: tokens.scopes ?? null,
+        client_id: clientId,
+      }),
+    );
     return { ok: false, error: "plano_nao_autorizado" };
   }
 
