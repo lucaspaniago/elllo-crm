@@ -47,7 +47,7 @@ type Entrada = { verifier: string; expira: number };
 type Entradas = Array<[string, Entrada]>;
 
 /** O `localStorage` do navegador, ou `null` quando não existe ou está bloqueado. */
-export function storageDoNavegador(): StorageDoVerifier | null {
+export function storageDoNavegador(): Storage | null {
   try {
     if (typeof window === "undefined") return null;
     return window.localStorage ?? null;
