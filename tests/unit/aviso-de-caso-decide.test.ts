@@ -35,6 +35,7 @@ import {
 } from "@/lib/escalacao/aviso-ao-suporte";
 import type { EventRow } from "@/lib/event-log/dispatcher";
 import { ingestaoLeCitacaoDoAviso } from "@/lib/channels/capabilities";
+import { montarAvisoDeCaso } from "@/lib/escalacao/texto-do-aviso";
 
 const AGORA = new Date("2026-09-18T02:30:00.000Z"); // 23h30 em São Paulo: fora da janela
 const ORG = "11111111-1111-4111-8111-111111111111";
@@ -713,11 +714,35 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
 
   it("só ensina a citar o aviso quando a ingestão da conexão lê a citação (#5257)", async () => {
     const linha = "Ou cite esta mensagem";
-    for (const [leCitacao, ensina] of [[true, true], [false, false], [undefined, false]] as const) {
+    // Fork elllo: com a resposta por WhatsApp ligada o aviso sai em PARTES, e as
+    // partes ficam como antes do #5257 — sem a frase de citar, com ou sem
+    // `leCitacao` (a citação da 1ª parte continua aceita pela ingestão; mostrar a
+    // frase nas partes é decisão do dono). A frase do autor vale no aviso INTEIRO
+    // (`montarAvisoDeCaso`), conferida logo abaixo.
+    for (const leCitacao of [true, false, undefined] as const) {
       const { deps, estado } = comResposta("fixo");
       estado.canal = { ...estado.canal, leCitacao };
-      await aplicaAvisoDeCaso(deps, evento());
-      expect(estado.enviados[0]?.body.includes(linha), `leCitacao=${String(leCitacao)}`).toBe(ensina);
+      const r = await ateOFim(deps, evento());
+      expect(r.status).toBe("ok");
+      expect(estado.enviados.length, `leCitacao=${String(leCitacao)}`).toBeGreaterThan(1);
+      expect(estado.enviados.some((m) => m.body.includes(linha)), `leCitacao=${String(leCitacao)}`).toBe(false);
+    }
+    const base: Parameters<typeof montarAvisoDeCaso>[0] = {
+      marca: "Marca",
+      idioma: "pt-BR",
+      kind: "approval",
+      source: "agent",
+      title: "Assunto",
+      summary: null,
+      blocker: null,
+      caseId: CASO,
+      nomeDoCliente: null,
+      link: "https://exemplo/caso",
+      respostaWhatsappHabilitada: true,
+    };
+    for (const [citacaoHabilitada, ensina] of [[true, true], [false, false], [undefined, false]] as const) {
+      expect(montarAvisoDeCaso({ ...base, citacaoHabilitada }).includes(linha),
+        `citacaoHabilitada=${String(citacaoHabilitada)}`).toBe(ensina);
     }
     // A régua da conexão: hoje só a ingestão por QR repassa a citação.
     expect(ingestaoLeCitacaoDoAviso("waha")).toBe(true);
