@@ -340,6 +340,8 @@ export const NUNCA_FAZ: Readonly<Record<string, string>> = {
   factual_claim: "Afirmar fato que o material consultado não tem",
   case_promise: "Prometer atendimento humano sem abrir chamado",
   internal_vocabulary: "Falar a nossa língua com o seu cliente",
+  // Fork elllo (9005): a cerca do dossiê do contato, na mesma ordem da cadeia.
+  nota_do_lucas: "Contar ao contato o que a equipe anotou só para a IA",
   clinical_claim: "Fazer afirmação clínica",
   commercial_restriction: "Negociar valores no lugar da equipe",
   agenda_stall: "Prometer checar a agenda sem checar de verdade",
