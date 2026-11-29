@@ -13,12 +13,15 @@ import { Label } from "@/components/ui/label";
 import { useT } from "@/hooks/i18n/useT";
 // Fork elllo (pkce1): o verifier de cada link mostrado fica no navegador.
 import {
+  esquecerLinkDeReautorizacao,
   esquecerVerifierDoLink,
+  guardarLinkDeReautorizacao,
   guardarVerifierDoLink,
+  lerLinkDeReautorizacao,
+  procurarVerifier,
   stateDoLink,
   stateDoRetornoColado,
   storageDoNavegador,
-  verifierGuardado,
 } from "@/lib/ai/credenciais/verifier-do-link";
 import { irAoDesafioDeMfa } from "@/lib/auth/ir-ao-desafio-de-mfa";
 import {
@@ -52,6 +55,7 @@ export function PainelDeLoginCodex({
   conectado,
   validada,
   siwcAutorizado,
+  empresaId = "",
 }: {
   url: string;
   codeVerifier: string;
@@ -61,28 +65,45 @@ export function PainelDeLoginCodex({
   validada: boolean;
   /** A credencial salva autoriza os scopes SIWC para usar a assinatura. */
   siwcAutorizado: boolean;
+  /** Fork elllo (pkce2): a empresa ativa, para o link de reautorização guardado ser só dela. */
+  empresaId?: string;
 }) {
   const t = useT();
   const [codigo, setCodigo] = useState("");
   const [erro, setErro] = useState<string | null>(null);
   const [conectouAgora, setConectouAgora] = useState(false);
   const [pendente, startTransition] = useTransition();
+  const [aviso, setAviso] = useState<string | null>(null);
+  // Fork elllo (pkce2): o link mostrado. Começa com o da página e troca pelo
+  // link de reautorização (client_id emitido) depois de um `invalid_grant`.
+  const [link, setLink] = useState({ url, codeVerifier });
 
   // Fork elllo (pkce1): cada renderização no servidor traz um par PKCE novo.
   // Guardamos o verifier deste link pelo `state` dele: se o navegador recarregar
   // a tela (o Safari do iPhone faz isso ao voltar da aba anônima), o endereço
   // colado ainda acha o verifier do link que de fato foi aberto.
   useEffect(() => {
+    const storage = storageDoNavegador();
+    const agora = Date.now();
     const state = stateDoLink(url);
-    if (state) guardarVerifierDoLink(storageDoNavegador(), state, codeVerifier, Date.now());
-  }, [url, codeVerifier]);
+    if (state) guardarVerifierDoLink(storage, state, codeVerifier, agora);
+    // Fork elllo (pkce2): um link de reautorização desta empresa, ainda válido,
+    // vence o link de primeiro cadastro da página recarregada.
+    // O localStorage só existe no navegador: ler aqui, depois da hidratação.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setLink(lerLinkDeReautorizacao(storage, empresaId, agora) ?? { url, codeVerifier });
+  }, [url, codeVerifier, empresaId]);
 
   /** As falhas que as actions devolvem — na voz de quem opera a VPS. */
   const NOSSAS_MENSAGENS: Record<string, string> = {
     invalid_input:
       "O código colado não tem cara de código. Cole o endereço inteiro que o navegador mostrou.",
+    refazer_com_cliente_emitido:
+      "A OpenAI pediu uma confirmação a mais. O link de acesso acima mudou: abra o link novo, entre na mesma conta e cole aqui o endereço novo em que o navegador parar.",
     troca_recusada:
       "A OpenAI recusou o código. Ele vale uma vez só e só com o link que o gerou: recarregue esta página para ter um link novo, abra esse link, entre na conta e cole o endereço novo aqui, nesta mesma aba.",
+    sem_refresh:
+      "A OpenAI aceitou o login, mas não liberou o acesso contínuo da conta (veio sem o refresh token). Confira se entrou com a conta que tem a assinatura paga do ChatGPT e se autorizou todos os acessos pedidos. Depois recarregue esta página, abra o link novo e cole o endereço novo aqui, nesta mesma aba.",
     plano_nao_autorizado:
       "Esta conta não concedeu os escopos necessários para usar modelos pela assinatura. Gere um link novo, autorize o acesso e conecte novamente.",
     identidade_invalida:
@@ -110,21 +131,41 @@ export function PainelDeLoginCodex({
 
   function conectar() {
     setErro(null);
+    setAviso(null);
     const limpo = codigo.trim();
     // Fork elllo (pkce1): o verifier do link cujo `state` veio no endereço
     // colado; sem entrada guardada (ou sem storage), o da prop, como antes.
     const storage = storageDoNavegador();
     const stateColado = stateDoRetornoColado(limpo);
-    const guardado = stateColado ? verifierGuardado(storage, stateColado, Date.now()) : null;
+    const procura = stateColado ? procurarVerifier(storage, stateColado, Date.now()) : null;
+    const guardado = procura?.verifier ?? null;
     startTransition(async () => {
-      const r = await conectarLoginCodex({ codigo: limpo, codeVerifier: guardado ?? codeVerifier });
+      const r = await conectarLoginCodex({
+        codigo: limpo,
+        codeVerifier: guardado ?? link.codeVerifier,
+        verifierDoStorage: guardado !== null,
+        entradaNoStorage: procura?.situacao ?? "sem_state",
+      });
       if (r.ok) {
         if (stateColado) esquecerVerifierDoLink(storage, stateColado, Date.now());
+        esquecerLinkDeReautorizacao(storage);
         setConectouAgora(true);
         setCodigo("");
         return;
       }
       if (r.error === "mfa_required") return irAoDesafioDeMfa();
+      // Fork elllo (pkce2): o link novo, com o client_id emitido, entra no
+      // lugar do antigo; o verifier dele vai para o mapa e o link fica guardado.
+      if (!r.ok && r.novoLink) {
+        const agora = Date.now();
+        const state = stateDoLink(r.novoLink.url);
+        if (state) guardarVerifierDoLink(storage, state, r.novoLink.codeVerifier, agora);
+        guardarLinkDeReautorizacao(storage, empresaId, r.novoLink.url, agora);
+        setLink(r.novoLink);
+        setCodigo("");
+        setAviso(t(NOSSAS_MENSAGENS.refazer_com_cliente_emitido!));
+        return;
+      }
       setErro(
         t(
           ehRecusaDeEscrita(r.error)
@@ -165,7 +206,7 @@ export function PainelDeLoginCodex({
           <Label htmlFor="codex-link" className="text-base">
             {t("Link de acesso")}
           </Label>
-          <Input id="codex-link" readOnly value={url} onFocus={(e) => e.currentTarget.select()} />
+          <Input id="codex-link" readOnly value={link.url} onFocus={(e) => e.currentTarget.select()} />
         </div>
 
         <div className="flex items-end gap-3">
@@ -241,6 +282,11 @@ export function PainelDeLoginCodex({
             {t(
               "Login guardado com cifra nesta empresa. O agente pode usar a assinatura dentro dos limites dela; se houver falha elegível e uma reserva configurada, usa a chave de API desta organização.",
             )}
+          </p>
+        )}
+        {aviso && (
+          <p className="text-sm font-medium" role="status" data-testid="aviso-link-novo">
+            {aviso}
           </p>
         )}
         {erro && (

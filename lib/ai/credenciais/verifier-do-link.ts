@@ -47,7 +47,7 @@ type Entrada = { verifier: string; expira: number };
 type Entradas = Array<[string, Entrada]>;
 
 /** O `localStorage` do navegador, ou `null` quando não existe ou está bloqueado. */
-export function storageDoNavegador(): StorageDoVerifier | null {
+export function storageDoNavegador(): Storage | null {
   try {
     if (typeof window === "undefined") return null;
     return window.localStorage ?? null;
@@ -128,20 +128,36 @@ export function guardarVerifierDoLink(
   }
 }
 
+/**
+ * O que a procura achou — vai ao log do servidor (só a situação, nunca o
+ * verifier), para saber se a reserva da prop foi usada e por quê.
+ */
+export type SituacaoDoVerifier = "usada" | "vencida" | "ausente" | "sem_storage";
+
+/** Procura o verifier deste `state` e diz o que achou. */
+export function procurarVerifier(
+  storage: StorageDoVerifier | null,
+  state: string,
+  agora: number,
+): { verifier: string | null; situacao: SituacaoDoVerifier } {
+  if (!storage) return { verifier: null, situacao: "sem_storage" };
+  try {
+    const achada = lerEntradas(storage).find(([s]) => s === state)?.[1];
+    if (!achada) return { verifier: null, situacao: "ausente" };
+    if (achada.expira <= agora) return { verifier: null, situacao: "vencida" };
+    return { verifier: achada.verifier, situacao: "usada" };
+  } catch {
+    return { verifier: null, situacao: "sem_storage" };
+  }
+}
+
 /** O verifier guardado para este `state`, se ainda não venceu. */
 export function verifierGuardado(
   storage: StorageDoVerifier | null,
   state: string,
   agora: number,
 ): string | null {
-  if (!storage) return null;
-  try {
-    const achada = lerEntradas(storage).find(([s]) => s === state)?.[1];
-    if (!achada || achada.expira <= agora) return null;
-    return achada.verifier;
-  } catch {
-    return null;
-  }
+  return procurarVerifier(storage, state, agora).verifier;
 }
 
 /** Apaga a entrada deste `state` (e as vencidas), depois de conectar. */
@@ -153,6 +169,83 @@ export function esquecerVerifierDoLink(
   if (!storage) return;
   try {
     gravarEntradas(storage, semVencidas(lerEntradas(storage), agora).filter(([s]) => s !== state));
+  } catch {
+    // Sem storage utilizável não há o que apagar.
+  }
+}
+
+/*
+ * Fork elllo (pkce2) — O LINK DE REAUTORIZAÇÃO SOBREVIVE À RECARGA DA TELA.
+ *
+ * Depois de um `invalid_grant`, a action devolve um link novo com o client_id
+ * que a OpenAI emitiu (a doc manda reautorizar com ele). O Safari do iPhone
+ * recarrega a aba ao voltar do login; sem guardar, a tela recarregada mostraria
+ * de novo o link de primeiro cadastro (`dynamic_agent_client`) e o ciclo
+ * recomeçaria. O link fica aqui, por empresa, pelo mesmo prazo do `state` no
+ * servidor (10 min). O verifier dele vai para o mapa de cima, como o de
+ * qualquer link mostrado. O link não é segredo: o `state` é assinado e de uso
+ * único, e sem o verifier o `code` não troca.
+ */
+
+/** A chave do link de reautorização no `localStorage`. */
+export const CHAVE_DO_LINK_DE_REAUTORIZACAO = "siwc:link-de-reautorizacao:v1";
+
+/** O mesmo prazo do `state` no servidor (`VALIDADE_DO_ESTADO_MS`, 10 min). */
+export const VALIDADE_DO_LINK_DE_REAUTORIZACAO_MS = 10 * 60 * 1000;
+
+export type StorageDoLink = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+/** Guarda o link novo desta empresa. Storage bloqueado: segue sem guardar. */
+export function guardarLinkDeReautorizacao(
+  storage: StorageDoLink | null,
+  empresaId: string,
+  url: string,
+  agora: number,
+): void {
+  if (!storage || !empresaId) return;
+  try {
+    storage.setItem(
+      CHAVE_DO_LINK_DE_REAUTORIZACAO,
+      JSON.stringify({ empresaId, url, expira: agora + VALIDADE_DO_LINK_DE_REAUTORIZACAO_MS }),
+    );
+  } catch {
+    // Sem storage, vale o link da página.
+  }
+}
+
+/** O link guardado desta empresa, se ainda vale e se o verifier dele está no mapa. */
+export function lerLinkDeReautorizacao(
+  storage: StorageDoLink | null,
+  empresaId: string,
+  agora: number,
+): { url: string; codeVerifier: string } | null {
+  if (!storage || !empresaId) return null;
+  try {
+    const bruto = storage.getItem(CHAVE_DO_LINK_DE_REAUTORIZACAO);
+    if (!bruto) return null;
+    const lido = JSON.parse(bruto) as { empresaId?: unknown; url?: unknown; expira?: unknown } | null;
+    if (
+      !lido ||
+      lido.empresaId !== empresaId ||
+      typeof lido.url !== "string" ||
+      typeof lido.expira !== "number" ||
+      lido.expira <= agora
+    ) {
+      return null;
+    }
+    const state = stateDoLink(lido.url);
+    const verifier = state ? verifierGuardado(storage, state, agora) : null;
+    return verifier ? { url: lido.url, codeVerifier: verifier } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Apaga o link guardado (depois de conectar). */
+export function esquecerLinkDeReautorizacao(storage: StorageDoLink | null): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(CHAVE_DO_LINK_DE_REAUTORIZACAO);
   } catch {
     // Sem storage utilizável não há o que apagar.
   }

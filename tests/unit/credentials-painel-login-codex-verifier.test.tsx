@@ -17,17 +17,26 @@ import userEvent from "@testing-library/user-event";
 
 import { PainelDeLoginCodex } from "@/app/app/ai/credentials/_components/PainelDeLoginCodex";
 import {
+  CHAVE_DO_LINK_DE_REAUTORIZACAO,
   CHAVE_DOS_VERIFIERS,
+  VALIDADE_DO_LINK_DE_REAUTORIZACAO_MS,
   MAXIMO_DE_ENTRADAS,
   VALIDADE_DO_VERIFIER_MS,
   guardarVerifierDoLink,
+  procurarVerifier,
   stateDoLink,
   stateDoRetornoColado,
   verifierGuardado,
 } from "@/lib/ai/credenciais/verifier-do-link";
 
 const conectar = vi.hoisted(() =>
-  vi.fn(async (_entrada: unknown): Promise<{ ok: true } | { ok: false; error: string }> => ({ ok: true })),
+  vi.fn(
+    async (
+      _entrada: unknown,
+    ): Promise<
+      { ok: true } | { ok: false; error: string; novoLink?: { url: string; codeVerifier: string } }
+    > => ({ ok: true }),
+  ),
 );
 
 vi.mock("@/app/actions/settings/conectarLoginCodex", () => ({
@@ -42,7 +51,7 @@ const linkDo = (state: string) =>
 const coladoDo = (state: string) =>
   `http://127.0.0.1:1455/auth/callback?code=abc&state=${encodeURIComponent(state)}&client_id=x`;
 
-function mostrar(state: string, verifier: string) {
+function mostrar(state: string, verifier: string, empresaId?: string) {
   return render(
     <PainelDeLoginCodex
       url={linkDo(state)}
@@ -50,6 +59,7 @@ function mostrar(state: string, verifier: string) {
       conectado={false}
       validada={false}
       siwcAutorizado={false}
+      {...(empresaId ? { empresaId } : {})}
     />,
   );
 }
@@ -61,6 +71,15 @@ async function colarEConectar(texto: string) {
   await userEvent.click(screen.getByRole("button", { name: "Conectar" }));
   await vi.waitFor(() => expect(conectar).toHaveBeenCalled());
   return (conectar.mock.calls.at(-1)![0] as { codeVerifier: string }).codeVerifier;
+}
+
+/** O que o painel contou ao servidor sobre a origem do verifier (vai ao log). */
+function origemMandada() {
+  const { verifierDoStorage, entradaNoStorage } = conectar.mock.calls.at(-1)![0] as {
+    verifierDoStorage?: boolean;
+    entradaNoStorage?: string;
+  };
+  return { verifierDoStorage, entradaNoStorage };
 }
 
 function mapaGuardado(): Record<string, { verifier: string; expira: number }> {
@@ -85,6 +104,7 @@ describe("o painel guarda o verifier de cada link pelo state", () => {
     mostrar("state-B", VERIFIER_B);
 
     expect(await colarEConectar(coladoDo("state-A"))).toBe(VERIFIER_A);
+    expect(origemMandada()).toEqual({ verifierDoStorage: true, entradaNoStorage: "usada" });
   });
 
   it("o endereço do link atual segue usando o verifier atual", async () => {
@@ -105,6 +125,7 @@ describe("o painel guarda o verifier de cada link pelo state", () => {
     mostrar("state-B", VERIFIER_B);
 
     expect(await colarEConectar(coladoDo("state-A"))).toBe(VERIFIER_B);
+    expect(origemMandada()).toEqual({ verifierDoStorage: false, entradaNoStorage: "sem_storage" });
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -134,6 +155,7 @@ describe("o painel guarda o verifier de cada link pelo state", () => {
     mostrar("state-B", VERIFIER_B);
 
     expect(await colarEConectar(coladoDo("state-A"))).toBe(VERIFIER_B);
+    expect(origemMandada()).toEqual({ verifierDoStorage: false, entradaNoStorage: "ausente" });
     // E a vencida foi limpa quando o link novo foi guardado.
     expect(Object.keys(mapaGuardado())).toEqual(["state-B"]);
   });
@@ -179,6 +201,14 @@ describe("a leitura do state e o mapa no navegador", () => {
     expect(verifierGuardado(localStorage, "s0", t0 + 20)).toBeNull();
   });
 
+  it("a procura diz o que achou: usada, vencida, ausente ou sem storage", () => {
+    guardarVerifierDoLink(localStorage, "s", "v", 0);
+    expect(procurarVerifier(localStorage, "s", 1)).toEqual({ verifier: "v", situacao: "usada" });
+    expect(procurarVerifier(localStorage, "s", VALIDADE_DO_VERIFIER_MS)).toEqual({ verifier: null, situacao: "vencida" });
+    expect(procurarVerifier(localStorage, "outro", 1)).toEqual({ verifier: null, situacao: "ausente" });
+    expect(procurarVerifier(null, "s", 1)).toEqual({ verifier: null, situacao: "sem_storage" });
+  });
+
   it("lixo no storage não quebra: lê nada e grava por cima", () => {
     localStorage.setItem(CHAVE_DOS_VERIFIERS, "{não é json");
     expect(verifierGuardado(localStorage, "s", 0)).toBeNull();
@@ -186,5 +216,62 @@ describe("a leitura do state e o mapa no navegador", () => {
     expect(verifierGuardado(localStorage, "s", 0)).toBeNull();
     guardarVerifierDoLink(localStorage, "s", "v", 0);
     expect(verifierGuardado(localStorage, "s", 1)).toBe("v");
+  });
+});
+
+describe("fork elllo (pkce2): o link de reautorização depois do invalid_grant", () => {
+  const VERIFIER_C = "c".repeat(64);
+  const recusaComLink = () => ({
+    ok: false as const,
+    error: "refazer_com_cliente_emitido",
+    novoLink: { url: linkDo("state-C"), codeVerifier: VERIFIER_C },
+  });
+  const linkNaTela = () => (screen.getByLabelText("Link de acesso") as HTMLInputElement).value;
+
+  it("a tela troca o link e avisa; o endereço do link novo usa o verifier novo", async () => {
+    conectar.mockResolvedValueOnce(recusaComLink());
+    mostrar("state-A", VERIFIER_A, "empresa-1");
+    await colarEConectar(coladoDo("state-A"));
+    await vi.waitFor(() => expect(linkNaTela()).toBe(linkDo("state-C")));
+    expect(screen.getByTestId("aviso-link-novo").textContent).toContain("link novo");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    conectar.mockClear();
+    expect(await colarEConectar(coladoDo("state-C"))).toBe(VERIFIER_C);
+  });
+
+  it("a aba recarregou: o link novo desta empresa volta à tela, no lugar do de primeiro cadastro", async () => {
+    conectar.mockResolvedValueOnce(recusaComLink());
+    mostrar("state-A", VERIFIER_A, "empresa-1");
+    await colarEConectar(coladoDo("state-A"));
+    await vi.waitFor(() => expect(linkNaTela()).toBe(linkDo("state-C")));
+    cleanup();
+    mostrar("state-B", VERIFIER_B, "empresa-1");
+    await vi.waitFor(() => expect(linkNaTela()).toBe(linkDo("state-C")));
+  });
+
+  it("outra empresa, ou o link vencido: vale o link da página", async () => {
+    const t0 = Date.parse("2026-11-28T12:00:00Z");
+    const agora = vi.spyOn(Date, "now").mockReturnValue(t0);
+    conectar.mockResolvedValueOnce(recusaComLink());
+    mostrar("state-A", VERIFIER_A, "empresa-1");
+    await colarEConectar(coladoDo("state-A"));
+    await vi.waitFor(() => expect(linkNaTela()).toBe(linkDo("state-C")));
+    cleanup();
+    mostrar("state-B", VERIFIER_B, "empresa-2");
+    expect(linkNaTela()).toBe(linkDo("state-B"));
+    cleanup();
+    agora.mockReturnValue(t0 + VALIDADE_DO_LINK_DE_REAUTORIZACAO_MS + 1);
+    mostrar("state-B", VERIFIER_B, "empresa-1");
+    expect(linkNaTela()).toBe(linkDo("state-B"));
+  });
+
+  it("conectou: o link guardado é apagado", async () => {
+    conectar.mockResolvedValueOnce(recusaComLink());
+    mostrar("state-A", VERIFIER_A, "empresa-1");
+    await colarEConectar(coladoDo("state-A"));
+    await vi.waitFor(() => expect(localStorage.getItem(CHAVE_DO_LINK_DE_REAUTORIZACAO)).not.toBeNull());
+    await colarEConectar(coladoDo("state-C"));
+    await vi.waitFor(() => expect(localStorage.getItem(CHAVE_DO_LINK_DE_REAUTORIZACAO)).toBeNull());
   });
 });
