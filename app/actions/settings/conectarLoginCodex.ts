@@ -17,10 +17,12 @@ import {
   CLIENTE_DINAMICO_SIWC,
   ENDPOINT_DE_JWKS,
   ErroDeToken,
+  criarSessaoPkce,
+  gerarNonceSiwc,
   lerRetornoColado,
   trocarCodigoPorTokens,
 } from "@/lib/ai/pontos/pkce-da-assinatura";
-import { VALIDADE_DO_ESTADO_MS, verificarEstado } from "@/lib/agenda/google/estado";
+import { VALIDADE_DO_ESTADO_MS, emitirEstado, verificarEstado } from "@/lib/agenda/google/estado";
 import { audit } from "@/lib/audit";
 import { podeAdministrarEmpresa } from "@/lib/auth/pode-administrar-empresa";
 import { loadAuthUser, mfaEmDivida, resolveActiveOrg } from "@/lib/auth/server";
@@ -65,7 +67,60 @@ const entradaSchema = z.object({
   entradaNoStorage: z.enum(["usada", "vencida", "ausente", "sem_storage", "sem_state"]).optional(),
 });
 
-export type ConectarLoginCodexResult = { ok: true } | { ok: false; error: string };
+/**
+ * Fork elllo (pkce2): o link novo, já com o client_id que a OpenAI emitiu,
+ * para a tela trocar o link mostrado (ver `linkDeReautorizacao`).
+ */
+export interface LinkDeReautorizacao {
+  url: string;
+  codeVerifier: string;
+}
+
+export type ConectarLoginCodexResult =
+  | { ok: true }
+  | { ok: false; error: string; novoLink?: LinkDeReautorizacao };
+
+/**
+ * Fork elllo (pkce2) — DEPOIS DE UM `invalid_grant`, O LINK NOVO USA O
+ * CLIENT_ID EMITIDO.
+ *
+ * A doc da OpenAI (developers.openai.com/siwc/token-sharing-open-source/
+ * sign-in.md, conferida em 28/11/2026): "If code exchange returns
+ * `invalid_grant`, discard that code and start a fresh authorization with the
+ * issued client ID retained for this attempt."
+ *
+ * Antes, a tela recarregada voltava ao `dynamic_agent_client`: cada tentativa
+ * registrava um cliente `oaiapp_` novo e a primeira troca dele era recusada de
+ * novo. Na Martinica foram várias seguidas (log `[login-codex]`, 28/11/2026).
+ * Agora a action devolve, junto com a recusa, um link novo com o `oaiapp_`
+ * desta tentativa (sem `agent_name_hint`, como a doc pede na reautorização) e
+ * um `state` novo, assinado com esse client_id. O verifier vai ao navegador do
+ * mesmo jeito que o da página (é de uso único e já viaja no HTML).
+ */
+function linkDeReautorizacao(entrada: {
+  organizationId: string;
+  userId: string;
+  clientId: string;
+  extAgentHostId: string;
+}): LinkDeReautorizacao | null {
+  if (!entrada.clientId || entrada.clientId === CLIENTE_DINAMICO_SIWC) return null;
+  try {
+    const nonce = gerarNonceSiwc();
+    const state = emitirEstado(
+      { organizationId: entrada.organizationId, userId: entrada.userId, authSessionId: entrada.clientId },
+      { segredo: env.INTERNAL_SECRET, agora: new Date(), nonce },
+    );
+    const sessao = criarSessaoPkce(state, {
+      nonce,
+      clientId: entrada.clientId,
+      extAgentHostId: entrada.extAgentHostId,
+    });
+    return { url: sessao.url, codeVerifier: sessao.codeVerifier };
+  } catch {
+    // Sem segredo utilizável não há state conferível: fica a recusa simples.
+    return null;
+  }
+}
 
 export async function conectarLoginCodex(
   input: z.infer<typeof entradaSchema>,
@@ -164,6 +219,16 @@ export async function conectarLoginCodex(
       }),
     );
     if (fala.semRefresh) return { ok: false, error: "sem_refresh" };
+    // Fork elllo (pkce2): a doc manda reautorizar com o client_id emitido.
+    if (fala.error === "invalid_grant") {
+      const novoLink = linkDeReautorizacao({
+        organizationId: activeOrg.orgId,
+        userId: authUser.id,
+        clientId,
+        extAgentHostId,
+      });
+      if (novoLink) return { ok: false, error: "refazer_com_cliente_emitido", novoLink };
+    }
     return { ok: false, error: "troca_recusada" };
   }
 

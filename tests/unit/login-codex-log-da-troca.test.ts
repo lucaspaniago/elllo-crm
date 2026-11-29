@@ -156,7 +156,8 @@ describe("conectarLoginCodex registra o porquê da recusa", () => {
       verifierDoStorage: true,
       entradaNoStorage: "usada",
     });
-    expect(r).toEqual({ ok: false, error: "troca_recusada" });
+    // Fork elllo (pkce2): invalid_grant devolve o link de reautorização.
+    expect(r).toMatchObject({ ok: false, error: "refazer_com_cliente_emitido" });
 
     const log = logDaTroca();
     expect(log).toMatchObject({
