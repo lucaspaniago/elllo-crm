@@ -11,6 +11,8 @@ import {
   PREFIXO_DO_NOME,
   TAG_DO_TESTE,
   nomeDoContatoDeTeste,
+  rascunhoSemPublicada,
+  SQL_DO_RASCUNHO_SEM_PUBLICADA,
   somaDosEfeitos,
   testeDoHermesLigado,
 } from "@/lib/teste-do-hermes/teste-do-hermes";
@@ -42,6 +44,23 @@ describe("modo teste do Hermes (teste1)", () => {
   it("a rota tem porta de token no proxy", () => {
     expect(isPublicPath("/api/v1/hermes/teste")).toBe(true);
     expect(isPublicPath("/api/v1/hermes/teste/x")).toBe(false);
+  });
+  it("rascunho1: sem agente publicado na org, o teste usa o rascunho mais novo; com publicado, nada", async () => {
+    const chamadas: unknown[][] = [];
+    const db = (linhas: unknown[]) => ({
+      query: async (sql: string, params: unknown[]) => {
+        chamadas.push([sql, params]);
+        return { rows: linhas };
+      },
+    });
+    expect(await rascunhoSemPublicada(db([{ agente: "a1", versao: "v9" }]) as never, ORG)).toEqual({ agenteId: "a1", versaoId: "v9" });
+    expect(await rascunhoSemPublicada(db([]) as never, ORG)).toBeNull();
+    expect(chamadas[0]?.[1]).toEqual([ORG]);
+    // A cerca do "só sem publicado" mora no SQL: qualquer agente publicado na org zera o resultado.
+    expect(SQL_DO_RASCUNHO_SEM_PUBLICADA).toMatch(/not exists \(select 1 from ai_agents p[\s\S]*published_version_id is not null\)/);
+    expect(SQL_DO_RASCUNHO_SEM_PUBLICADA).toMatch(/v\.status = 'draft'/);
+    expect(SQL_DO_RASCUNHO_SEM_PUBLICADA).toMatch(/a\.organization_id = \$1/);
+    expect(SQL_DO_RASCUNHO_SEM_PUBLICADA).toMatch(/archived_at is null/);
   });
   it("CERCA: rota e módulo não ganham caminho de envio, passagem ou fila", () => {
     const raiz = process.cwd();
