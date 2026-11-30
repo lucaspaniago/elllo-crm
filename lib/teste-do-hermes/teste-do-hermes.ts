@@ -41,7 +41,7 @@
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 
-import { loadConversationAgentConfig } from '@/lib/agent-engine/agent/agent-config';
+import { loadAgentVersionConfig, loadConversationAgentConfig } from '@/lib/agent-engine/agent/agent-config';
 import { fusoDaOrganizacao } from '@/lib/agent-engine/agent/fuso-da-org';
 import { runAgentPreview, type InboundTurnDeps } from '@/lib/agent-engine/agent/inbound-turn';
 import { newPreviewResult } from '@/lib/agent-engine/agent/preview';
@@ -154,6 +154,28 @@ export interface ResultadoDoTurno {
   repetido?: boolean;
 }
 
+/**
+ * Fork elllo (rascunho1): o rascunho mais novo, só quando a organização NÃO tem nenhum agente
+ * publicado. Publicar exige um canal WORKING (`fn_publish_ai_agent_version`); uma loja que
+ * ainda não pareou o WhatsApp não tem agente publicado, e o teste do Hermes ficava sem agente.
+ * Com qualquer agente publicado, isto devolve null e nada muda (o CRM do Lucas segue igual).
+ * Só leitura: o turno continua `assisted` (prévia), sem envio.
+ */
+export const SQL_DO_RASCUNHO_SEM_PUBLICADA = `select a.id as agente, v.id as versao
+   from ai_agents a
+   join ai_agent_versions v on v.organization_id = a.organization_id and v.agent_id = a.id
+  where a.organization_id = $1 and a.archived_at is null and v.status = 'draft'
+    and coalesce(a.channel, 'whatsapp') = 'whatsapp'
+    and not exists (select 1 from ai_agents p
+                     where p.organization_id = $1 and p.archived_at is null and p.published_version_id is not null)
+  order by v.created_at desc, v.version_number desc
+  limit 1`;
+
+export async function rascunhoSemPublicada(db: Pick<pg.Pool, 'query'>, orgId: string) {
+  const { rows } = await db.query<{ agente: string; versao: string }>(SQL_DO_RASCUNHO_SEM_PUBLICADA, [orgId]);
+  return rows[0] ? { agenteId: rows[0].agente, versaoId: rows[0].versao } : null;
+}
+
 export async function turnoDoTeste(
   db: pg.Pool,
   deps: InboundTurnDeps,
@@ -189,7 +211,11 @@ export async function turnoDoTeste(
   }
   const inicio = new Date();
   await gravarFala(db, orgId, t, 'inbound', texto.slice(0, TETO_DO_TEXTO), chave);
-  const agent = await loadConversationAgentConfig(db, orgId, t.conversa, t.canal);
+  let agent = await loadConversationAgentConfig(db, orgId, t.conversa, t.canal);
+  if (!agent) {
+    const rascunho = await rascunhoSemPublicada(db, orgId);
+    if (rascunho) agent = await loadAgentVersionConfig(db, orgId, rascunho.agenteId, rascunho.versaoId);
+  }
   if (!agent) return { ok: false, codigo: 'sem_agente' };
   const context = await getLeadContext(
     db,
