@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-
 import { abordagemEmBaloes, passagemViraCaso } from "@/lib/escalacao/passagem-vira-caso";
 import { colocarSaida, tetoDeBaloes } from "@/lib/prospecting/baloes-da-abordagem";
 import { splitForSend } from "@/lib/agent-engine/agent/split-message";
+import { comSaida, problemaNoTextoDaSaidaNoIdioma, textoDaSaidaEfetivo, rodapeDeSaida } from "@/lib/prospecting/rodape-de-saida";
+import { campaignConfigSchema } from "@/lib/prospecting/schema";
 
 const LUCAS = "4d9f40e1-e122-45a8-8693-7c3527d0fe78";
 const OUTRA = "11111111-1111-4111-8111-111111111111";
@@ -45,5 +46,28 @@ describe("abordagem em balões, por organização", () => {
   });
   it("sem balão nenhum: a saída sai sozinha", () => {
     expect(colocarSaida([], saida, true)).toEqual(["Se não for o momento, responda parar."]);
+  });
+});
+
+
+describe("saída com palavras próprias (organização em ABORDAGEM_EM_BALOES_ORGS)", () => {
+  const livre = "Se não for o momento ou não tiver interesse, é só me dizer que eu paro de mandar mensagens.";
+  it("livre: aceita o texto sem a palavra e ele vai no envio", () => {
+    expect(problemaNoTextoDaSaidaNoIdioma(livre, "pt-BR", true)).toBeNull();
+    expect(textoDaSaidaEfetivo(livre, "pt-BR", true)).toBe(livre);
+    expect(comSaida("Quem cuida disso por aí?", "pt-BR", livre, true)).toBe(`Quem cuida disso por aí?\n\n${livre}`);
+  });
+  it("sem a chave: continua exigindo a palavra e cai na frase padrão", () => {
+    expect(problemaNoTextoDaSaidaNoIdioma(livre, "pt-BR")).toBe("sem_palavra");
+    expect(textoDaSaidaEfetivo(livre, "pt-BR")).toBe(rodapeDeSaida("pt-BR"));
+  });
+  it("livre não libera link nem texto longo", () => {
+    expect(problemaNoTextoDaSaidaNoIdioma("me diga em https://x.com", "pt-BR", true)).toBe("link");
+    expect(problemaNoTextoDaSaidaNoIdioma("a".repeat(200), "pt-BR", true)).toBe("longo");
+  });
+  it("o campo livre aceita o texto sem a palavra; o campo de sempre continua exigindo", () => {
+    expect(campaignConfigSchema.shape.texto_da_saida_livre.safeParse(livre).success).toBe(true);
+    expect(campaignConfigSchema.shape.texto_da_saida_livre.safeParse("veja https://x.com").success).toBe(false);
+    expect(campaignConfigSchema.shape.texto_da_saida.safeParse(livre).success).toBe(false);
   });
 });
