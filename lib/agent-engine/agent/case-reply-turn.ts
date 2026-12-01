@@ -24,6 +24,8 @@ import type { JobRow } from '../queue/queue';
 import type { LeadContext } from '../edge/crm/get-lead-context';
 import { ritualBlocks, runAgentTurn, type InboundTurnDeps, type LeadCheckpointRow } from './inbound-turn';
 import { sondarEMissaoLigado } from './abertura/recados-abertos';
+import { pausaComCaso } from '@/lib/escalacao/passagem-vira-caso';
+import { soltarPausaDoCaso } from './pausa-com-caso';
 import type { LeadStateRow } from './lead-state';
 
 /**
@@ -185,6 +187,18 @@ export function createCaseReplyTurnHandler(deps: InboundTurnDeps) {
         action: payload.action,
       });
       return;
+    }
+
+    // Fork elllo (pausa-com-caso): o dono respondeu ao caso que PAUSOU a conversa — a pausa
+    // sai ANTES do turno, que começa por `isLeadInHandoff` e seria pulado com ela. Só solta
+    // a pausa deste mesmo caso (ver `pausa-com-caso.ts`); sem ela, nada muda.
+    if (pausaComCaso(tenantId)) {
+      const soltou = await soltarPausaDoCaso(pool, {
+        organizationId: tenantId,
+        conversationId: caseConversation.conversationId,
+        caseId: payload.case_id,
+      });
+      if (soltou) runLog.info('pausa com caso solta pela resposta do dono', { action });
     }
 
     const naVozDaHelo = sondarEMissaoLigado(tenantId);
