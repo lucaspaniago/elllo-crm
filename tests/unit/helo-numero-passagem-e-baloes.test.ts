@@ -11,18 +11,18 @@ const saida = (t: string) => `${t}\n\nSe não for o momento, responda parar.`.tr
 
 describe("passagem vira caso, por organização", () => {
   it("liga só para quem está na lista", () => {
-    const env = { PASSAGEM_VIRA_CASO_ORGS: ` ${LUCAS} ,` } as NodeJS.ProcessEnv;
+    const env = { PASSAGEM_VIRA_CASO_ORGS: ` ${LUCAS} ,` } as unknown as NodeJS.ProcessEnv;
     expect(passagemViraCaso(LUCAS, env)).toBe(true);
     expect(passagemViraCaso(OUTRA, env)).toBe(false);
   });
   it("vazia ou ausente = o comportamento de sempre", () => {
-    expect(passagemViraCaso(LUCAS, {} as NodeJS.ProcessEnv)).toBe(false);
-    expect(passagemViraCaso(LUCAS, { PASSAGEM_VIRA_CASO_ORGS: "" } as NodeJS.ProcessEnv)).toBe(false);
+    expect(passagemViraCaso(LUCAS, {} as unknown as NodeJS.ProcessEnv)).toBe(false);
+    expect(passagemViraCaso(LUCAS, { PASSAGEM_VIRA_CASO_ORGS: "" } as unknown as NodeJS.ProcessEnv)).toBe(false);
   });
 });
 
 describe("abordagem em balões, por organização", () => {
-  const env = { ABORDAGEM_EM_BALOES_ORGS: LUCAS } as NodeJS.ProcessEnv;
+  const env = { ABORDAGEM_EM_BALOES_ORGS: LUCAS } as unknown as NodeJS.ProcessEnv;
   it("liga só para quem está na lista", () => {
     expect(abordagemEmBaloes(LUCAS, env)).toBe(true);
     expect(abordagemEmBaloes(OUTRA, env)).toBe(false);
