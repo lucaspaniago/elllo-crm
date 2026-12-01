@@ -14,6 +14,8 @@ import { gerarAbordagemDeFormulario } from "@/lib/agent-engine/agent/abordagem-d
 import { llmEdgeConfigFromEnv } from "@/lib/agent-engine/edge/llm/credentials";
 import { assertServiceBoundarySupabase } from "@/lib/atendimento/origem";
 import { comSaida } from "./rodape-de-saida";
+import { colocarSaida, tetoDeBaloes } from "./baloes-da-abordagem";
+import { abordagemEmBaloes } from "@/lib/escalacao/passagem-vira-caso";
 import { splitForSend } from "@/lib/agent-engine/agent/split-message";
 import type { Message } from "@/lib/types/messaging";
 import {
@@ -579,7 +581,8 @@ export async function sendNextCandidate(
       generated.texto,
       comMidia ? true : (agent.split_messages ?? false),
       tetoDaBolha,
-      TETO_DE_BOLHAS_DA_ABORDAGEM,
+      // fork elllo (helo-numero): até 4 balões para a organização em ABORDAGEM_EM_BALOES_ORGS.
+      abordagemEmBaloes(c.organization_id) && !comMidia ? tetoDeBaloes(true) : TETO_DE_BOLHAS_DA_ABORDAGEM,
     );
     // Texto vazio com o estilo ligado não devolve bolha nenhuma (`splitForSend` →
     // `[]`), e a abordagem fria não pode sair sem bolha nenhuma: neste caso a
@@ -598,7 +601,16 @@ export async function sendNextCandidate(
     // vazio cai na frase padrão de sempre, e texto sem a palavra que o detector
     // reconhece é trocado pelo padrão em `rodape-de-saida.ts` — a saída não pode
     // depender da redação ter dado certo.
-    if (cfg.exit_offer === "first_message") baloes[0] = comSaida(baloes[0]!, locale, cfg.texto_da_saida);
+    // fork elllo (helo-numero): na organização em ABORDAGEM_EM_BALOES_ORGS (e sem mídia, que
+    // tem a legenda no 1º balão), a saída fecha a mensagem, no ÚLTIMO balão.
+    if (cfg.exit_offer === "first_message") {
+      const comA = colocarSaida(
+        baloes,
+        (t) => comSaida(t, locale, cfg.texto_da_saida),
+        abordagemEmBaloes(c.organization_id) && !comMidia,
+      );
+      baloes.splice(0, baloes.length, ...comA);
+    }
     // A MÍDIA VAI JUNTO DA PRIMEIRA BOLHA — e é a MESMA mensagem física, não uma
     // segunda logo antes dela. Três razões, todas medidas no caminho que já
     // existe:

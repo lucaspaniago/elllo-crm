@@ -1,4 +1,5 @@
 import { contemAssuntoComercialNaSaida, contemAssuntoComercialRestrito, comercialExigeHumano } from '@/lib/escalacao/assunto-comercial';
+import { passagemViraCaso } from "@/lib/escalacao/passagem-vira-caso";
 import { prospectingConversationContext } from "@/lib/prospecting/context";
 import { setExecutionAgentOperation } from '@/lib/atendimento/fronteira-server';
 import { TIPOS_DE_CASO, TIPOS_DE_CASO_PARA_A_IA } from "@/lib/ai/case-copy";
@@ -2562,6 +2563,9 @@ export async function deteccoesDeterministicasDoAssistido(
   // reconhecer robô. A palavra-chave CONFIGURADA na tela não passa pela guarda: é
   // escolha de quem opera o agente, e não a regra que esta issue corrige.
   if (
+    // fork elllo (helo-numero): na organização em PASSAGEM_VIRA_CASO_ORGS o pedido de pessoa
+    // não passa a conversa aqui; o modelo abre o caso e segue (`passagem-vira-caso.ts`).
+    !passagemViraCaso(tenantId) &&
     inboundsPendentes.some(
       (texto) =>
         (detectHumanHandoffRequest(texto) && !ehRespostaDeRobo(texto, historicoDoTurno)) ||
@@ -3939,6 +3943,8 @@ async function executarTurnoDoAgente(
   // do modelo e sem gastar token quando ela barra).
   if (
     !preview &&
+    // fork elllo (helo-numero): ver `passagem-vira-caso.ts`.
+    !passagemViraCaso(tenantId) &&
     inboundsPendentes.some(
       (texto) =>
         (detectHumanHandoffRequest(texto) &&
