@@ -31,6 +31,21 @@ export function abordagemEmBaloes(orgId: string, fonte: NodeJS.ProcessEnv = proc
   return listaDeOrgs(fonte.ABORDAGEM_EM_BALOES_ORGS).includes(orgId);
 }
 
+/**
+ * A PAUSA COM CASO (fork elllo, pausa-com-caso, 01/12/2026).
+ *
+ * Pedido do dono: em ameaça ou ofensa, reclamação séria e assunto jurídico, a assistente
+ * não sai da conversa — ela para de conversar e espera a intervenção, a resposta ou a
+ * orientação dele. A passagem pedida pelo modelo vira caso + pausa só naquela conversa, e a
+ * resposta do dono ao caso solta a pausa (`lib/agent-engine/agent/pausa-com-caso.ts`). E o
+ * pedido de saída (PARAR) passa a avisar o dono pelo número de avisos
+ * (`aviso-de-saida-ao-dono.ts`). Liga por organização: `PAUSA_COM_CASO_ORGS`. Vazia = o
+ * comportamento de sempre.
+ */
+export function pausaComCaso(orgId: string, fonte: NodeJS.ProcessEnv = process.env): boolean {
+  return listaDeOrgs(fonte.PAUSA_COM_CASO_ORGS).includes(orgId);
+}
+
 function listaDeOrgs(valor: string | undefined): string[] {
   return (valor ?? "")
     .split(",")
