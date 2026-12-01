@@ -1,4 +1,5 @@
 import { contemAssuntoComercialNaSaida, contemAssuntoComercialRestrito, comercialExigeHumano } from '@/lib/escalacao/assunto-comercial';
+import { passagemViraCaso } from "@/lib/escalacao/passagem-vira-caso";
 import { prospectingConversationContext } from "@/lib/prospecting/context";
 import { setExecutionAgentOperation } from '@/lib/atendimento/fronteira-server';
 import { TIPOS_DE_CASO, TIPOS_DE_CASO_PARA_A_IA } from "@/lib/ai/case-copy";
@@ -2754,6 +2755,9 @@ export async function deteccoesDeterministicasDoAssistido(
   // (#6390, doc 520): fora dela, "cartão desconto?" no menu do robô calava o
   // contato que o padrão do engine já deixava passar para o modelo (#6233).
   if (
+    // fork elllo (helo-numero): na organização em PASSAGEM_VIRA_CASO_ORGS o pedido de pessoa
+    // não passa a conversa aqui; o modelo abre o caso e segue (`passagem-vira-caso.ts`).
+    !passagemViraCaso(tenantId) &&
     inboundsPendentes.some(
       (texto) =>
         (detectHumanHandoffRequest(texto) || matchesHandoffKeyword(texto, agent.handoffKeywords)) &&
@@ -4160,7 +4164,9 @@ async function executarTurnoDoAgente(
       tituloDoPedidoDeParar: TITULO_DO_HANDOFF_POR_SUSPEITA_DE_OPT_OUT,
       avisoDaEscalacao,
     };
-    if (await passarQuemPediuPessoa(turnoNoPortao, pedidos)) return;
+    // fork elllo (helo-numero): na organização em PASSAGEM_VIRA_CASO_ORGS o pedido de pessoa
+    // não passa a conversa aqui; o modelo abre o caso e segue (`passagem-vira-caso.ts`).
+    if (!passagemViraCaso(tenantId) && (await passarQuemPediuPessoa(turnoNoPortao, pedidos))) return;
     if (await passarQuemPediuParaParar(turnoNoPortao, pedidos)) return;
     if (foraDoPublico(turnoNoPortao, routed)) return;
     if (await foraDoFiltroDePalavraChave(turnoNoPortao, { inboundsPendentes, mensagemDoJob })) return;
