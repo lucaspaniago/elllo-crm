@@ -1,10 +1,11 @@
 import { guardaContraRobo } from './conversa-com-robo';
 import { contemAssuntoComercialNaSaida, contemAssuntoComercialRestrito, comercialExigeHumano } from '@/lib/escalacao/assunto-comercial';
-import { passagemViraCaso, protecaoContraRobo } from "@/lib/escalacao/passagem-vira-caso";
+import { passagemViraCaso, protecaoContraRobo, pausaComCaso } from "@/lib/escalacao/passagem-vira-caso";
 import { emailDaHeloLigado } from "@/lib/email-da-helo/config";
 import { montarFerramentaDeEmail } from "@/lib/email-da-helo/ferramenta";
 import { contatoIndicadoLigado, montarFerramentaDeIndicado } from "@/lib/email-da-helo/indicado";
 import { turnoDeEmail } from "@/lib/email-da-helo/entrada";
+import { abrirCasoEPausar, aplicaADescricaoDaPausa, MENSAGEM_DA_PAUSA_AO_MODELO } from "./pausa-com-caso";
 import { prospectingConversationContext } from "@/lib/prospecting/context";
 import { setExecutionAgentOperation } from '@/lib/atendimento/fronteira-server';
 import { TIPOS_DE_CASO, TIPOS_DE_CASO_PARA_A_IA } from "@/lib/ai/case-copy";
@@ -6644,6 +6645,28 @@ async function executarTurnoDoAgente(
         // passar para a equipe", até o `finally`.
         pararDigitando();
         try {
+          // fork elllo (pausa-com-caso): na organização em PAUSA_COM_CASO_ORGS a passagem
+          // vira caso para o dono + pausa só nesta conversa, sem o aviso de passagem ao
+          // cliente ("uma pessoa vai assumir" seria falso). A resposta do dono ao caso solta
+          // a pausa (`case-reply-turn.ts`). `fallback` = a passagem de sempre, logo abaixo.
+          if (pausaComCaso(tenantId)) {
+            const pausa = await abrirCasoEPausar(
+              pool,
+              { tenantId, conversationId: input.conversationId, agentId: agentConfig?.agentId ?? null },
+              raw,
+              snapshotDoCaso(effectiveContext.contact.name, effectiveContext.messages),
+            );
+            if (pausa.ok) {
+              openedCaseThisTurn = true;
+              runLog.info('passagem virou caso + pausa da conversa (pausa-com-caso)', { pausada: pausa.pausada });
+              return { ok: true, status: 'caso_aberto_e_conversa_pausada', case_id: pausa.caseId, message: MENSAGEM_DA_PAUSA_AO_MODELO };
+            }
+            if ('error' in pausa) {
+              passouParaAEquipe = false;
+              return pausa;
+            }
+            runLog.info('pausa com caso não se aplica — segue a passagem de sempre', { motivo: pausa.fallback });
+          }
           // ═══ O PISO: se o modelo não falou, o sistema fala ═══
           //
           // A descrição da tool manda avisar o lead ANTES de chamá-la, e a
@@ -6863,6 +6886,8 @@ async function executarTurnoDoAgente(
   // Sem a troca, o modelo continua lendo a instrução contrária ao gate.
   const casosLigados = agentConfig !== null && agentConfig.casesEnabled;
   aplicaAChaveDeAssuntoJuridico(rawTools, agentConfig?.handoffLegalEnabled, casosLigados);
+  // fork elllo (pausa-com-caso): a mesma ferramenta, com a descrição do que ela faz ali.
+  if (pausaComCaso(tenantId)) aplicaADescricaoDaPausa(rawTools);
 
   // Spec 15: snapshot mínimo do contexto disponível pro humano que for atender o
   // caso — campo de CONVENIÊNCIA pra UI, não load-bearing (nada aqui é relido pelo
