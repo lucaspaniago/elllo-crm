@@ -8,6 +8,7 @@ import {
 } from "@/lib/prospecting/midia-da-abordagem";
 import {
   problemaNoTextoDaSaida,
+  problemaNoTextoDaSaidaNoIdioma,
   TAMANHO_MAXIMO_DO_TEXTO_DA_SAIDA,
 } from "@/lib/prospecting/rodape-de-saida";
 import { normalizarTags, TAMANHO_MAXIMO_DA_TAG } from "@/lib/contacts/tag-normalizada";
@@ -201,6 +202,16 @@ export const campaignConfigSchema = z
     // avisar" para um detector que não reconhece isso, e continua recebendo. A
     // exigência da palavra NO IDIOMA é feita onde o locale é conhecido:
     // `validateConfig` (servidor) e o formulário da campanha.
+    // fork elllo (helo-numero): a saída com palavras da própria assistente ("é só me dizer que
+    // eu paro de mandar mensagens"), sem palavra fixa. Só vale para a organização em
+    // ABORDAGEM_EM_BALOES_ORGS (`worker.ts`); nas demais é ignorada e vale `texto_da_saida`.
+    // O bloqueio por "parar" segue na ingestão, independente do rodapé.
+    texto_da_saida_livre: z
+      .string()
+      .trim()
+      .max(TAMANHO_MAXIMO_DO_TEXTO_DA_SAIDA)
+      .refine((t) => problemaNoTextoDaSaidaNoIdioma(t, null, true) === null, "O texto da saída não pode ter link.")
+      .optional(),
     texto_da_saida: z
       .string()
       .trim()
