@@ -602,12 +602,16 @@ export async function sendNextCandidate(
     // reconhece é trocado pelo padrão em `rodape-de-saida.ts` — a saída não pode
     // depender da redação ter dado certo.
     // fork elllo (helo-numero): na organização em ABORDAGEM_EM_BALOES_ORGS (e sem mídia, que
-    // tem a legenda no 1º balão), a saída fecha a mensagem, no ÚLTIMO balão.
-    if (cfg.exit_offer === "first_message") {
+    // tem a legenda no 1º balão) a saída fecha a mensagem, no ÚLTIMO balão, com o texto
+    // livre da campanha (`texto_da_saida_livre`) quando houver. As demais: como sempre.
+    const emBaloes = abordagemEmBaloes(c.organization_id) && !comMidia;
+    if (!emBaloes && cfg.exit_offer === "first_message") baloes[0] = comSaida(baloes[0]!, locale, cfg.texto_da_saida);
+    if (emBaloes && cfg.exit_offer === "first_message") {
+      const livre = (cfg.texto_da_saida_livre ?? "").trim();
       const comA = colocarSaida(
         baloes,
-        (t) => comSaida(t, locale, cfg.texto_da_saida),
-        abordagemEmBaloes(c.organization_id) && !comMidia,
+        (t) => (livre ? comSaida(t, locale, livre, true) : comSaida(t, locale, cfg.texto_da_saida)),
+        true,
       );
       baloes.splice(0, baloes.length, ...comA);
     }
