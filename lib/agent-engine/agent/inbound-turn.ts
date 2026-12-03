@@ -1,5 +1,6 @@
+import { guardaContraRobo } from './conversa-com-robo';
 import { contemAssuntoComercialNaSaida, contemAssuntoComercialRestrito, comercialExigeHumano } from '@/lib/escalacao/assunto-comercial';
-import { passagemViraCaso } from "@/lib/escalacao/passagem-vira-caso";
+import { passagemViraCaso, protecaoContraRobo } from "@/lib/escalacao/passagem-vira-caso";
 import { emailDaHeloLigado } from "@/lib/email-da-helo/config";
 import { montarFerramentaDeEmail } from "@/lib/email-da-helo/ferramenta";
 import { contatoIndicadoLigado, montarFerramentaDeIndicado } from "@/lib/email-da-helo/indicado";
@@ -3275,6 +3276,10 @@ async function executarTurnoDoAgente(
   // Os três primeiros portões (recorte 5 do #636, `portoes/entrada.ts`), antes de
   // qualquer chamada de modelo. A ORDEM é contrato: pessoa na conversa → lista de
   // teste → janela de envio. Nenhum roda na prévia.
+  // fork elllo (robo1): conversa com atendimento automático e o limite de respostas sem humano.
+  // Ver `conversa-com-robo.ts`. Desligada (fora de PROTECAO_CONTRA_ROBO_ORGS), nada muda. Roda
+  // logo depois do portão da pessoa na conversa e antes da lista de teste (o lugar de antes).
+  let avisoDeRobo: string | null = null;
   let escoltarTetoDoAnonimo = false;
   if (!preview) {
     const turnoNaEntrada = {
@@ -3289,6 +3294,20 @@ async function executarTurnoDoAgente(
       log: runLog,
     };
     if (await pessoaNaConversa(turnoNaEntrada)) return;
+    if (input.conversationId && protecaoContraRobo(tenantId)) {
+      const guarda = await guardaContraRobo(pool, tenantId, input.conversationId).catch((e: unknown) => {
+        runLog.warn('[robo] guarda falhou; o turno segue como sempre', { error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
+        return null;
+      });
+      if (guarda?.pular) {
+        runLog.warn('[robo] turno pulado', { motivo: guarda.motivo, sinais: guarda.sinais, respostas: guarda.respostas, conversation_id: input.conversationId });
+        return;
+      }
+      if (guarda?.instrucao) {
+        avisoDeRobo = guarda.instrucao;
+        runLog.info('[robo] atendimento automático: uma frase curta e depois silêncio', { sinais: guarda.sinais, conversation_id: input.conversationId });
+      }
+    }
     const lista = await foraDaListaDeTeste(
       turnoNaEntrada,
       deps.knobs.allowlistTtlMs ?? ALLOWLIST_TTL_MS_PADRAO,
@@ -4026,7 +4045,7 @@ async function executarTurnoDoAgente(
   blocosNoIdioma(blocosResidentes, idiomaDaOrg).forEach((bloco, indice) => {
     blocosResidentes[indice] = bloco;
   });
-  const system = blocosResidentes.join('\n\n');
+  const system = blocosResidentes.join('\n\n') + (avisoDeRobo !== null ? `\n\n${avisoDeRobo}` : '');
 
   // Seam de canal (F2-25): o envio vai SÓ pela interface ChannelAdapter — o
   // default WAHA-via-CRM envolve o sink F2-06. Instanciado por job (o pool é
