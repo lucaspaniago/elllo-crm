@@ -57358,6 +57358,16 @@ grant  all on public.acervo_previas to service_role;
 comment on table public.acervo_previas is
   'Fork elllo (9006): a prévia de uma escrita no acervo (vale 30 minutos). Gravar aplica exatamente o que a prévia mostrou, uma vez só. Só o servidor lê e grava.';
 
+-- ---- fork elllo: reserva com datas combinadas e peça vendida com entrega (migration 9007) ----
+alter table public.acervo_pecas add column if not exists vendida_com_entrega_em timestamptz;
+
+comment on column public.acervo_pecas.vendida_com_entrega_em is
+  'Fork elllo (9007): a peça foi vendida e só sai para a compradora depois das locações já marcadas. Preenchida = nenhuma reserva nova; nula = sem a marca.';
+
+alter table public.acervo_previas drop constraint if exists acervo_previas_acao_check;
+alter table public.acervo_previas add constraint acervo_previas_acao_check
+  check (acao in ('cadastro', 'publicar', 'status', 'reserva', 'cancelar_reserva', 'datas_reserva', 'venda_com_entrega'));
+
 -- ---- #3042: desmarcar o exemplo tira do RAG os trechos já aprendidos da conversa (migration 0688) ----
 -- Desmarcar `usable_for_rag` só impedia ingestões futuras; os `ai_chunks` já gravados da conversa
 -- seguiam alcançáveis por `retrieve_top_k_chunks`. A função remove os trechos cujo
