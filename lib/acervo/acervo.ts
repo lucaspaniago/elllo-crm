@@ -150,13 +150,15 @@ export interface Peca {
   publicada: boolean;
   vezes_alugada: number;
   fotos: number;
+  /** 9007: vendida, sai para a compradora depois das locações já marcadas (nenhuma reserva nova). */
+  vendida_com_entrega: boolean;
 }
 
 type LinhaDaPeca = Record<string, unknown> & { id: string };
 
 const SELECT_PECA = `select ap.id, ap.codigo, ap.modelo, ap.cor, ap.tamanho, ap.uso,
        ap.preco_venda_cents::text as preco_venda_cents, ap.preco_locacao_cents::text as preco_locacao_cents,
-       ap.descricao, ap.observacoes, ap.status, ap.publicada, ap.vezes_alugada,
+       ap.descricao, ap.observacoes, ap.status, ap.publicada, ap.vezes_alugada, ap.vendida_com_entrega_em,
        coalesce(cardinality(cp.fotos), 0) as n_fotos
   from public.acervo_pecas ap
   join public.catalog_products cp on cp.organization_id = ap.organization_id and cp.id = ap.id`;
@@ -178,6 +180,7 @@ function pecaDaLinha(l: LinhaDaPeca): Peca {
     publicada: l.publicada === true,
     vezes_alugada: Number(l.vezes_alugada ?? 0),
     fotos: Number(l.n_fotos ?? 0),
+    vendida_com_entrega: l.vendida_com_entrega_em != null,
   };
 }
 
@@ -213,7 +216,7 @@ export function espelhoNoCatalogo(p: Pick<Peca, "modelo" | "cor" | "tamanho" | "
 
 // ── as prévias ───────────────────────────────────────────────────────────────
 
-type AcaoDaPrevia = "cadastro" | "publicar" | "status" | "reserva" | "cancelar_reserva";
+type AcaoDaPrevia = "cadastro" | "publicar" | "status" | "reserva" | "cancelar_reserva" | "datas_reserva" | "venda_com_entrega";
 export type Previa = { ok: true; id_previa: string; expira_em: string; vai_gravar: Record<string, unknown>; [k: string]: unknown };
 
 async function guardarPrevia(db: Consulta, org: string, acao: AcaoDaPrevia, dados: Record<string, unknown>, fotos: string[], tokenId: string | null) {
@@ -359,7 +362,7 @@ export async function previaPublicar(db: Db, org: string, codigoBruto: string, p
   if (!l) return falha("peca_inexistente", 404, "Não achei peça com esse código.");
   const peca = pecaDaLinha(l);
   if (peca.publicada === publicar) return falha("nada_muda", 422, publicar ? "A peça já está publicada." : "A peça já não está publicada.");
-  if (publicar && peca.status === "vendida") return falha("peca_vendida", 409, "Peça vendida não é publicada.");
+  if (publicar && (peca.status === "vendida" || peca.vendida_com_entrega)) return falha("peca_vendida", 409, "Peça vendida não é publicada.");
   const p = await guardarPrevia(db, org, "publicar", { peca_id: l.id, codigo: peca.codigo, de: peca.publicada, para: publicar }, [], tokenId);
   return { ok: true, ...p, vai_gravar: { codigo: peca.codigo, publicada_antes: peca.publicada, publicada_depois: publicar }, peca };
 }
@@ -396,16 +399,23 @@ export async function previaStatus(db: Db, org: string, codigoBruto: string, par
 
 // reserva
 
+/** 9007: as datas combinadas valem se cercam a festa (retirada <= evento < devolução), como a CHECK da 9006. */
+export function datasCombinadasValidas(dataEvento: string, retirada: string, devolucao: string): boolean {
+  return dataValida(dataEvento) && dataValida(retirada) && dataValida(devolucao) && retirada <= dataEvento && dataEvento < devolucao;
+}
+const VENDIDA_COM_ENTREGA = "Esta peça foi vendida e só sai para a compradora depois das locações já marcadas: não aceita reserva nova.";
+
 interface Conflito { reserva_id: string; data_evento: string; retirada: string; devolucao: string; cliente: string | null }
 
-async function conflitos(db: Consulta, org: string, pecaId: string, retirada: string, devolucao: string): Promise<Conflito[]> {
+async function conflitos(db: Consulta, org: string, pecaId: string, retirada: string, devolucao: string, ignorar: string | null = null): Promise<Conflito[]> {
   const { rows } = await db.query(
     `select id as reserva_id, data_evento::text, retirada::text, devolucao::text, cliente
        from public.acervo_reservas
       where organization_id = $1 and peca_id = $2 and status = 'ativa'
         and retirada <= $4::date and devolucao >= $3::date
+        and ($5::uuid is null or id <> $5::uuid)
       order by retirada`,
-    [org, pecaId, retirada, devolucao],
+    [org, pecaId, retirada, devolucao, ignorar],
   );
   return rows as Conflito[];
 }
@@ -413,10 +423,13 @@ async function conflitos(db: Consulta, org: string, pecaId: string, retirada: st
 export async function previaReserva(
   db: Db,
   org: string,
-  entrada: { codigo: string; data_evento: string; cliente?: string | null; observacoes?: string | null },
+  entrada: { codigo: string; data_evento: string; retirada?: string | null; devolucao?: string | null; cliente?: string | null; observacoes?: string | null },
   tokenId: string | null,
   agora: Date = new Date(),
 ): Promise<Previa | Falha> {
+  const combinadas = entrada.retirada != null || entrada.devolucao != null;
+  if (combinadas && (entrada.retirada == null || entrada.devolucao == null || !datasCombinadasValidas(entrada.data_evento, entrada.retirada, entrada.devolucao)))
+    return falha("datas_invalidas", 422, "Retirada e devolução vão juntas (AAAA-MM-DD), com a retirada até o dia da festa e a devolução depois dele.");
   if (!dataValida(entrada.data_evento)) return falha("data_invalida", 422, "A data do evento vai no formato AAAA-MM-DD.");
   const codigo = normalizarCodigo(entrada.codigo);
   const l = codigo ? await pecaPorCodigo(db, org, codigo) : null;
@@ -424,9 +437,10 @@ export async function previaReserva(
   const peca = pecaDaLinha(l);
   if (peca.uso === "venda") return falha("peca_so_de_venda", 422, "Esta peça é só de venda.");
   if (peca.status === "vendida") return falha("peca_vendida", 409, "Esta peça já foi vendida.");
+  if (peca.vendida_com_entrega) return falha("peca_vendida", 409, VENDIDA_COM_ENTREGA);
   const fuso = await fusoDaOrganizacao(db, org).catch(() => FUSO_PADRAO);
   if (entrada.data_evento < hojeNoFuso(agora, fuso)) return falha("data_no_passado", 422, "A data do evento já passou.");
-  const janela = janelaDaReserva(entrada.data_evento, fuso);
+  const janela = combinadas ? { retirada: entrada.retirada!, devolucao: entrada.devolucao! } : janelaDaReserva(entrada.data_evento, fuso);
   const ocupada = await conflitos(db, org, l.id, janela.retirada, janela.devolucao);
   if (ocupada.length > 0) {
     return falha("peca_ocupada", 409, "A peça já está reservada nesse período.", { ...janela, conflitos: ocupada });
@@ -435,6 +449,7 @@ export async function previaReserva(
     codigo: peca.codigo,
     data_evento: entrada.data_evento,
     ...janela,
+    datas_combinadas: combinadas,
     cliente: limparTexto(entrada.cliente)?.slice(0, 200) ?? null,
     observacoes: limparTexto(entrada.observacoes)?.slice(0, 1000) ?? null,
   };
@@ -456,6 +471,72 @@ export async function previaCancelarReserva(db: Db, org: string, reservaId: stri
   const campos = { reserva_id: r.id, codigo: r.codigo, data_evento: r.data_evento, retirada: r.retirada, devolucao: r.devolucao, cliente: r.cliente };
   const p = await guardarPrevia(db, org, "cancelar_reserva", campos, [], tokenId);
   return { ok: true, ...p, vai_gravar: { ...campos, status_depois: "cancelada" } };
+}
+
+// 9007: mudar as datas de uma reserva ativa
+
+export async function previaDatasReserva(
+  db: Db,
+  org: string,
+  entrada: { reserva_id: string; retirada: string; devolucao: string },
+  tokenId: string | null,
+): Promise<Previa | Falha> {
+  const { rows } = await db.query(
+    `select r.id, r.peca_id, r.status, r.data_evento::text, r.retirada::text, r.devolucao::text, r.cliente, ap.codigo
+       from public.acervo_reservas r
+       join public.acervo_pecas ap on ap.organization_id = r.organization_id and ap.id = r.peca_id
+      where r.organization_id = $1 and r.id = $2`,
+    [org, entrada.reserva_id],
+  );
+  const r = rows[0] as { id: string; peca_id: string; status: string; data_evento: string; retirada: string; devolucao: string; cliente: string | null; codigo: string } | undefined;
+  if (!r || r.status !== "ativa") return falha("reserva_inexistente", 404, "Não achei reserva ativa com esse id.");
+  if (!datasCombinadasValidas(r.data_evento, entrada.retirada, entrada.devolucao))
+    return falha("datas_invalidas", 422, `A retirada vai até ${r.data_evento} (o dia da festa) e a devolução depois dele (AAAA-MM-DD).`);
+  if (r.retirada === entrada.retirada && r.devolucao === entrada.devolucao) return falha("nada_muda", 422, "A reserva já tem essas datas.");
+  const ocupada = await conflitos(db, org, r.peca_id, entrada.retirada, entrada.devolucao, r.id);
+  if (ocupada.length > 0) return falha("peca_ocupada", 409, "A peça tem outra reserva nesse período.", { conflitos: ocupada });
+  const campos = {
+    reserva_id: r.id,
+    codigo: r.codigo,
+    data_evento: r.data_evento,
+    cliente: r.cliente,
+    antes: { retirada: r.retirada, devolucao: r.devolucao },
+    depois: { retirada: entrada.retirada, devolucao: entrada.devolucao },
+  };
+  const p = await guardarPrevia(db, org, "datas_reserva", { peca_id: r.peca_id, ...campos }, [], tokenId);
+  return { ok: true, ...p, vai_gravar: campos };
+}
+
+// 9007: a peça vendida com entrega depois das locações já marcadas
+
+export async function previaVendaComEntrega(
+  db: Db,
+  org: string,
+  codigoBruto: string,
+  marcar: boolean,
+  motivo: string | null,
+  tokenId: string | null,
+): Promise<Previa | Falha> {
+  const codigo = normalizarCodigo(codigoBruto);
+  const l = codigo ? await pecaPorCodigo(db, org, codigo) : null;
+  if (!l) return falha("peca_inexistente", 404, "Não achei peça com esse código.");
+  const peca = pecaDaLinha(l);
+  if (marcar && peca.uso === "locacao") return falha("peca_so_de_locacao", 422, "Esta peça é só de locação.");
+  if (marcar && peca.status === "vendida") return falha("peca_vendida", 409, "Esta peça já está como vendida.");
+  if (peca.vendida_com_entrega === marcar)
+    return falha("nada_muda", 422, marcar ? "A peça já está marcada como vendida com entrega." : "A peça não tem a marca de vendida com entrega.");
+  const { rows } = await db.query(
+    `select id as reserva_id, data_evento::text, retirada::text, devolucao::text, cliente
+       from public.acervo_reservas
+      where organization_id = $1 and peca_id = $2 and status = 'ativa'
+      order by retirada`,
+    [org, l.id],
+  );
+  const despublica = marcar && peca.publicada;
+  const m = limparTexto(motivo)?.slice(0, 500) ?? null;
+  const campos = { codigo: peca.codigo, marcar, motivo: m, despublica, reservas_que_seguem: rows as Conflito[] };
+  const p = await guardarPrevia(db, org, "venda_com_entrega", { peca_id: l.id, de: peca.vendida_com_entrega, ...campos }, [], tokenId);
+  return { ok: true, ...p, vai_gravar: campos, peca };
 }
 
 // ── gravar ───────────────────────────────────────────────────────────────────
@@ -541,7 +622,7 @@ async function aplicarStatus(c: pg.PoolClient, org: string, d: Record<string, un
 async function aplicarReserva(c: pg.PoolClient, org: string, d: Record<string, unknown>): Promise<Aplicado> {
   const l = await pecaPorId(c, org, String(d.peca_id), true);
   if (!l) return falha("peca_inexistente", 404, "A peça não existe mais.");
-  if (l.status === "vendida") return mudou("A peça foi vendida depois da prévia.");
+  if (l.status === "vendida" || l.vendida_com_entrega_em != null) return mudou("A peça foi vendida depois da prévia.");
   const retirada = String(d.retirada);
   const devolucao = String(d.devolucao);
   const ocupada = await conflitos(c, org, l.id, retirada, devolucao);
@@ -576,6 +657,46 @@ async function aplicarCancelarReserva(c: pg.PoolClient, org: string, d: Record<s
   return { reserva: { reserva_id: d.reserva_id, codigo: d.codigo, data_evento: d.data_evento, status: "cancelada" } };
 }
 
+async function aplicarDatasReserva(c: pg.PoolClient, org: string, d: Record<string, unknown>): Promise<Aplicado> {
+  const antes = d.antes as { retirada: string; devolucao: string };
+  const depois = d.depois as { retirada: string; devolucao: string };
+  const { rows } = await c.query(
+    `select id, peca_id, status, retirada::text, devolucao::text from public.acervo_reservas
+      where organization_id = $1 and id = $2 for update`,
+    [org, d.reserva_id],
+  );
+  const r = rows[0] as { id: string; peca_id: string; status: string; retirada: string; devolucao: string } | undefined;
+  if (!r || r.status !== "ativa") return mudou("A reserva já não está ativa.");
+  if (r.retirada !== antes.retirada || r.devolucao !== antes.devolucao) return mudou("As datas da reserva mudaram depois da prévia.");
+  await pecaPorId(c, org, r.peca_id, true); // a mesma trava da reserva nova: duas escritas na peça não se cruzam
+  const ocupada = await conflitos(c, org, r.peca_id, depois.retirada, depois.devolucao, r.id);
+  if (ocupada.length > 0) return mudou("A peça foi reservada nesse período depois da prévia.", { conflitos: ocupada });
+  await c.query(
+    `update public.acervo_reservas set retirada = $3::date, devolucao = $4::date where organization_id = $1 and id = $2`,
+    [org, r.id, depois.retirada, depois.devolucao],
+  );
+  return { reserva: { reserva_id: r.id, codigo: d.codigo, data_evento: d.data_evento, ...depois, status: "ativa" } };
+}
+
+async function aplicarVendaComEntrega(c: pg.PoolClient, org: string, d: Record<string, unknown>): Promise<Aplicado> {
+  const l = await pecaPorId(c, org, String(d.peca_id), true);
+  if (!l) return falha("peca_inexistente", 404, "A peça não existe mais.");
+  if ((l.vendida_com_entrega_em != null) !== d.de) return mudou("A marca de venda da peça mudou depois da prévia.");
+  const marcar = d.marcar === true;
+  const publicada = d.despublica === true ? false : l.publicada === true;
+  await c.query(
+    `update public.acervo_pecas
+        set vendida_com_entrega_em = case when $3 then now() else null end, publicada = $4,
+            publicada_em = case when $4 then publicada_em else null end
+      where organization_id = $1 and id = $2`,
+    [org, l.id, marcar, publicada],
+  );
+  if (d.despublica === true) {
+    await c.query(`update public.catalog_products set ativo = false where organization_id = $1 and id = $2`, [org, l.id]);
+  }
+  return { peca: pecaDaLinha((await pecaPorId(c, org, l.id))!) };
+}
+
 export async function gravarPrevia(db: Db, org: string, idPrevia: string): Promise<Gravado | Falha> {
   const c = await db.connect();
   try {
@@ -603,6 +724,8 @@ export async function gravarPrevia(db: Db, org: string, idPrevia: string): Promi
       : p.acao === "publicar" ? await aplicarPublicar(c, org, p.dados)
       : p.acao === "status" ? await aplicarStatus(c, org, p.dados)
       : p.acao === "reserva" ? await aplicarReserva(c, org, p.dados)
+      : p.acao === "datas_reserva" ? await aplicarDatasReserva(c, org, p.dados)
+      : p.acao === "venda_com_entrega" ? await aplicarVendaComEntrega(c, org, p.dados)
       : await aplicarCancelarReserva(c, org, p.dados);
     if (ehFalha(r)) {
       await c.query("rollback");
@@ -695,7 +818,7 @@ export async function disponibilidade(db: Consulta, org: string, dataEvento: str
            and x.retirada <= $${r}::date and x.devolucao >= $${r - 1}::date
       ) as ocupada_por
        from (${SELECT_PECA.replace("select ap.id,", "select ap.organization_id as org, ap.id,")}
-              where ap.organization_id = $1 and ap.uso in ('locacao', 'ambos') and ap.status <> 'vendida'${onde}
+              where ap.organization_id = $1 and ap.uso in ('locacao', 'ambos') and ap.status <> 'vendida' and ap.vendida_com_entrega_em is null${onde}
               order by ap.codigo limit ${limite}) q`,
     args,
   );
