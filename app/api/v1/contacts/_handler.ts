@@ -811,6 +811,7 @@ export async function createContactHandler(
   await audit({
     action: "contact.created",
     actorUserId: a.actorUserId,
+    ...(a.actorApiTokenId ? { actorApiTokenId: a.actorApiTokenId } : {}),
     organizationId: contact.organization_id,
     resourceType: "contact",
     resourceId: contact.id,

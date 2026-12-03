@@ -28,6 +28,10 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 import { listContactsHandler, createContactHandler } from "./_handler";
+import { z } from "zod";
+import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
+import { encontrarContatoExistente, type Achado } from "@/lib/contacts/encontrar-contato";
+import { getWahaClient } from "@/lib/waha/client";
 
 export const dynamic = "force-dynamic";
 
@@ -176,6 +180,7 @@ export async function POST(req: NextRequest): Promise<Response> {
   if (supportDenied) return supportDenied;
 
   const requestId = randomUUID();
+  if (extractBearer(req.headers.get("authorization"))) return criarPorToken(req, requestId);
   const supabase = await createClient();
   // spec 13 §4: escrita é agent+ (viewer é read-only).
   const authz = await requireRole("agent", { requestId, resource: "contacts" });
@@ -225,4 +230,99 @@ export async function POST(req: NextRequest): Promise<Response> {
     }
     throw err;
   }
+}
+
+/**
+ * POST por TOKEN (fork elllo, foto2): "encontra ou cria". Token `dsk_` com `mcp:write` e papel
+ * `manager`; a organização sai da linha do token. Antes de criar, procura o contato que já
+ * existe (`lib/contacts/encontrar-contato.ts`: LID, telefone com e sem o 9, telefones extras,
+ * e-mail) e devolve o existente com 200 e `ja_existia: true`, sem mexer nele. Senão cria (201).
+ * `is_personal: true` faz o contato nascer pessoal, fora da operação e sem conversa aberta.
+ * A sessão de navegador segue o caminho de sempre, com o 409 `contact_exists`.
+ */
+async function criarPorToken(req: NextRequest, requestId: string): Promise<Response> {
+  const authz = await resolveAuthDual(req, { requestId, resource: "contacts", role: "manager", scope: "mcp:write" });
+  if (!authz.ok) return authz.response;
+  const teto = await tetoDeEscritaDoToken(authz, "contacts", requestId);
+  if (teto) return teto;
+  if (authz.via !== "token") return fail("forbidden", "Só por token.", 403, { requestId });
+  if (authz.actor.type === "module") {
+    return fail(MODULO_NAO_ENTRA_AQUI, MENSAGEM_DA_RECUSA_DO_MODULO[MODULO_NAO_ENTRA_AQUI], 403, { requestId });
+  }
+  const org = authz.organizationId;
+  const admin = createAdminClient();
+  const perfil = await perfilDaOrganizacao(admin, org);
+
+  let input;
+  try {
+    input = await validateRequest(contactCreateSchemaDoPais(perfil).extend({ is_personal: z.boolean().optional() }), req);
+  } catch (err) {
+    if (err instanceof ApiError) {
+      return fail(err.code, err.message, err.status, { details: err.details as Record<string, unknown> | undefined, requestId });
+    }
+    throw err;
+  }
+  const { is_personal: pessoal, ...dados } = input as ContactCreate & { is_personal?: boolean };
+
+  const existente = (achado: Achado) => fichaExistente(admin, org, achado, requestId);
+  const achado = await encontrarContatoExistente(admin, org, dados, lidPeloCanal(admin, org));
+  if (achado) return existente(achado);
+
+  let criado: Awaited<ReturnType<typeof createContactHandler>>;
+  try {
+    criado = await createContactHandler(
+      admin,
+      { organization_id: org, actor: authz.actor, requestId },
+      dados as ContactCreate,
+      undefined,
+      { porta: pessoal ? "pessoal" : "manual" },
+    );
+  } catch (err) {
+    // Corrida: outro pedido criou entre a busca e o insert. A trava única do banco decide.
+    const id = err instanceof ApiError && err.status === 409 ? (err.details as { contact_id?: string } | undefined)?.contact_id : undefined;
+    if (id) return existente({ id, achado_por: "telefone" });
+    if (err instanceof ApiError) {
+      return fail(err.code, err.message, err.status, { details: err.details as Record<string, unknown> | undefined, requestId });
+    }
+    throw err;
+  }
+  const contato = criado as { id: string } & Record<string, unknown>;
+  if (pessoal) {
+    const { error } = await admin
+      .from("contacts")
+      .update({ is_personal: true, personal_owner_user_id: null })
+      .eq("organization_id", org)
+      .eq("id", contato.id);
+    if (error) return fail("internal_error", "Contato criado, mas não foi possível marcá-lo como pessoal.", 500, { requestId, details: { contact_id: contato.id } });
+  }
+  return ok({ ...contato, ...(pessoal ? { is_personal: true } : {}), ja_existia: false }, { status: 201, requestId });
+}
+
+async function fichaExistente(admin: SupabaseClient, org: string, achado: Achado, requestId: string): Promise<Response> {
+  const { data } = await admin
+    .from("contacts")
+    .select("id, name, display_name, phone_number, email, is_personal, tags, source, created_at")
+    .eq("organization_id", org)
+    .eq("id", achado.id)
+    .maybeSingle();
+  if (!data) return fail("internal_error", "Contato encontrado, mas não foi possível lê-lo.", 500, { requestId });
+  return ok({ ...(data as Record<string, unknown>), ja_existia: true, achado_por: achado.achado_por }, { status: 200, requestId });
+}
+
+/** O LID do telefone pelo canal WAHA da organização, se houver um ligado. Falha = "não sei". */
+function lidPeloCanal(admin: SupabaseClient, org: string) {
+  return async (telefone: string): Promise<string | null> => {
+    const waha = getWahaClient();
+    if (!waha) return null;
+    const { data } = await admin
+      .from("channel_sessions")
+      .select("waha_session_name")
+      .eq("organization_id", org)
+      .eq("provider", "waha")
+      .is("archived_at", null)
+      .eq("status", "WORKING")
+      .limit(1);
+    const sessao = (data as Array<{ waha_session_name: string | null }> | null)?.[0]?.waha_session_name;
+    return sessao ? waha.resolveLidForPhone(sessao, telefone) : null;
+  };
 }
