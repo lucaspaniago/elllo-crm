@@ -49,7 +49,7 @@ describe("a primeira mensagem sabe a hora de parede da organização", () => {
   it("organização fora da lista: o system é o de sempre, sem ## Agora", async () => {
     vi.stubEnv("SAUDACAO_PELA_HORA_ORGS", "");
     await gerarAbordagemDeFormulario({} as never, {} as never, { ...ENTRADA, agora: new Date("2026-12-03T17:00:00.000Z") });
-    expect(chamadas[0].system).not.toContain("## Agora");
+    expect(chamadas[0]!.system).not.toContain("## Agora");
   });
 
   it("13h de Campo Grande (17h UTC) entra no system como ## Agora", async () => {
@@ -59,7 +59,7 @@ describe("a primeira mensagem sabe a hora de parede da organização", () => {
     });
     expect(r.ok).toBe(true);
     expect(chamadas).toHaveLength(1);
-    const system = chamadas[0].system;
+    const system = chamadas[0]!.system;
     expect(system).toContain("## Agora");
     expect(system).toContain("quinta-feira, 03/12/2026, 13:00 (America/Campo_Grande)");
     // O bloco vem DEPOIS do prompt do agente e do modo: o prefixo estável não muda.
@@ -69,6 +69,6 @@ describe("a primeira mensagem sabe a hora de parede da organização", () => {
 
   it("sem relógio injetado usa o instante atual (não fica sem hora)", async () => {
     await gerarAbordagemDeFormulario({} as never, {} as never, ENTRADA);
-    expect(chamadas[0].system).toMatch(/## Agora\n[a-zç-]+, \d{2}\/\d{2}\/\d{4}, \d{2}:\d{2} \(America\/Campo_Grande\)/);
+    expect(chamadas[0]!.system).toMatch(/## Agora\n[a-zç-]+, \d{2}\/\d{2}\/\d{4}, \d{2}:\d{2} \(America\/Campo_Grande\)/);
   });
 });
