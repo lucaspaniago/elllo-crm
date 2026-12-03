@@ -391,6 +391,9 @@ const envSchema = z.object({
   // (abertura/recados-abertos.ts) e a recusa de caso aberto sai sem cerca falada
   // (human-cases.ts). Vazio = o de sempre. O motor lê direto de process.env.
   SONDAR_E_MISSAO_ORGS: z.string().optional().default(''),
+  // Fork elllo (entrada1): de quanto em quanto o worker põe na conversa os e-mails que o leitor
+  // da caixa deixou (lib/email-da-helo/entrada.ts). 0 = OFF (o padrão).
+  EMAIL_DA_HELO_ENTRADA_INTERVAL_MS: z.coerce.number().int().min(0).default(0),
   // Fork elllo (teste1): orgs em que POST /api/v1/hermes/teste responde. Vazio = desligado.
   TESTE_DO_HERMES_ORGS: z.string().optional().default(''),
   // Fork elllo (saida1): orgs com a saída bloqueada (lib/channels/saida-bloqueada.ts). Vazio = o de sempre.
