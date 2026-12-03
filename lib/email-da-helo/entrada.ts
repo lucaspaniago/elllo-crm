@@ -36,7 +36,9 @@ import type { createAdminClient } from "@/lib/supabase/admin";
 
 import { emailDaHeloLigado } from "./config";
 import { EVENTO_ENVIADO } from "./registro";
-import { normalizarEmail } from "./regras";
+import { cortarComAviso, normalizarEmail } from "./regras";
+import { rodadaDosAdiadosReal } from "./adiados";
+import type { LlmEdgeConfig } from "@/lib/agent-engine/edge/llm/run-model-call";
 
 type Q = Pick<pg.Pool, "query">;
 type Admin = ReturnType<typeof createAdminClient>;
@@ -56,7 +58,7 @@ export interface EmailQueChegou {
 /** Corpo da linha na conversa: o que a equipe vê e o que a assistente lê. */
 export function corpoDaEntrada(e: EmailQueChegou): string {
   const quem = e.de_nome?.trim() ? `${e.de_nome.trim()} <${e.de}>` : e.de;
-  return `[E-mail recebido de ${quem}]\nAssunto: ${e.assunto}\n\n${e.texto.trim().slice(0, 6000)}`;
+  return `[E-mail recebido de ${quem}]\nAssunto: ${e.assunto}\n\n${cortarComAviso(e.texto.trim(), 14000)}`;
 }
 
 /** Conversa de destino. `null` = ninguém do CRM (não devia chegar aqui). */
@@ -160,7 +162,7 @@ export async function entregarEmail(
     reason: `E-mail de ${e.de}: ${e.assunto}`.slice(0, 500),
     sourceModule: "email_da_helo",
     sourceId: messageId,
-    payload: { ...meta.email_da_helo.recebido, texto: e.texto.slice(0, 6000) },
+    payload: { ...meta.email_da_helo.recebido, texto: cortarComAviso(e.texto, 14000) },
   });
 
   // O MESMO pós-entrada do canal. Nada aqui derruba a gravação (ele falha para dentro).
@@ -232,9 +234,13 @@ export async function rodadaDaEntrada(
 
 /** Laço do worker (padrão do dossiê ao fechar). Sem intervalo, fica desligado. */
 export async function runEntradaDeEmailLoop(
-  db: Q,
+  db: pg.Pool,
   admin: Admin,
-  opts: { intervalMs: number; log: { info: (m: string, e?: Record<string, unknown>) => void; warn: (m: string, e?: Record<string, unknown>) => void } },
+  opts: {
+    intervalMs: number;
+    llmCfg: LlmEdgeConfig;
+    log: { info: (m: string, e?: Record<string, unknown>) => void; warn: (m: string, e?: Record<string, unknown>) => void };
+  },
   signal: AbortSignal,
 ): Promise<void> {
   while (!signal.aborted) {
@@ -248,6 +254,15 @@ export async function runEntradaDeEmailLoop(
       if (r.gravados + r.outros > 0) opts.log.info("e-mail da assistente: rodada da entrada", { ...r });
     } catch (err) {
       opts.log.warn("e-mail da assistente: rodada da entrada falhou", {
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+      });
+    }
+    // Fork elllo (adiado1): o e-mail que não saiu tenta de novo em horário útil.
+    try {
+      const a = await rodadaDosAdiadosReal(db, opts.llmCfg);
+      if (a.enviados + a.descartados + a.falhos > 0) opts.log.info("e-mail da assistente: rodada dos adiados", { ...a });
+    } catch (err) {
+      opts.log.warn("e-mail da assistente: rodada dos adiados falhou", {
         error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
       });
     }

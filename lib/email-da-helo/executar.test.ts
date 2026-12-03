@@ -12,7 +12,13 @@ vi.mock("./registro", () => ({
   registrarEnvio: vi.fn(async () => ({ leadId: "lead-1", destinoContatoId: "ct-2" })),
 }));
 
+vi.mock("./adiados", async () => {
+  const real = await vi.importActual<typeof import("./adiados")>("./adiados");
+  return { ...real, registrarAdiado: vi.fn(async () => "novo") };
+});
+
 const registro = await import("./registro");
+const adiados = await import("./adiados");
 const { executarEmail } = await import("./executar");
 const { configDoEmailSchema } = await import("./config");
 
@@ -97,6 +103,33 @@ describe("executarEmail", () => {
       ok: false,
       codigo: "limite_do_dia",
     });
+  });
+
+  it("limite do dia no turno: o pedido vira ADIADO e a mensagem diz que sai sozinho", async () => {
+    vi.mocked(registro.contarEnvios).mockResolvedValue({ abordagensAoDestino: 0, abordagensHoje: 3, emailsHoje: 3 });
+    vi.mocked(adiados.registrarAdiado).mockClear();
+    const { d } = deps({ lerChave: async () => "re_chave_de_teste_123" });
+    const r = await executarEmail(d, base);
+    expect(r).toMatchObject({ ok: false, codigo: "limite_do_dia" });
+    if (r.ok) throw new Error("não devia passar");
+    expect(r.mensagem).toContain("sai sozinho");
+    expect(vi.mocked(adiados.registrarAdiado)).toHaveBeenCalledWith(
+      d.pool,
+      expect.objectContaining({ para: "contato@cliente.com.br", motivo: "abordagem", conversationId: "cv-1" }),
+      "limite_do_dia",
+    );
+    // prévia, ensaio e a tentativa do próprio adiado não geram adiado
+    vi.mocked(adiados.registrarAdiado).mockClear();
+    await executarEmail(d, { ...base, ensaio: true });
+    await executarEmail(d, { ...base, deAdiado: true });
+    expect(vi.mocked(adiados.registrarAdiado)).not.toHaveBeenCalled();
+  });
+
+  it("endereço desconhecido NÃO vira adiado (não adianta repetir)", async () => {
+    vi.mocked(adiados.registrarAdiado).mockClear();
+    const { d } = deps({ lerChave: async () => "re_chave_de_teste_123" });
+    await executarEmail(d, { ...base, para: "outro@x.com.br" });
+    expect(vi.mocked(adiados.registrarAdiado)).not.toHaveBeenCalled();
   });
 
   it("texto recusado ganha uma segunda redação com o motivo", async () => {

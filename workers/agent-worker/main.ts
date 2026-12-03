@@ -437,7 +437,7 @@ export async function startWorker(
       ? runEntradaDeEmailLoop(
           pool,
           createAdminClient(),
-          { intervalMs: env.EMAIL_DA_HELO_ENTRADA_INTERVAL_MS, log },
+          { intervalMs: env.EMAIL_DA_HELO_ENTRADA_INTERVAL_MS, llmCfg: llmEdgeConfigFromEnv(env), log },
           loopsAbort.signal,
         )
       : Promise.resolve();

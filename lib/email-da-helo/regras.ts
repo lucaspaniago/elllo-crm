@@ -18,6 +18,12 @@ export function normalizarEmail(e: string): string {
 
 const EMAIL_NO_TEXTO = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 
+/** Corta com aviso: quem lê sabe que faltou texto (nunca corta calado). */
+export function cortarComAviso(t: string, teto: number): string {
+  if (t.length <= teto) return t;
+  return `${t.slice(0, teto).trimEnd()}\n\n[texto cortado: ${t.length - teto} caracteres a mais; original na caixa de e-mail]`;
+}
+
 /** Endereços que aparecem num texto livre (minúsculos, sem repetição). */
 export function emailsNoTexto(texto: string): string[] {
   const achados = texto.match(EMAIL_NO_TEXTO) ?? [];
