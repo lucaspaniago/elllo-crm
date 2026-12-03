@@ -59,7 +59,7 @@ function query(sql: string, p: unknown[] = []): { rows: unknown[] } {
     return { rows: r ? [{ ...r }] : [] };
   }
   if (s.includes("from public.acervo_reservas") && s.includes("retirada <= $4::date")) {
-    const [, pecaId, retirada, devolucao, ignorar] = p as string[];
+    const [, pecaId, retirada, devolucao, ignorar] = p as [unknown, string, string, string, string | null];
     return {
       rows: reservas
         .filter((x) => x.peca_id === pecaId && x.status === "ativa" && x.retirada <= devolucao && x.devolucao >= retirada && x.id !== ignorar)
@@ -132,7 +132,7 @@ describe("datas combinadas (previa_reserva com retirada e devolução)", () => {
     reservas.push(reservaDe("r-outra", "2026-12-13", "2026-12-16", "2026-12-15"));
     const r = await previaReserva(db, ORG, { codigo: "A-0007", data_evento: "2026-12-12", retirada: "2026-12-09", devolucao: "2026-12-14" }, "tok", AGORA);
     expect(r).toMatchObject({ ok: false, erro: "peca_ocupada", status: 409 });
-    expect((r as { extra: { conflitos: unknown[] } }).extra.conflitos).toHaveLength(1);
+    expect((r as unknown as { extra: { conflitos: unknown[] } }).extra.conflitos).toHaveLength(1);
   });
 });
 
@@ -171,7 +171,7 @@ describe("peça vendida com entrega depois (marca da 9007)", () => {
     reservas.push(reservaDe("r-1", "2026-12-11", "2026-12-14", "2026-12-12"));
     const pv = await previaVendaComEntrega(db, ORG, "A-0007", true, "vendida para a Ana, entrega dia 15", "tok");
     expect(pv).toMatchObject({ ok: true, vai_gravar: { marcar: true, despublica: true } });
-    expect((pv as { vai_gravar: { reservas_que_seguem: unknown[] } }).vai_gravar.reservas_que_seguem).toHaveLength(1);
+    expect((pv as unknown as { vai_gravar: { reservas_que_seguem: unknown[] } }).vai_gravar.reservas_que_seguem).toHaveLength(1);
     expect(await gravarPrevia(db, ORG, (pv as { id_previa: string }).id_previa)).toMatchObject({ ok: true, acao: "venda_com_entrega" });
     expect(peca.vendida_com_entrega_em).not.toBeNull();
     expect(peca.publicada).toBe(false);

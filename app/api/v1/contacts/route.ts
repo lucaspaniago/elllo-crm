@@ -31,7 +31,7 @@ import { listContactsHandler, createContactHandler } from "./_handler";
 import { z } from "zod";
 import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
 import { encontrarContatoExistente, type Achado } from "@/lib/contacts/encontrar-contato";
-import { getWahaClient } from "@/lib/waha/client";
+import { lidDoTelefoneNoCanal } from "@/lib/channels/lid-do-telefone";
 
 export const dynamic = "force-dynamic";
 
@@ -265,7 +265,7 @@ async function criarPorToken(req: NextRequest, requestId: string): Promise<Respo
   const { is_personal: pessoal, ...dados } = input as ContactCreate & { is_personal?: boolean };
 
   const existente = (achado: Achado) => fichaExistente(admin, org, achado, requestId);
-  const achado = await encontrarContatoExistente(admin, org, dados, lidPeloCanal(admin, org));
+  const achado = await encontrarContatoExistente(admin, org, dados, lidDoTelefoneNoCanal(admin, org));
   if (achado) return existente(achado);
 
   let criado: Awaited<ReturnType<typeof createContactHandler>>;
@@ -286,7 +286,7 @@ async function criarPorToken(req: NextRequest, requestId: string): Promise<Respo
     }
     throw err;
   }
-  const contato = criado as { id: string } & Record<string, unknown>;
+  const contato = criado as unknown as { id: string } & Record<string, unknown>;
   if (pessoal) {
     const { error } = await admin
       .from("contacts")
@@ -307,22 +307,4 @@ async function fichaExistente(admin: SupabaseClient, org: string, achado: Achado
     .maybeSingle();
   if (!data) return fail("internal_error", "Contato encontrado, mas não foi possível lê-lo.", 500, { requestId });
   return ok({ ...(data as Record<string, unknown>), ja_existia: true, achado_por: achado.achado_por }, { status: 200, requestId });
-}
-
-/** O LID do telefone pelo canal WAHA da organização, se houver um ligado. Falha = "não sei". */
-function lidPeloCanal(admin: SupabaseClient, org: string) {
-  return async (telefone: string): Promise<string | null> => {
-    const waha = getWahaClient();
-    if (!waha) return null;
-    const { data } = await admin
-      .from("channel_sessions")
-      .select("waha_session_name")
-      .eq("organization_id", org)
-      .eq("provider", "waha")
-      .is("archived_at", null)
-      .eq("status", "WORKING")
-      .limit(1);
-    const sessao = (data as Array<{ waha_session_name: string | null }> | null)?.[0]?.waha_session_name;
-    return sessao ? waha.resolveLidForPhone(sessao, telefone) : null;
-  };
 }
