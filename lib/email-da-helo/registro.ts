@@ -203,15 +203,18 @@ async function contatoComEsteEmail(db: Q, orgId: string, contactId: string, emai
 
 /**
  * Endereços que a assistente PODE usar nesta conversa: os que o contato escreveu
- * (mensagens recebidas, últimos 90 dias), o e-mail do cadastro dele e os das
+ * (texto das mensagens recebidas, últimos 90 dias), o e-mail do cadastro dele e os das
  * pessoas já ligadas ao negócio dele.
  */
 export async function enderecosConhecidos(
   db: Q,
   input: { organizationId: string; conversationId: string; contactId: string },
 ): Promise<{ textosRecebidos: string[]; cadastrados: string[] }> {
-  const recebidas = await db.query<{ body: string | null; media_derived_text: string | null }>(
-    `select body, media_derived_text from messages
+  // Só o TEXTO escrito: a transcrição de áudio (a descrição derivada da mídia) fica de fora de
+  // propósito — endereço ditado e transcrito é o mais fácil de sair errado, e a coluna
+  // tem leitores contados (`LEITORES_DA_DESCRICAO`, em leitura-adiada.ts).
+  const recebidas = await db.query<{ body: string | null }>(
+    `select body from messages
       where organization_id = $1 and conversation_id = $2 and direction = 'inbound'
         and sent_at >= now() - interval '90 days'
       order by sent_at desc limit 300`,
@@ -230,7 +233,7 @@ export async function enderecosConhecidos(
     [input.organizationId, input.contactId],
   );
   return {
-    textosRecebidos: recebidas.rows.map((r) => `${r.body ?? ""}\n${r.media_derived_text ?? ""}`),
+    textosRecebidos: recebidas.rows.map((r) => r.body ?? ""),
     cadastrados: cad.rows.map((r) => r.email_normalized).filter((e): e is string => !!e),
   };
 }
