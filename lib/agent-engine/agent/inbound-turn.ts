@@ -1,5 +1,7 @@
 import { contemAssuntoComercialNaSaida, contemAssuntoComercialRestrito, comercialExigeHumano } from '@/lib/escalacao/assunto-comercial';
 import { passagemViraCaso } from "@/lib/escalacao/passagem-vira-caso";
+import { emailDaHeloLigado } from "@/lib/email-da-helo/config";
+import { montarFerramentaDeEmail } from "@/lib/email-da-helo/ferramenta";
 import { prospectingConversationContext } from "@/lib/prospecting/context";
 import { setExecutionAgentOperation } from '@/lib/atendimento/fronteira-server';
 import { TIPOS_DE_CASO, TIPOS_DE_CASO_PARA_A_IA } from "@/lib/ai/case-copy";
@@ -6504,6 +6506,24 @@ async function executarTurnoDoAgente(
         error: (err instanceof Error ? err.message : String(err)).slice(0, 120),
       });
     }
+  }
+
+  // Fork elllo (email1): o e-mail da assistente — só na organização de
+  // EMAIL_DA_HELO_ORGS e com agente publicado. Ids do fechamento do turno (no
+  // harness, `leadId` é o CONTATO); na prévia ela redige e confere, sem entregar nem
+  // gravar. Ver `lib/email-da-helo/`.
+  if (agentConfig !== null && emailDaHeloLigado(tenantId)) {
+    rawTools.send_email = montarFerramentaDeEmail({
+      pool,
+      llmCfg: deps.llmCfg,
+      tenantId,
+      agentId: agentConfig.agentId,
+      conversationId: input.conversationId,
+      contactId: leadId,
+      leadId: null,
+      previa: preview !== undefined,
+      avisar: (msg, extra) => runLog.warn(msg, extra),
+    });
   }
 
   // Fase 2B: a tela pode DESLIGAR a tool de handoff do modelo (a detecção
