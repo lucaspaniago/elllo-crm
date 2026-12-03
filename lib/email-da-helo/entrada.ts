@@ -218,16 +218,13 @@ export async function rodadaDaEntrada(
       });
     }
     if (desfecho === "gravado") gravados += 1;
-    else {
-      outros += 1;
-      // Sem conversa (ou erro): marca para não tentar a cada rodada; o relatório lê a marca.
-      if (desfecho !== "repetido") {
-        await db.query(
-          `update event_log set metadata = metadata || jsonb_build_object('desfecho', $2::text) where id = $1`,
-          [r.id, desfecho],
-        );
-      }
-    }
+    else outros += 1;
+    // Todo desfecho fica marcado (adiado1): o leitor da caixa conta no relatório do dono o que
+    // NÃO entrou (sem conversa, erro) e o que ficou parado sem desfecho — nada some calado.
+    await db.query(
+      `update event_log set metadata = metadata || jsonb_build_object('desfecho', $2::text) where id = $1`,
+      [r.id, desfecho],
+    );
   }
   return { gravados, outros };
 }
