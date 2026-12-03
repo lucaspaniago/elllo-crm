@@ -31,6 +31,19 @@ export function abordagemEmBaloes(orgId: string, fonte: NodeJS.ProcessEnv = proc
   return listaDeOrgs(fonte.ABORDAGEM_EM_BALOES_ORGS).includes(orgId);
 }
 
+/**
+ * A PRIMEIRA MENSAGEM SABE A HORA (fork elllo, 03/12/2026).
+ *
+ * Pedido do dono: "A Elo sempre deve ver o horário e falar bom dia, boa tarde, boa noite,
+ * conforme a ocasião." O turno da conversa já recebe o bloco `## Agora`; a 1ª mensagem
+ * (prospecção, formulário, automação) não recebia, e a saudação saía da instrução ou de
+ * chute. Liga por organização: `SAUDACAO_PELA_HORA_ORGS`. Vazia = o system de sempre,
+ * byte a byte.
+ */
+export function primeiraMensagemSabeAHora(orgId: string, fonte: NodeJS.ProcessEnv = process.env): boolean {
+  return listaDeOrgs(fonte.SAUDACAO_PELA_HORA_ORGS).includes(orgId);
+}
+
 function listaDeOrgs(valor: string | undefined): string[] {
   return (valor ?? "")
     .split(",")
