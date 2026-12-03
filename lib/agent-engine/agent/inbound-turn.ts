@@ -2981,12 +2981,26 @@ async function executarTurnoDoAgente(
   // Ver `conversa-com-robo.ts`. Desligada (fora de PROTECAO_CONTRA_ROBO_ORGS), nada muda.
   let avisoDeRobo: string | null = null;
   if (!preview && input.conversationId && protecaoContraRobo(tenantId)) {
-    const guarda = await guardaContraRobo(pool, tenantId, input.conversationId).catch((e: unknown) => {
+    const payloadDoJob = (job?.payload ?? {}) as Record<string, unknown>;
+    const retomadaDe = payloadDoJob.retomada === true && typeof payloadDoJob.inbound_message_id === 'string' ? payloadDoJob.inbound_message_id : null;
+    const guarda = await guardaContraRobo(pool, tenantId, input.conversationId, clock(), retomadaDe).catch((e: unknown) => {
       runLog.warn('[robo] guarda falhou; o turno segue como sempre', { error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
       return null;
     });
     if (guarda?.pular) {
       runLog.warn('[robo] turno pulado', { motivo: guarda.motivo, sinais: guarda.sinais, respostas: guarda.respostas, conversation_id: input.conversationId });
+      // Freio do limite: a resposta fica PENDENTE e volta sozinha ao fim da janela (uma vez).
+      if (guarda.motivo === 'limite' && guarda.retomarEm && job) {
+        await enqueueJob(pool, tenantId, {
+          kind: job.kind,
+          leadId: job.contact_id,
+          sourceEventId: `retomada:${job.id}`,
+          payload: { ...payloadDoJob, retomada: true },
+          runAfter: guarda.retomarEm,
+        })
+          .then(() => runLog.info('[robo] resposta pendente; volta ao fim da janela', { retomar_em: guarda.retomarEm?.toISOString(), conversation_id: input.conversationId }))
+          .catch((e: unknown) => runLog.warn('[robo] não consegui agendar a retomada', { error: e instanceof Error ? e.message.slice(0, 200) : String(e) }));
+      }
       return;
     }
     if (guarda?.instrucao) {
