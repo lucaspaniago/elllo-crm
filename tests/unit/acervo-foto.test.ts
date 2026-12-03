@@ -105,7 +105,7 @@ describe("GET /api/v1/acervo/foto", () => {
     expect(from).toHaveBeenCalledWith("catalog-photos");
     expect(assinar).toHaveBeenCalledWith(CAMINHO, 600);
     // A organização vem do TOKEN e o código chega normalizado.
-    expect(consultas[0].params).toEqual([ORG, "A-0007"]);
+    expect(consultas[0]!.params).toEqual([ORG, "A-0007"]);
     expect(consultas.every((c) => /^\s*select/i.test(c.sql))).toBe(true);
   });
 
