@@ -3,6 +3,7 @@ import { passagemViraCaso } from "@/lib/escalacao/passagem-vira-caso";
 import { emailDaHeloLigado } from "@/lib/email-da-helo/config";
 import { montarFerramentaDeEmail } from "@/lib/email-da-helo/ferramenta";
 import { contatoIndicadoLigado, montarFerramentaDeIndicado } from "@/lib/email-da-helo/indicado";
+import { turnoDeEmail } from "@/lib/email-da-helo/entrada";
 import { prospectingConversationContext } from "@/lib/prospecting/context";
 import { setExecutionAgentOperation } from '@/lib/atendimento/fronteira-server';
 import { TIPOS_DE_CASO, TIPOS_DE_CASO_PARA_A_IA } from "@/lib/ai/case-copy";
@@ -4899,6 +4900,20 @@ async function executarTurnoDoAgente(
     }
   }
 
+  // Fork elllo (entrada1): a mensagem que disparou o turno é um E-MAIL recebido? Então a
+  // resposta vai por e-mail: o `send_message` recusa e aponta o `send_email`. Só na
+  // organização de EMAIL_DA_HELO_ORGS; fora dela não há consulta. Falha = turno normal.
+  let emailDoTurno: Awaited<ReturnType<typeof turnoDeEmail>> = null;
+  if (!preview && emailDaHeloLigado(tenantId)) {
+    try {
+      emailDoTurno = await turnoDeEmail(pool, { tenantId, inboundMessageId: input.inboundMessageId });
+    } catch (err) {
+      runLog.warn('turno de e-mail não conferido — turno segue normal', {
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 120),
+      });
+    }
+  }
+
   const rawTools: ToolSet = {
     get_lead_context: tool({
       ...AGENT_TOOL_DEFS.get_lead_context,
@@ -5162,6 +5177,19 @@ async function executarTurnoDoAgente(
         cliente_pediu,
         imagem_url,
       }) => {
+        // Fork elllo (entrada1): turno que nasceu de um e-mail responde por e-mail.
+        if (emailDoTurno !== null) {
+          return {
+            ok: false,
+            error: {
+              code: 'responda_por_email',
+              message:
+                `esta mensagem chegou por E-MAIL de ${emailDoTurno.de}: responda com send_email ` +
+                `(para=${emailDoTurno.de}, motivo='resposta'${emailDoTurno.messageId ? `, em_resposta_a='${emailDoTurno.messageId}'` : ''}). ` +
+                'Não mande WhatsApp neste turno.',
+            },
+          };
+        }
         const numeroDaCandidata = ++tentativasDeEnvio;
         // Recusa definitiva já neste turno: nem chama a cadeia (ver a declaração da flag).
         if (falhaPermanenteNoTurno) return { ok: false, error: ERRO_DA_FALHA_PERMANENTE };
