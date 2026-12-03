@@ -57346,7 +57346,7 @@ create table if not exists public.acervo_previas (
 
 alter table public.acervo_previas drop constraint if exists acervo_previas_acao_check;
 alter table public.acervo_previas add constraint acervo_previas_acao_check
-  check (acao in ('cadastro', 'publicar', 'status', 'reserva', 'cancelar_reserva'));
+  check (acao in ('cadastro', 'publicar', 'status', 'reserva', 'cancelar_reserva', 'datas_reserva', 'venda_com_entrega'));
 
 create index if not exists acervo_previas_expira_idx
   on public.acervo_previas (expira_em) where gravada_em is null;
@@ -57364,9 +57364,7 @@ alter table public.acervo_pecas add column if not exists vendida_com_entrega_em 
 comment on column public.acervo_pecas.vendida_com_entrega_em is
   'Fork elllo (9007): a peça foi vendida e só sai para a compradora depois das locações já marcadas. Preenchida = nenhuma reserva nova; nula = sem a marca.';
 
-alter table public.acervo_previas drop constraint if exists acervo_previas_acao_check;
-alter table public.acervo_previas add constraint acervo_previas_acao_check
-  check (acao in ('cadastro', 'publicar', 'status', 'reserva', 'cancelar_reserva', 'datas_reserva', 'venda_com_entrega'));
+-- acervo_previas_acao_check: o vocabulário final (com 'datas_reserva' e 'venda_com_entrega') está no bloco da 9006.
 
 -- ---- #3042: desmarcar o exemplo tira do RAG os trechos já aprendidos da conversa (migration 0688) ----
 -- Desmarcar `usable_for_rag` só impedia ingestões futuras; os `ai_chunks` já gravados da conversa

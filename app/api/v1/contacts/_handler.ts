@@ -661,7 +661,8 @@ export interface CreateContactOptions {
    * do negócio. A prospecção declara `prospeccao`, porque abre a conversa no
    * canal da campanha por conta própria.
    */
-  porta?: Extract<PortaDaCriacao, "manual" | "prospeccao">;
+  // fork elllo (foto2): `pessoal` = contato que já nasce pessoal (POST por token), sem conversa.
+  porta?: Extract<PortaDaCriacao, "manual" | "prospeccao" | "pessoal">;
 }
 
 export async function createContactHandler(
