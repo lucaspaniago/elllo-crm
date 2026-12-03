@@ -209,10 +209,16 @@ export function problemaNoTextoDaSaida(
 export function problemaNoTextoDaSaidaNoIdioma(
   texto: string | null | undefined,
   locale?: string | null,
+  // fork elllo (helo-numero): organização em ABORDAGEM_EM_BALOES_ORGS escreve a saída
+  // com palavras dela ("é só me dizer que eu paro de mandar mensagens"), sem palavra
+  // fixa. Tamanho e link continuam valendo. O bloqueio por "parar" segue na ingestão.
+  livre = false,
 ): ProblemaDoTextoDaSaida | null {
   const proprio = (texto ?? "").trim();
   if (proprio === "") return null;
-  return problemaNoTexto(proprio, (t) => contemPalavraDeSaida(t, locale));
+  const problema = problemaNoTexto(proprio, (t) => contemPalavraDeSaida(t, locale));
+  if (livre && (problema === "sem_palavra" || problema === "palavra_escondida")) return null;
+  return problema;
 }
 
 /**
@@ -223,9 +229,10 @@ export function problemaNoTextoDaSaidaNoIdioma(
 export function textoDaSaidaEfetivo(
   configurado?: string | null,
   locale?: string | null,
+  livre = false,
 ): string {
   const proprio = (configurado ?? "").trim();
-  if (proprio === "" || problemaNoTextoDaSaidaNoIdioma(proprio, locale) !== null) {
+  if (proprio === "" || problemaNoTextoDaSaidaNoIdioma(proprio, locale, livre) !== null) {
     return rodapeDeSaida(locale);
   }
   return proprio;
@@ -247,10 +254,11 @@ export function comSaida(
   texto: string,
   locale?: string | null,
   textoDaCampanha?: string | null,
+  livre = false,
 ): string {
   const corpo = texto.trimEnd();
-  if (temSaida(corpo, locale, textoDaCampanha)) return corpo;
-  return `${corpo}\n\n${textoDaSaidaEfetivo(textoDaCampanha, locale)}`;
+  if (temSaida(corpo, locale, textoDaCampanha, livre)) return corpo;
+  return `${corpo}\n\n${textoDaSaidaEfetivo(textoDaCampanha, locale, livre)}`;
 }
 
 /** O texto já termina com a saída efetiva deste idioma (o mesmo critério do `comSaida`). */
@@ -258,9 +266,10 @@ export function temSaida(
   texto: string,
   locale?: string | null,
   textoDaCampanha?: string | null,
+  livre = false,
 ): boolean {
   return texto
     .trimEnd()
     .toLowerCase()
-    .endsWith(textoDaSaidaEfetivo(textoDaCampanha, locale).toLowerCase());
+    .endsWith(textoDaSaidaEfetivo(textoDaCampanha, locale, livre).toLowerCase());
 }
