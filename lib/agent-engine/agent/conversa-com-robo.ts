@@ -1,0 +1,151 @@
+/**
+ * CONVERSA COM ATENDIMENTO AUTOMÁTICO (fork elllo, robo1, 03/12/2026).
+ *
+ * Medido no ensaio da prospecção: a academia respondeu com o robô dela (boas-vindas com
+ * horários e planos em 6 s, depois respostas instantâneas), e a Helô conversou com ele por
+ * 4 minutos. Pedido do dono: "se a conversa for com atendimento automático, a Helô manda no
+ * máximo 1 mensagem curta pedindo para falar com uma pessoa ou deixando o recado, e depois PARA
+ * de responder ao robô"; e um limite duro: "no máximo 3 respostas da Helô a um mesmo contato
+ * em 10 min sem um humano no meio".
+ *
+ * Decisão por turno, olhando só o que chegou desde a última mensagem nossa:
+ *  - parece robô e a Helô ainda não respondeu a um robô nesta conversa → o turno segue com um
+ *    aviso no system (uma frase curta, pedir uma pessoa ou deixar o recado) e a conversa
+ *    ganha a marca `metadata.robo_respondido_em`;
+ *  - parece robô e a marca já existe → o turno é pulado (silêncio, sem pausar a conversa: se
+ *    uma PESSOA responder depois, sem sinal de robô, a Helô volta a falar);
+ *  - em qualquer caso, 3 respostas da Helô (turnos, não bolhas) em 10 min sem um atendente
+ *    humano no meio → o turno é pulado.
+ * Liga por organização (`PROTECAO_CONTRA_ROBO_ORGS`). Prévia nunca passa por aqui.
+ */
+import type pg from "pg";
+
+export interface MensagemDaConversa {
+  direction: string;
+  body: string | null;
+  created_at: Date;
+  sent_via: string | null;
+  sent_by_user_id: string | null;
+}
+
+export const LIMITE_DE_RESPOSTAS_SEM_HUMANO = 3;
+export const JANELA_DO_LIMITE_MINUTOS = 10;
+/** Bolhas a menos de 20 s uma da outra são a MESMA resposta (um turno). */
+const BOLHAS_DO_MESMO_TURNO_MS = 20_000;
+/** A marca de "já respondi ao robô" vale por 24 h. */
+const MARCA_VALE_MS = 24 * 60 * 60 * 1000;
+
+export const AVISO_DE_ROBO =
+  "## Atendimento automático do outro lado\n" +
+  "As últimas mensagens desta conversa parecem de um atendimento automático (robô, menu ou mensagem pronta). " +
+  "Responda UMA frase curta, educada, pedindo para falar com uma pessoa da gestão (o dono ou o coordenador) " +
+  "ou deixando o recado para eles, sem pergunta nova e sem repetir a apresentação. Não escolha opção de menu.";
+
+const MENU_NUMERADO = /^\s*(?:\d{1,2}|[1-9]️?⃣)\s*[-–.)]?\s+\S/gmu;
+const PEDE_DIGITO = /\b(digite|tecle|responda com|escolha|selecione)\b[^\n]{0,40}?\b\d\b/i;
+const SE_DIZ_ROBO =
+  /assistente virtual|atendimento (?:autom[aá]tico|virtual)|mensagem autom[aá]tica|resposta autom[aá]tica|sou (?:um|uma) (?:rob[oô]|bot|assistente)|\bchat ?bot\b/i;
+
+function norm(s: string | null): string {
+  return (s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/** Os sinais de robô de UMA mensagem recebida, dado quando saiu a nossa anterior. */
+export function sinaisDeRobo(
+  m: MensagemDaConversa,
+  nossaAnteriorEm: Date | null,
+  recebidasAntes: readonly MensagemDaConversa[],
+): string[] {
+  const corpo = m.body ?? "";
+  const s: string[] = [];
+  if ((corpo.match(MENU_NUMERADO) ?? []).length >= 2) s.push("menu_numerado");
+  if (PEDE_DIGITO.test(corpo)) s.push("pede_digito");
+  if (SE_DIZ_ROBO.test(corpo)) s.push("se_diz_automatico");
+  if (nossaAnteriorEm) {
+    const segundos = (m.created_at.getTime() - nossaAnteriorEm.getTime()) / 1000;
+    // Texto longo que chega antes de alguém conseguir ler e digitar: 120+ caracteres a mais de 25 por segundo.
+    if (corpo.length >= 120 && segundos > 0 && corpo.length / segundos > 25) s.push("texto_longo_instantaneo");
+  }
+  const n = norm(corpo);
+  if (n.length >= 20 && recebidasAntes.some((r) => norm(r.body) === n)) s.push("mensagem_repetida");
+  return s;
+}
+
+/** Quantos TURNOS de resposta da IA (bolhas próximas = 1) desde `desde`, sem contar a abertura. */
+export function respostasDaIa(msgs: readonly MensagemDaConversa[], desde: Date): number {
+  const primeiraRecebida = msgs.find((m) => m.direction === "inbound")?.created_at ?? null;
+  if (!primeiraRecebida) return 0;
+  let turnos = 0;
+  let ultima: Date | null = null;
+  for (const m of msgs) {
+    if (m.direction !== "outbound" || m.sent_via !== "ai") continue;
+    const novoTurno = ultima === null || m.created_at.getTime() - ultima.getTime() > BOLHAS_DO_MESMO_TURNO_MS;
+    ultima = m.created_at;
+    // A abertura (o turno que começou antes de a pessoa escrever) não é resposta.
+    if (novoTurno && m.created_at >= primeiraRecebida && m.created_at >= desde) turnos++;
+  }
+  return turnos;
+}
+
+export type DecisaoDaGuarda =
+  | { pular: false; instrucao: string | null; sinais: string[]; marcar: boolean }
+  | { pular: true; motivo: "robo" | "limite"; sinais: string[]; respostas: number };
+
+export function decidirGuarda(
+  msgs: readonly MensagemDaConversa[],
+  agora: Date,
+  marcaDoRobo: Date | null,
+  limite = LIMITE_DE_RESPOSTAS_SEM_HUMANO,
+  janelaMin = JANELA_DO_LIMITE_MINUTOS,
+): DecisaoDaGuarda {
+  const ultimoHumano = [...msgs].reverse().find((m) => m.direction === "outbound" && m.sent_by_user_id)?.created_at;
+  const inicioDaJanela = new Date(agora.getTime() - janelaMin * 60_000);
+  const desde = ultimoHumano && ultimoHumano > inicioDaJanela ? ultimoHumano : inicioDaJanela;
+  const respostas = respostasDaIa(msgs, desde);
+  let ultimaNossa = -1;
+  msgs.forEach((m, i) => { if (m.direction === "outbound") ultimaNossa = i; });
+  const nossaEm = ultimaNossa >= 0 ? msgs[ultimaNossa]!.created_at : null;
+  const novas = msgs.slice(ultimaNossa + 1).filter((m) => m.direction === "inbound");
+  const anteriores = msgs.slice(0, ultimaNossa + 1).filter((m) => m.direction === "inbound");
+  const sinais = [...new Set(novas.flatMap((m) => sinaisDeRobo(m, nossaEm, anteriores)))];
+  if (respostas >= limite) return { pular: true, motivo: "limite", sinais, respostas };
+  if (sinais.length === 0) return { pular: false, instrucao: null, sinais, marcar: false };
+  const marcaValida = marcaDoRobo !== null && agora.getTime() - marcaDoRobo.getTime() < MARCA_VALE_MS;
+  if (marcaValida) return { pular: true, motivo: "robo", sinais, respostas };
+  return { pular: false, instrucao: AVISO_DE_ROBO, sinais, marcar: true };
+}
+
+/** Lê a conversa (60 min), decide e, quando a Helô vai responder ao robô, grava a marca. */
+export async function guardaContraRobo(
+  pool: Pick<pg.Pool, "query">,
+  org: string,
+  conversationId: string,
+  agora: Date = new Date(),
+): Promise<DecisaoDaGuarda> {
+  const { rows } = await pool.query<MensagemDaConversa>(
+    `select direction, body, created_at, sent_via, sent_by_user_id
+       from public.messages
+      where organization_id = $1 and conversation_id = $2
+        and created_at > $3::timestamptz - interval '60 minutes'
+        and coalesce(type, 'text') <> 'system'
+      order by created_at asc
+      limit 200`,
+    [org, conversationId, agora.toISOString()],
+  );
+  const { rows: conv } = await pool.query<{ marca: string | null }>(
+    `select metadata->>'robo_respondido_em' as marca from public.conversations where organization_id = $1 and id = $2`,
+    [org, conversationId],
+  );
+  const marca = conv[0]?.marca ? new Date(conv[0].marca) : null;
+  const msgs = rows.map((r) => ({ ...r, created_at: new Date(r.created_at) }));
+  const d = decidirGuarda(msgs, agora, marca && !Number.isNaN(marca.getTime()) ? marca : null);
+  if (!d.pular && d.marcar) {
+    await pool.query(
+      `update public.conversations
+          set metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('robo_respondido_em', $3::text)
+        where organization_id = $1 and id = $2`,
+      [org, conversationId, agora.toISOString()],
+    );
+  }
+  return d;
+}

@@ -44,6 +44,24 @@ export function primeiraMensagemSabeAHora(orgId: string, fonte: NodeJS.ProcessEn
   return listaDeOrgs(fonte.SAUDACAO_PELA_HORA_ORGS).includes(orgId);
 }
 
+/**
+ * A SAÍDA GARANTIDA (fork elllo, robo1, 03/12/2026). Pedido do dono depois do ensaio: quando a
+ * pessoa (ou o robô dela) responde antes do último balão da abertura, a frase de saída, que
+ * mora no último balão, não sai. Ligada, a saída fica pendente e vai na próxima mensagem
+ * automática da Helô naquela conversa, uma vez só. `SAIDA_GARANTIDA_ORGS`; vazia = como sempre.
+ */
+export function saidaGarantida(orgId: string, fonte: NodeJS.ProcessEnv = process.env): boolean {
+  return listaDeOrgs(fonte.SAIDA_GARANTIDA_ORGS).includes(orgId);
+}
+
+/**
+ * A PROTEÇÃO CONTRA ROBÔ (fork elllo, robo1). Ver `lib/agent-engine/agent/conversa-com-robo.ts`.
+ * `PROTECAO_CONTRA_ROBO_ORGS`; vazia = o turno de sempre.
+ */
+export function protecaoContraRobo(orgId: string, fonte: NodeJS.ProcessEnv = process.env): boolean {
+  return listaDeOrgs(fonte.PROTECAO_CONTRA_ROBO_ORGS).includes(orgId);
+}
+
 function listaDeOrgs(valor: string | undefined): string[] {
   return (valor ?? "")
     .split(",")
