@@ -62,6 +62,7 @@ import {
 import { fusoUtilizavel } from "@/lib/tempo/fusos";
 // O carimbo do pedido da prospecção: `prospecting:` — nunca `rule:` (#3072).
 import { pedidoDaProspeccao } from "./pedido-da-prospeccao";
+import { saidaGarantida } from "@/lib/escalacao/passagem-vira-caso";
 import {
   abordagensComMidiaDesde,
   prepararMidiaDaAbordagem,
@@ -796,10 +797,13 @@ export async function sendNextCandidate(
     // conversa (a bolha marcada `failed`) e na trilha (`bubbles_sent`).
     const abordou = entregues > 0;
     const ehPrimeira = cfg.exit_offer === "first_message";
+    // fork elllo (robo1): em balões a saída mora no ÚLTIMO; se a conversa parou antes dele, ela
+    // não saiu e fica pendente para a próxima mensagem automática (saida-configuravel.ts).
+    const marcaSaida = ehPrimeira && !(saidaGarantida(c.organization_id) && emBaloes && entregues < baloes.length);
     await db.query(
       `update prospecting_candidates set status=$3,
         automatic_sends = case when $3 = 'sent' then 1 else automatic_sends end,
-        exit_offered_at = case when $3 = 'sent' and ${ehPrimeira} then now() else exit_offered_at end,
+        exit_offered_at = case when $3 = 'sent' and ${marcaSaida} then now() else exit_offered_at end,
         error=$4, updated_at=now() where organization_id=$1 and id=$2`,
       [
         c.organization_id,
