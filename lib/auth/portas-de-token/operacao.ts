@@ -18,6 +18,9 @@ export const MODELOS_DA_OPERACAO: readonly ModeloDePorta[] = [
   // Fork elllo (acervo1): o ACERVO de peças pelo mensageiro do Hermes. Só POST, só token (a
   // rota recusa a sessão com 403) e só na organização de `ACERVO_ORGS`.
   "/api/v1/acervo",
+  // Fork elllo (foto1): a FOTO de uma peça do acervo, para o site da loja (GET, só token, só
+  // em `ACERVO_ORGS`). Devolve 302 para link assinado curto; nada é gravado.
+  "/api/v1/acervo/foto",
   // TAREFAS, DEMANDAS E CHAMADAS (tarefa 9 da R2). Quem autentica é a própria
   // rota, por `resolveAuthDual` (sessão OU Bearer `dsk_…`, a organização vinda
   // da linha do token): `mcp:read` no GET e `mcp:write` na escrita, com o papel
