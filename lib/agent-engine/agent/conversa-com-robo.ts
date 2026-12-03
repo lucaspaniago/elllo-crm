@@ -14,7 +14,7 @@
  *    ganha a marca `metadata.robo_respondido_em`;
  *  - parece robô e a marca já existe → o turno é pulado (silêncio, sem pausar a conversa: se
  *    uma PESSOA responder depois, sem sinal de robô, a Helô volta a falar);
- *  - em qualquer caso, 3 respostas da Helô (turnos, não bolhas) em 10 min sem um atendente
+ *  - em qualquer caso, 5 respostas da Helô (turnos, não bolhas) em 10 min sem um atendente
  *    humano no meio → o turno é pulado.
  * Liga por organização (`PROTECAO_CONTRA_ROBO_ORGS`). Prévia nunca passa por aqui.
  */
@@ -28,7 +28,8 @@ export interface MensagemDaConversa {
   sent_by_user_id: string | null;
 }
 
-export const LIMITE_DE_RESPOSTAS_SEM_HUMANO = 3;
+// Lucas, 03/12: "Sobe para 5" (3 calava um lead humano animado na 4ª mensagem).
+export const LIMITE_DE_RESPOSTAS_SEM_HUMANO = 5;
 export const JANELA_DO_LIMITE_MINUTOS = 10;
 /** Bolhas a menos de 20 s uma da outra são a MESMA resposta (um turno). */
 const BOLHAS_DO_MESMO_TURNO_MS = 20_000;
