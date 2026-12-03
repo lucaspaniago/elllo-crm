@@ -84,7 +84,7 @@ import { logger } from "@/lib/logger";
  * quem chama. `importacao_csv` é a planilha, que é o único caminho em que
  * "abrir conversa" acontece centenas de vezes de uma vez.
  */
-export type PortaDaCriacao = "manual" | "importacao_csv" | "prospeccao";
+export type PortaDaCriacao = "manual" | "importacao_csv" | "prospeccao" | "pessoal";
 
 /**
  * A REGRA. Uma linha por porta — mudar o comportamento é mudar aqui, e as duas
@@ -94,6 +94,8 @@ const ABRE_CONVERSA: Readonly<Record<PortaDaCriacao, boolean>> = {
   manual: true,
   importacao_csv: false,
   prospeccao: false,
+  // fork elllo (foto2): contato que já nasce pessoal (`is_personal`) fica fora da operação, sem conversa.
+  pessoal: false,
 };
 
 /** A regra crua, para quem a precisa sem efeito (e para o teste medir). */

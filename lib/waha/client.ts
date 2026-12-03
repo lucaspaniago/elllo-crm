@@ -959,6 +959,28 @@ export class WahaClient {
   }
 
   /**
+   * O caminho inverso: o LID (só os dígitos) por trás de um telefone, quando o canal souber
+   * (fork elllo, foto2). Mesmas ressalvas de `resolvePhoneForLid`: precisa do store e a tabela
+   * enche por atividade, então `null` é "não sei". Nunca lança.
+   */
+  async resolveLidForPhone(session: string, telefone: string): Promise<string | null> {
+    const digitos = telefone.replace(/\D/g, "");
+    if (digitos.length < 8) return null;
+    try {
+      const res = await this.fetchComTeto(
+        `${this.baseUrl}/api/${encodeURIComponent(session)}/lids/pn/${encodeURIComponent(digitos)}`,
+        { headers: { "X-Api-Key": this.apiKey } },
+      );
+      if (!res.ok) return null;
+      const body = (await res.json()) as { lid?: string | null };
+      const lid = String(body.lid ?? "").split("@")[0]?.replace(/\D/g, "") ?? "";
+      return lid.length > 0 ? lid : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * `replyTo` = citar uma mensagem, como o "responder em cima" do WhatsApp.
    *
    * ─── O defeito que isto conserta ──────────────────────────────────────────
