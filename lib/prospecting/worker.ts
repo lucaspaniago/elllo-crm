@@ -11,6 +11,11 @@ import {
   proximaAberturaDaProspeccao,
 } from "@/lib/agent-engine/pacing/engine";
 import { gerarAbordagemDeFormulario } from "@/lib/agent-engine/agent/abordagem-de-formulario";
+import {
+  contatoIndicadoLigado,
+  dispensaAprovacaoDaPrevia,
+  LINHA_DA_INDICACAO,
+} from "@/lib/email-da-helo/indicacao-na-fila";
 import { llmEdgeConfigFromEnv } from "@/lib/agent-engine/edge/llm/credentials";
 import { assertServiceBoundarySupabase } from "@/lib/atendimento/origem";
 import { comSaida } from "./rodape-de-saida";
@@ -292,7 +297,11 @@ export async function sendNextCandidate(
   }
   const queued = (
     await db.query<Candidate>(
-      "select * from prospecting_candidates where organization_id=$1 and campaign_id=$2 and status='queued' order by created_at,id limit 1",
+      // fork elllo (indicado1): na organização de CONTATO_INDICADO_ORGS o indicado passa na
+      // frente da fila — quem indicou está esperando. Fora dela, a ordem de sempre.
+      contatoIndicadoLigado(c.organization_id)
+        ? "select * from prospecting_candidates where organization_id=$1 and campaign_id=$2 and status='queued' order by (data ? 'indicacao') desc,created_at,id limit 1"
+        : "select * from prospecting_candidates where organization_id=$1 and campaign_id=$2 and status='queued' order by created_at,id limit 1",
       [c.organization_id, c.id],
     )
   ).rows[0];
@@ -308,6 +317,8 @@ export async function sendNextCandidate(
   if (
     cfg.exigir_aprovacao_da_previa &&
     (queued.automatic_sends ?? 0) === 0 &&
+    // fork elllo (indicado1): o indicado sai sem a aprovação da prévia (ver indicacao-na-fila.ts).
+    !dispensaAprovacaoDaPrevia(c.organization_id, queued.data) &&
     !previaAprovadaDoAgente(queued.data, cfg.agent_id, cfg.briefing_editado_em, cfg.fonte_da_abordagem ?? "estrategia")
   ) {
     const pause = await db.query(
@@ -477,7 +488,8 @@ export async function sendNextCandidate(
       tenantId: c.organization_id,
       agentId: cfg.agent_id,
       leadId: p.contact_id,
-      instrucao,
+      // fork elllo (indicado1): o indicado ganha a linha que manda dizer quem passou o contato.
+      instrucao: dispensaAprovacaoDaPrevia(c.organization_id, p.data) ? `${instrucao}\n${LINHA_DA_INDICACAO}` : instrucao,
       origem: "Pesquisa de empresas",
       // NÃO é `automacao`: a pessoa não entrou em funil nenhum. O prompt do
       // ramo frio é o único que proíbe afirmar preenchimento — ver blocoDeModo.
