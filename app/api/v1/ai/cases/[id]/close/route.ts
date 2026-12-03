@@ -38,7 +38,10 @@ import { randomUUID } from "node:crypto";
 import { type NextRequest } from "next/server";
 import { z } from "zod";
 
-import { encerrarChamadoPelaPessoa } from "@/lib/agent-engine/agent/human-cases";
+import { encerrarChamadoPelaPessoa, encerrarChamadoPorToken } from "@/lib/agent-engine/agent/human-cases";
+import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
+import { MENSAGEM_DA_RECUSA_DO_MODULO, MODULO_NAO_ENTRA_AQUI } from "@/lib/auth/modulo-autorizado";
+import { extractBearer } from "@/lib/mcp/auth";
 import { getRequestPool } from "@/lib/agent-engine/db/request-pool";
 import { audit } from "@/lib/audit";
 import { ok, fail } from "@/lib/api/wrappers";
@@ -67,11 +70,32 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
   if (supportDenied) return supportDenied;
 
   const requestId = randomUUID();
-  const authz = await requireRole("agent", { requestId, resource: "agent_cases" });
-  if (!authz.ok) return authz.response;
-  const t = (texto: string) => traduzir(texto, authz.user.idioma);
-  const { org, user } = authz;
   const { id: caseId } = await params;
+  // fork elllo (foto2): a ponte da loja fecha por TOKEN (`dsk_` com `mcp:write`, papel manager).
+  // A organização sai da linha do token; o evento do caso sai como `system`, e o token assina a auditoria.
+  let orgId: string;
+  let autor: { tipo: "pessoa"; userId: string } | { tipo: "token"; apiTokenId: string | null };
+  let t: (texto: string) => string;
+  if (extractBearer(req.headers.get("authorization"))) {
+    const porToken = await resolveAuthDual(req, { requestId, resource: "agent_cases", role: "manager", scope: "mcp:write" });
+    if (!porToken.ok) return porToken.response;
+    const teto = await tetoDeEscritaDoToken(porToken, "agent_cases", requestId);
+    if (teto) return teto;
+    if (porToken.via !== "token") return fail("forbidden", "Só por token.", 403, { requestId });
+    if (porToken.actor.type === "module") {
+      return fail(MODULO_NAO_ENTRA_AQUI, MENSAGEM_DA_RECUSA_DO_MODULO[MODULO_NAO_ENTRA_AQUI], 403, { requestId });
+    }
+    orgId = porToken.organizationId;
+    autor = { tipo: "token", apiTokenId: porToken.apiTokenId ?? null };
+    t = (texto: string) => traduzir(texto, "pt-BR");
+  } else {
+    const authz = await requireRole("agent", { requestId, resource: "agent_cases" });
+    if (!authz.ok) return authz.response;
+    orgId = authz.org.orgId;
+    autor = { tipo: "pessoa", userId: authz.user.id };
+    const idioma = authz.user.idioma;
+    t = (texto: string) => traduzir(texto, idioma);
+  }
 
   let payload: unknown;
   try {
@@ -102,7 +126,7 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
 
   const { rows } = await pool.query<{ status: string }>(
     `select status from agent_cases where organization_id = $1 and id = $2`,
-    [org.orgId, caseId],
+    [orgId, caseId],
   );
   const caseRow = rows[0];
   if (caseRow === undefined) {
@@ -128,7 +152,10 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
   let encerrado: boolean;
   try {
     await client.query("begin");
-    encerrado = await encerrarChamadoPelaPessoa(client, org.orgId, caseId, user.id, note);
+    encerrado =
+      autor.tipo === "pessoa"
+        ? await encerrarChamadoPelaPessoa(client, orgId, caseId, autor.userId, note)
+        : await encerrarChamadoPorToken(client, orgId, caseId, note);
     if (encerrado) await client.query("commit");
     else await client.query("rollback");
   } catch (err) {
@@ -147,8 +174,9 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
 
   await audit({
     action: "ai.case_closed_without_reply",
-    actorUserId: user.id,
-    organizationId: org.orgId,
+    actorUserId: autor.tipo === "pessoa" ? autor.userId : null,
+    ...(autor.tipo === "token" && autor.apiTokenId ? { actorApiTokenId: autor.apiTokenId } : {}),
+    organizationId: orgId,
     resourceType: "agent_case",
     resourceId: caseId,
     requestId,
