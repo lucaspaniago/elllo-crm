@@ -26,10 +26,9 @@ vi.mock("@/lib/mcp/auth", async () => {
   const actual = await vi.importActual<typeof import("@/lib/mcp/auth")>("@/lib/mcp/auth");
   return { ...actual, validateBearerToken: vi.fn() };
 });
-const lid = vi.fn(async () => null as string | null);
-vi.mock("@/lib/waha/client", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/waha/client")>()),
-  getWahaClient: vi.fn(() => ({ resolveLidForPhone: lid })),
+const lid = vi.fn(async (_sessao: string, _telefone: string) => null as string | null);
+vi.mock("@/lib/channels/lid-do-telefone", () => ({
+  lidDoTelefoneNoCanal: () => (telefone: string) => lid("org_a", telefone),
 }));
 const criar = vi.fn();
 vi.mock("@/app/api/v1/contacts/_handler", async (importOriginal) => ({
