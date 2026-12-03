@@ -48,7 +48,7 @@ function deps(over: Record<string, unknown> = {}) {
     d: {
       pool: {} as never,
       llmCfg: {} as never,
-      fonte: { EMAIL_DA_HELO_DIR: "/nao/existe" } as NodeJS.ProcessEnv,
+      fonte: { EMAIL_DA_HELO_DIR: "/nao/existe" } as unknown as NodeJS.ProcessEnv,
       carregarConfig: vi.fn(async () => ({ ok: true as const, config: cfg })),
       remetedor,
       redigir,
