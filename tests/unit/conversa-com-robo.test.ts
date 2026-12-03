@@ -50,7 +50,7 @@ describe("a guarda", () => {
     const msgs = [nossa(21), dela(27, BOAS_VINDAS), nossa(60, "Pode me passar para alguém da gestão?"), dela(400, "Oi, aqui é a Carla, sou a dona. Do que se trata?")];
     expect(decidirGuarda(msgs, em(405), em(40))).toMatchObject({ pular: false, instrucao: null });
   });
-  it("limite duro: 3 respostas (turnos, não bolhas) em 10 min sem humano no meio; a abertura não conta", () => {
+  it("limite duro: 5 respostas (turnos, não bolhas) em 10 min sem humano no meio; a abertura não conta", () => {
     const msgs = [
       nossa(0), nossa(7), // abertura em 2 bolhas, antes de qualquer resposta
       dela(30, "Oi"), nossa(80), nossa(87), // resposta 1 (2 bolhas)
@@ -59,11 +59,15 @@ describe("a guarda", () => {
       dela(240, "Ok"),
     ];
     expect(respostasDaIa(msgs, em(-600))).toBe(3);
-    expect(decidirGuarda(msgs, em(245), null)).toMatchObject({ pular: true, motivo: "limite", respostas: 3 });
+    expect(decidirGuarda(msgs, em(245), null), "3 respostas: ainda responde").toMatchObject({ pular: false });
+    const mais = [...msgs, nossa(290), dela(310, "Certo"), nossa(360), dela(380, "Beleza")];
+    expect(respostasDaIa(mais, em(-600))).toBe(5);
+    expect(decidirGuarda(mais, em(385), null)).toMatchObject({ pular: true, motivo: "limite", respostas: 5 });
   });
   it("um atendente humano no meio zera a conta", () => {
-    const msgs = [nossa(0), dela(30, "Oi"), nossa(80), dela(100, "E aí?"), nossa(150), atendente(160), dela(170, "Hum"), nossa(220), dela(240, "Ok")];
-    expect(decidirGuarda(msgs, em(245), null)).toMatchObject({ pular: false });
+    const msgs = [nossa(0), dela(30, "Oi"), nossa(80), dela(100, "E aí?"), nossa(150), dela(160, "Ah"), nossa(200), dela(210, "Sim"), nossa(250), atendente(260), dela(270, "Hum"), nossa(320), dela(340, "Ok")];
+    expect(respostasDaIa(msgs, em(-600))).toBe(5);
+    expect(decidirGuarda(msgs, em(345), null)).toMatchObject({ pular: false });
   });
   it("fora da janela de 10 min não conta", () => {
     const msgs = [nossa(0), dela(30, "Oi"), nossa(80), dela(100, "E aí?"), nossa(150), dela(170, "Hum"), nossa(220), dela(1000, "Voltei")];
