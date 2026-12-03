@@ -25,7 +25,7 @@ function banco(opcoes: {
     query: vi.fn(async (sql: string, params: unknown[] = []) => {
       chamadas.push({ sql, params });
       if (sql.includes("direction = 'inbound'")) {
-        return { rows: (opcoes.recebidas ?? []).map((body) => ({ body, media_derived_text: null })) };
+        return { rows: (opcoes.recebidas ?? []).map((body) => ({ body })) };
       }
       if (sql.includes("select ct.email_normalized")) return { rows: [] };
       if (sql.includes("from contact_phones")) return { rows: opcoes.contatoExistente ? [{ id: "ct-velho" }] : [] };
