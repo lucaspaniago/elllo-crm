@@ -98,6 +98,8 @@ import { createHistoryAnalysisHandler } from "@/lib/agent-engine/agent/history-a
 import { completeTurnForEnrollment, createPgAdminClient } from "@/lib/followup/turn-bridge";
 import { seedPlatformPlaybook } from "@/lib/agent-engine/agent/playbook-seed";
 import { runCronLoop } from "@/lib/agent-engine/cron/scheduler";
+import { runEntradaDeEmailLoop } from "@/lib/email-da-helo/entrada";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { createPool } from "@/lib/agent-engine/db/pool";
 import {
   carregarComportamentoPorPool,
@@ -428,6 +430,18 @@ export async function startWorker(
         )
       : Promise.resolve();
 
+  // Fork elllo (entrada1): e-mails recebidos de contatos do CRM viram mensagem na conversa.
+  // Sem intervalo (0) fica OFF. Ver `lib/email-da-helo/entrada.ts`.
+  const entradaDeEmailLoop =
+    env.EMAIL_DA_HELO_ENTRADA_INTERVAL_MS > 0
+      ? runEntradaDeEmailLoop(
+          pool,
+          createAdminClient(),
+          { intervalMs: env.EMAIL_DA_HELO_ENTRADA_INTERVAL_MS, log },
+          loopsAbort.signal,
+        )
+      : Promise.resolve();
+
   // Cron persistente por contato (follow-up) — só enfileira em job_queue.
   const cronLoop = runCronLoop(
     pool,
@@ -634,6 +648,7 @@ export async function startWorker(
           sessionWatchdogLoop,
           flywheelLoop,
           dossieLoop,
+          entradaDeEmailLoop,
           voiceCallsBridgeLoop,
         ]);
         await workerLoop;
