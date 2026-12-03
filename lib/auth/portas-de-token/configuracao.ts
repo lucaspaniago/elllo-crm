@@ -30,9 +30,11 @@ export const MODELOS_DA_CONFIGURACAO: readonly ModeloDePorta[] = [
   // `resolveAuthDual`: token com `config:read` (GET) ou `config:write` (PATCH) e
   // papel admin (`tokenRole`). `[id]` é forma de UUID; `alerta` (irmão literal de
   // `[id]` em ai/cases) segue só de sessão e não entra de carona. `chat`, `close`
-  // e `reply` seguem só de sessão.
+  // e `reply` seguem só de sessão. Fork elllo (foto2): `close` aceita token `mcp:write` (papel
+  // manager), para a ponte da loja fechar o caso sem avisar o cliente.
   "/api/v1/ai/cases",
   "/api/v1/ai/cases/[id]",
+  "/api/v1/ai/cases/[id]/close",
   "/api/v1/ai/routing-results",
   "/api/v1/ai/routing-results/[id]",
 

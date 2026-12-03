@@ -566,12 +566,16 @@ describe("ai/cases e ai/routing-results — PUBLIC_PATHS (borda do proxy)", () =
     "/api/v1/ai/cases/alerta",
     "/api/v1/ai/cases/alerta/teste",
     `/api/v1/ai/cases/${A.caso}/chat`,
-    `/api/v1/ai/cases/${A.caso}/close`,
     `/api/v1/ai/cases/${A.caso}/reply`,
     "/api/v1/ai/inbox",
     `/api/v1/ai/inbox/${A.caso}`,
     "/api/v1/ai/inbox/resolve-all",
   ])("não dá carona ao vizinho %s", (caminho) => {
     expect(isPublicPath(caminho)).toBe(false);
+  });
+  // fork elllo (foto2): `close` passou a aceitar token (mcp:write, manager) de propósito, para a
+  // ponte da loja; a prova da rota é tests/unit/fechar-caso-por-token.test.ts.
+  it("close aceita token por desenho (fork elllo, foto2)", () => {
+    expect(isPublicPath(`/api/v1/ai/cases/${A.caso}/close`)).toBe(true);
   });
 });

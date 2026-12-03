@@ -16,6 +16,9 @@
  *   - `previa_status`   {codigo, status, motivo?}
  *   - `previa_reserva`  {codigo, data_evento: "AAAA-MM-DD", cliente?, observacoes?}
  *   - `previa_cancelar_reserva` {reserva_id}
+ *   - `previa_reserva` aceita também {retirada?, devolucao?} combinadas (9007; juntas, retirada <= evento < devolução)
+ *   - `previa_datas_reserva` {reserva_id, retirada, devolucao} (9007)
+ *   - `previa_venda_com_entrega` {codigo, marcar?: true|false, motivo?} (9007: vendida, sai depois das locações já marcadas)
  *     → `{"ok":true,"id_previa","expira_em","vai_gravar":{…},…}` (nada gravado no acervo)
  *   - `gravar` {id_previa} → `{"ok":true,"acao","repetido",…}` (exatamente o que a prévia mostrou)
  * Leitura (sem prévia):
@@ -34,9 +37,11 @@ import {
   gravarPrevia,
   previaCadastro,
   previaCancelarReserva,
+  previaDatasReserva,
   previaPublicar,
   previaReserva,
   previaStatus,
+  previaVendaComEntrega,
   STATUS,
   USOS,
   type Armazem,
@@ -79,7 +84,17 @@ const corpoSchema = z.discriminatedUnion("acao", [
   }),
   z.object({ acao: z.literal("previa_publicar"), codigo, publicar: z.boolean().optional() }),
   z.object({ acao: z.literal("previa_status"), codigo, status: z.enum(STATUS), motivo: texto(500) }),
-  z.object({ acao: z.literal("previa_reserva"), codigo, data_evento: data, cliente: texto(200), observacoes: texto(1000) }),
+  z.object({
+    acao: z.literal("previa_reserva"),
+    codigo,
+    data_evento: data,
+    retirada: data.nullable().optional(),
+    devolucao: data.nullable().optional(),
+    cliente: texto(200),
+    observacoes: texto(1000),
+  }),
+  z.object({ acao: z.literal("previa_datas_reserva"), reserva_id: z.uuid(), retirada: data, devolucao: data }),
+  z.object({ acao: z.literal("previa_venda_com_entrega"), codigo, marcar: z.boolean().optional(), motivo: texto(500) }),
   z.object({ acao: z.literal("previa_cancelar_reserva"), reserva_id: z.uuid() }),
   z.object({ acao: z.literal("gravar"), id_previa: z.uuid() }),
   z.object({ acao: z.literal("disponibilidade"), data_evento: data, codigo: codigo.nullable().optional(), ...filtros }),
@@ -194,6 +209,8 @@ export async function POST(req: NextRequest) {
           : corpo.acao === "previa_publicar" ? await previaPublicar(pool, organizationId, corpo.codigo, corpo.publicar ?? true, tokenId)
           : corpo.acao === "previa_status" ? await previaStatus(pool, organizationId, corpo.codigo, corpo.status, corpo.motivo ?? null, tokenId)
           : corpo.acao === "previa_reserva" ? await previaReserva(pool, organizationId, corpo, tokenId)
+          : corpo.acao === "previa_datas_reserva" ? await previaDatasReserva(pool, organizationId, corpo, tokenId)
+          : corpo.acao === "previa_venda_com_entrega" ? await previaVendaComEntrega(pool, organizationId, corpo.codigo, corpo.marcar ?? true, corpo.motivo ?? null, tokenId)
           : await previaCancelarReserva(pool, organizationId, corpo.reserva_id, tokenId);
         if (!r.ok) return deFalha(r, requestId);
         auditar("acervo.previewed", { acao: corpo.acao, id_previa: r.id_previa });
