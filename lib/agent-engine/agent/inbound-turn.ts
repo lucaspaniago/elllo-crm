@@ -2,6 +2,7 @@ import { contemAssuntoComercialNaSaida, contemAssuntoComercialRestrito, comercia
 import { passagemViraCaso } from "@/lib/escalacao/passagem-vira-caso";
 import { emailDaHeloLigado } from "@/lib/email-da-helo/config";
 import { montarFerramentaDeEmail } from "@/lib/email-da-helo/ferramenta";
+import { contatoIndicadoLigado, montarFerramentaDeIndicado } from "@/lib/email-da-helo/indicado";
 import { prospectingConversationContext } from "@/lib/prospecting/context";
 import { setExecutionAgentOperation } from '@/lib/atendimento/fronteira-server';
 import { TIPOS_DE_CASO, TIPOS_DE_CASO_PARA_A_IA } from "@/lib/ai/case-copy";
@@ -6761,6 +6762,20 @@ async function executarTurnoDoAgente(
       conversationId: input.conversationId,
       contactId: leadId,
       leadId: null,
+      previa: preview !== undefined,
+      avisar: (msg, extra) => runLog.warn(msg, extra),
+    });
+  }
+
+  // Fork elllo (indicado1): o contato que o lead indicou — só na organização de
+  // CONTATO_INDICADO_ORGS. Ver `lib/email-da-helo/indicado.ts`.
+  if (agentConfig !== null && contatoIndicadoLigado(tenantId)) {
+    rawTools.registrar_contato_indicado = montarFerramentaDeIndicado({
+      pool,
+      tenantId,
+      agentId: agentConfig.agentId,
+      conversationId: input.conversationId,
+      contactId: leadId,
       previa: preview !== undefined,
       avisar: (msg, extra) => runLog.warn(msg, extra),
     });
