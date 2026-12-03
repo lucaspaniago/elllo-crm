@@ -18,6 +18,7 @@ import type pg from "pg";
 
 import type { LlmEdgeConfig } from "@/lib/agent-engine/edge/llm/run-model-call";
 
+import { CODIGOS_QUE_ADIAM, registrarAdiado } from "./adiados";
 import { carregarConfigDoEmail, lerChaveDoProvedor, type ConfigDoEmail } from "./config";
 import { enviarPelaResend, type Remetedor } from "./enviar";
 import { redigirEmail, type PedidoDeRedacao, type ResultadoDaRedacao } from "./redigir";
@@ -52,6 +53,8 @@ export interface PedidoDeEmail {
   previa?: boolean;
   /** Ensaio: redige, confere e grava marcado como ensaio, sem entregar. */
   ensaio?: boolean;
+  /** Tentativa de um ADIADO (não registra outro adiado se falhar de novo). */
+  deAdiado?: boolean;
   agora?: Date;
 }
 
@@ -93,7 +96,42 @@ export interface DependenciasDoEmail {
 
 const ENDERECO = /^[^@\s<>"',;]+@[^@\s<>"',;]+\.[a-z]{2,}$/i;
 
+/**
+ * O envio, e o ADIADO quando ele não sai por motivo passageiro (limite do dia, provedor,
+ * redação, regras, configuração): o pedido fica guardado e sai sozinho depois
+ * (`adiados.ts`). Prévia, ensaio, texto aprovado à mão e a própria tentativa do adiado
+ * não geram adiado.
+ */
 export async function executarEmail(deps: DependenciasDoEmail, p: PedidoDeEmail): Promise<DesfechoDoEmail> {
+  const r = await executarEmailUmaVez(deps, p);
+  if (r.ok || p.previa || p.ensaio || p.deAdiado || p.textoPronto || !CODIGOS_QUE_ADIAM.has(r.codigo)) return r;
+  try {
+    await registrarAdiado(
+      deps.pool,
+      {
+        tenantId: p.tenantId,
+        agentId: p.agentId,
+        conversationId: p.conversationId,
+        contactId: p.contactId,
+        para: normalizarEmail(p.para),
+        motivo: p.motivo,
+        instrucao: p.instrucao ?? null,
+        emRespostaA: p.emRespostaA ?? null,
+      },
+      r.codigo,
+    );
+    return {
+      ...r,
+      mensagem:
+        "o e-mail não saiu agora, mas ficou guardado e sai sozinho no próximo horário útil. " +
+        "Diga ao contato, em uma frase, que vai chegar; não tente de novo neste turno.",
+    };
+  } catch {
+    return r;
+  }
+}
+
+async function executarEmailUmaVez(deps: DependenciasDoEmail, p: PedidoDeEmail): Promise<DesfechoDoEmail> {
   const fonte = deps.fonte ?? process.env;
   const agora = p.agora ?? new Date();
   const previa = p.previa === true;
