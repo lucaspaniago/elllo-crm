@@ -235,37 +235,46 @@ export async function POST(req: NextRequest) {
   const auditar = (action: "acervo.previewed" | "acervo.recorded", metadata: Record<string, unknown>) =>
     void audit({ action, actorApiTokenId: tokenId, organizationId, resourceType: "organization", resourceId: organizationId, requestId, metadata });
 
-  try {
-    switch (corpo.acao) {
-      case "gravar": {
-        const r = await gravarPrevia(pool, organizationId, corpo.id_previa);
-        if (!r.ok) return deFalha(r, requestId);
-        if (!r.repetido) auditar("acervo.recorded", { acao: r.acao, id_previa: corpo.id_previa });
-        return responder(r, 200, requestId);
+  // Início, fim, status e duração de cada ação (lote2): só a ação, o tamanho do lote e o tempo, nada da cliente.
+  const inicio = performance.now();
+  const pecasDoLote = corpo.acao === "previa_cadastro_lote" ? { pecas: corpo.pecas.length } : {};
+  logger.info("[acervo] início", { requestId, organizationId, acao: corpo.acao, ...pecasDoLote });
+  const executar = async (): Promise<Response> => {
+    try {
+      switch (corpo.acao) {
+        case "gravar": {
+          const r = await gravarPrevia(pool, organizationId, corpo.id_previa);
+          if (!r.ok) return deFalha(r, requestId);
+          if (!r.repetido) auditar("acervo.recorded", { acao: r.acao, id_previa: corpo.id_previa });
+          return responder(r, 200, requestId);
+        }
+        case "disponibilidade": {
+          const r = await disponibilidade(pool, organizationId, corpo.data_evento, corpo);
+          return r.ok ? responder(r, 200, requestId) : deFalha(r, requestId);
+        }
+        case "consultar":
+          return responder(await consultar(pool, organizationId, corpo), 200, requestId);
+        default: {
+          const r =
+            corpo.acao === "previa_cadastro" ? await previaCadastro(pool, armazemDoStorage(requestId), organizationId, corpo, fotos, tokenId)
+            : corpo.acao === "previa_cadastro_lote" ? await previaCadastroLote(pool, armazemDoStorage(requestId), organizationId, corpo, fotosDoLote, tokenId)
+            : corpo.acao === "previa_publicar" ? await previaPublicar(pool, organizationId, corpo.codigo, corpo.publicar ?? true, tokenId)
+            : corpo.acao === "previa_status" ? await previaStatus(pool, organizationId, corpo.codigo, corpo.status, corpo.motivo ?? null, tokenId)
+            : corpo.acao === "previa_reserva" ? await previaReserva(pool, organizationId, corpo, tokenId)
+            : corpo.acao === "previa_datas_reserva" ? await previaDatasReserva(pool, organizationId, corpo, tokenId)
+            : corpo.acao === "previa_venda_com_entrega" ? await previaVendaComEntrega(pool, organizationId, corpo.codigo, corpo.marcar ?? true, corpo.motivo ?? null, tokenId)
+            : await previaCancelarReserva(pool, organizationId, corpo.reserva_id, tokenId);
+          if (!r.ok) return deFalha(r, requestId);
+          auditar("acervo.previewed", { acao: corpo.acao, id_previa: r.id_previa });
+          return responder(r, 200, requestId);
+        }
       }
-      case "disponibilidade": {
-        const r = await disponibilidade(pool, organizationId, corpo.data_evento, corpo);
-        return r.ok ? responder(r, 200, requestId) : deFalha(r, requestId);
-      }
-      case "consultar":
-        return responder(await consultar(pool, organizationId, corpo), 200, requestId);
-      default: {
-        const r =
-          corpo.acao === "previa_cadastro" ? await previaCadastro(pool, armazemDoStorage(requestId), organizationId, corpo, fotos, tokenId)
-          : corpo.acao === "previa_cadastro_lote" ? await previaCadastroLote(pool, armazemDoStorage(requestId), organizationId, corpo, fotosDoLote, tokenId)
-          : corpo.acao === "previa_publicar" ? await previaPublicar(pool, organizationId, corpo.codigo, corpo.publicar ?? true, tokenId)
-          : corpo.acao === "previa_status" ? await previaStatus(pool, organizationId, corpo.codigo, corpo.status, corpo.motivo ?? null, tokenId)
-          : corpo.acao === "previa_reserva" ? await previaReserva(pool, organizationId, corpo, tokenId)
-          : corpo.acao === "previa_datas_reserva" ? await previaDatasReserva(pool, organizationId, corpo, tokenId)
-          : corpo.acao === "previa_venda_com_entrega" ? await previaVendaComEntrega(pool, organizationId, corpo.codigo, corpo.marcar ?? true, corpo.motivo ?? null, tokenId)
-          : await previaCancelarReserva(pool, organizationId, corpo.reserva_id, tokenId);
-        if (!r.ok) return deFalha(r, requestId);
-        auditar("acervo.previewed", { acao: corpo.acao, id_previa: r.id_previa });
-        return responder(r, 200, requestId);
-      }
+    } catch (e) {
+      logger.error("[acervo] falhou", { requestId, organizationId, acao: corpo.acao, erro: e instanceof Error ? e.message : String(e) });
+      return erro("falhou", 500, requestId);
     }
-  } catch (e) {
-    logger.error("[acervo] falhou", { requestId, organizationId, acao: corpo.acao, erro: e instanceof Error ? e.message : String(e) });
-    return erro("falhou", 500, requestId);
-  }
+  };
+  const resposta = await executar();
+  logger.info("[acervo] fim", { requestId, organizationId, acao: corpo.acao, ...pecasDoLote, status: resposta.status, ms: Math.round(performance.now() - inicio) });
+  return resposta;
 }

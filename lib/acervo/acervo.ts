@@ -382,6 +382,8 @@ export async function previaCadastro(
 
 /** Até quantas peças num lote. */
 export const LOTE_MAXIMO = 120;
+/** Fotos do lote que sobem ao mesmo tempo (uma a uma, 40 fotos passavam dos 20 s de espera do site). */
+const FOTOS_EM_PARALELO = 6;
 
 /**
  * A prévia do LOTE: confere peça por peça como a `previa_cadastro` (e o código repetido dentro
@@ -455,23 +457,35 @@ export async function previaCadastroLote(
     iguaisPorChave.set(k, [...(iguaisPorChave.get(k) ?? []), r.codigo]);
   }
 
-  // 5. As fotos, só depois de tudo conferido. Falhou uma: apaga as que subiram e para.
-  const caminhos: string[] = [];
-  const doLote = [];
-  for (const [i, x] of conferidas.entries()) {
+  // 5. As fotos, só depois de tudo conferido, FOTOS_EM_PARALELO de cada vez. Falhou alguma: apaga as que
+  //    subiram, para e aponta a primeira peça que falhou.
+  const planos = conferidas.map((x) => {
     const pecaId = randomUUID();
-    const daPeca: string[] = [];
-    for (const f of x.fotos) {
-      const caminho = `${org}/${pecaId}/${randomUUID()}.${extensaoDe(f.tipo)}`;
-      if (!(await armazem.subir(caminho, f.bytes, f.tipo))) {
-        if (caminhos.length > 0) await armazem.apagar(caminhos).catch(() => undefined);
-        return naPeca(i, falha("falhou_foto", 502, "Não deu para guardar a foto. Tente de novo."));
-      }
-      caminhos.push(caminho);
-      daPeca.push(caminho);
+    return { pecaId, fotos: x.fotos.map((f) => ({ f, caminho: `${org}/${pecaId}/${randomUUID()}.${extensaoDe(f.tipo)}` })) };
+  });
+  const fila = planos.flatMap((pl, i) => pl.fotos.map((x) => ({ i, ...x })));
+  const subiram: string[] = [];
+  let primeiraFalha: number | null = null;
+  for (let k = 0; k < fila.length && primeiraFalha === null; k += FOTOS_EM_PARALELO) {
+    const parte = fila.slice(k, k + FOTOS_EM_PARALELO);
+    const ok = await Promise.all(parte.map((x) => armazem.subir(x.caminho, x.f.bytes, x.f.tipo).catch(() => false)));
+    for (const [j, x] of parte.entries()) {
+      if (ok[j]) subiram.push(x.caminho);
+      else if (primeiraFalha === null || x.i < primeiraFalha) primeiraFalha = x.i;
     }
-    doLote.push({ peca_id: pecaId, codigo: codigos[i]!.codigo, ...x.campos, n_fotos: daPeca.length, sugerido: codigos[i]!.sugerido });
   }
+  if (primeiraFalha !== null) {
+    if (subiram.length > 0) await armazem.apagar(subiram).catch(() => undefined);
+    return naPeca(primeiraFalha, falha("falhou_foto", 502, "Não deu para guardar a foto. Tente de novo."));
+  }
+  const caminhos = fila.map((x) => x.caminho);
+  const doLote = conferidas.map((x, i) => ({
+    peca_id: planos[i]!.pecaId,
+    codigo: codigos[i]!.codigo,
+    ...x.campos,
+    n_fotos: planos[i]!.fotos.length,
+    sugerido: codigos[i]!.sugerido,
+  }));
 
   const publicar = entrada.publicar === true;
   const p = await guardarPrevia(
@@ -736,21 +750,57 @@ async function aplicarCadastroLote(c: pg.PoolClient, org: string, d: Record<stri
   if (primeira >= 0) {
     return mudou(`[peça ${primeira}] código ${String(pecas[primeira]!.codigo)} tomado depois da prévia. Faça a prévia de novo.`, { peca: primeira });
   }
-  const feitas: Array<{ id: string; codigo: string }> = [];
-  for (const [i, p] of pecas.entries()) {
-    const r = await aplicarCadastro(c, org, p, fotos);
-    if (ehFalha(r)) return { ...r, extra: { ...(r.extra ?? {}), peca: i } };
-    feitas.push({ id: String(p.peca_id), codigo: String(p.codigo) });
-  }
-  if (d.publicar === true && feitas.length > 0) {
-    const ids = feitas.map((f) => f.id);
-    await c.query(
-      `update public.acervo_pecas set publicada = true, publicada_em = now() where organization_id = $1 and id = any($2::uuid[])`,
-      [org, ids],
-    );
-    await c.query(`update public.catalog_products set ativo = true where organization_id = $1 and id = any($2::uuid[])`, [org, ids]);
-  }
-  return { publicadas: d.publicar === true, pecas: feitas };
+  // O lote inteiro em 3 comandos, não 5 por peça: o banco fica fora da VPS (~120 ms por ida e volta) e 35 peças,
+  // uma a uma, levavam ~22 s, mais que a espera do site (lote2, 04/12/2026). Mesmas linhas de aplicarCadastro.
+  const publicar = d.publicar === true;
+  const linhas = pecas.map((p) => {
+    const pecaId = String(p.peca_id);
+    const campos = {
+      modelo: String(p.modelo),
+      cor: String(p.cor),
+      tamanho: String(p.tamanho),
+      uso: p.uso as Uso,
+      preco_venda_centavos: numeroOuNulo(p.preco_venda_centavos),
+      preco_locacao_centavos: numeroOuNulo(p.preco_locacao_centavos),
+      descricao: (p.descricao as string | null) ?? null,
+    };
+    const e = espelhoNoCatalogo(campos);
+    return {
+      id: pecaId,
+      codigo: String(p.codigo),
+      ...campos,
+      observacoes: (p.observacoes as string | null) ?? null,
+      nome_no_catalogo: e.nome,
+      descricao_no_catalogo: e.descricao || null,
+      preco_cents: e.preco_cents,
+      fotos: fotos.filter((f) => f.startsWith(`${org}/${pecaId}/`)).slice(0, FOTOS_POR_PECA),
+    };
+  });
+  const lote = JSON.stringify(linhas);
+  await c.query(
+    `insert into public.catalog_products
+       (id, organization_id, codigo, nome, descricao, categoria, preco_cents, moeda, controla_estoque, quantidade, ativo, origem, fotos)
+     select x.id, $1::uuid, x.codigo, x.nome_no_catalogo, x.descricao_no_catalogo, 'acervo', x.preco_cents, 'BRL', true, 1, $3::boolean, 'acervo', x.fotos
+       from jsonb_to_recordset($2::jsonb)
+         as x(id uuid, codigo text, nome_no_catalogo text, descricao_no_catalogo text, preco_cents bigint, fotos text[])`,
+    [org, lote, publicar],
+  );
+  await c.query(
+    `insert into public.acervo_pecas
+       (id, organization_id, codigo, modelo, cor, tamanho, uso, preco_venda_cents, preco_locacao_cents, descricao, observacoes, publicada, publicada_em)
+     select x.id, $1::uuid, x.codigo, x.modelo, x.cor, x.tamanho, x.uso, x.preco_venda_centavos, x.preco_locacao_centavos, x.descricao,
+            x.observacoes, $3::boolean, case when $3::boolean then now() end
+       from jsonb_to_recordset($2::jsonb)
+         as x(id uuid, codigo text, modelo text, cor text, tamanho text, uso text, preco_venda_centavos bigint, preco_locacao_centavos bigint,
+              descricao text, observacoes text)`,
+    [org, lote, publicar],
+  );
+  await c.query(
+    `insert into public.acervo_status_historico (organization_id, peca_id, de, para, motivo)
+     select $1::uuid, x.id, null, 'disponivel', 'cadastro' from jsonb_to_recordset($2::jsonb) as x(id uuid)`,
+    [org, lote],
+  );
+  return { publicadas: publicar, pecas: linhas.map((l) => ({ id: l.id, codigo: l.codigo })) };
 }
 
 async function aplicarPublicar(c: pg.PoolClient, org: string, d: Record<string, unknown>): Promise<Aplicado> {
