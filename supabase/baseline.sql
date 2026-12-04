@@ -57346,7 +57346,7 @@ create table if not exists public.acervo_previas (
 
 alter table public.acervo_previas drop constraint if exists acervo_previas_acao_check;
 alter table public.acervo_previas add constraint acervo_previas_acao_check
-  check (acao in ('cadastro', 'cadastro_lote', 'publicar', 'status', 'reserva', 'cancelar_reserva', 'datas_reserva', 'venda_com_entrega'));
+  check (acao in ('cadastro', 'cadastro_lote', 'publicar', 'status', 'reserva', 'cancelar_reserva', 'datas_reserva', 'venda_com_entrega', 'excluir', 'fotos'));
 
 create index if not exists acervo_previas_expira_idx
   on public.acervo_previas (expira_em) where gravada_em is null;
@@ -57368,6 +57368,9 @@ comment on column public.acervo_pecas.vendida_com_entrega_em is
 
 -- ---- fork elllo: cadastro em lote no acervo (migration 9008) ----
 -- acervo_previas_acao_check ganha 'cadastro_lote'; o vocabulário final está no bloco da 9006.
+
+-- ---- fork elllo: tirar peça do acervo e fotos depois do cadastro (migration 9009) ----
+-- acervo_previas_acao_check ganha 'excluir' e 'fotos'; o vocabulário final está no bloco da 9006.
 
 -- ---- #3042: desmarcar o exemplo tira do RAG os trechos já aprendidos da conversa (migration 0688) ----
 -- Desmarcar `usable_for_rag` só impedia ingestões futuras; os `ai_chunks` já gravados da conversa
