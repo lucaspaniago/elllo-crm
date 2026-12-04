@@ -42,6 +42,45 @@ function query(sql: string, p: unknown[] = []): { rows: unknown[] } {
     return { rows: [] };
   }
   if (s.startsWith("delete from public.acervo_previas")) return { rows: [] };
+  if (s.startsWith("with limpas as (")) {
+    const codigos = p[1] as string[];
+    const modelos = p[2] as string[];
+    const ns = estado.catalogo.map((c) => /^A-(\d{1,9})$/.exec(c.codigo)?.[1]).filter(Boolean).map(Number);
+    return {
+      rows: [
+        {
+          fotos_limpas: [],
+          tomados: estado.catalogo.filter((c) => codigos.includes(c.codigo)).map((c) => c.codigo),
+          maior_a: String(ns.length ? Math.max(...ns) : 0),
+          existentes: estado.pecas
+            .filter((x) => modelos.includes(x.modelo.toLowerCase()))
+            .map((x) => ({ codigo: x.codigo, modelo: x.modelo.toLowerCase(), cor: x.cor.toLowerCase(), tamanho: x.tamanho.toLowerCase() }))
+            .sort((a, b) => a.codigo.localeCompare(b.codigo)),
+        },
+      ],
+    };
+  }
+  if (s.startsWith("with p as (")) {
+    // O comando único do gravar (lote3), com a mesma regra: tudo ou nada.
+    const v = previas.get(String(p[1]));
+    if (!v) return { rows: [] };
+    const pecas = (Array.isArray(v.dados.pecas) ? v.dados.pecas : []) as Array<Record<string, unknown>>;
+    const pronta = v.acao === "cadastro_lote" && !v.gravada_em && pecas.every((x) => "nome_no_catalogo" in x);
+    const base = { acao: v.acao, gravada_em: v.gravada_em, resultado: v.resultado, vencida: false, pronta, tomado: null as string | null, tomado_codigo: null as string | null, gravadas: "0", novo: null as unknown, marcadas: "0" };
+    if (!pronta) return { rows: [base] };
+    const t = pecas.findIndex((x) => estado.catalogo.some((c) => c.codigo === x.codigo));
+    if (t >= 0) return { rows: [{ ...base, tomado: String(t + 1), tomado_codigo: String(pecas[t]!.codigo) }] };
+    const publicar = v.dados.publicar === true;
+    for (const x of pecas) {
+      estado.catalogo.push({ id: String(x.peca_id), codigo: String(x.codigo), ativo: publicar, fotos: x.fotos as string[] });
+      estado.pecas.push({ id: String(x.peca_id), codigo: String(x.codigo), modelo: String(x.modelo), cor: String(x.cor), tamanho: String(x.tamanho), uso: String(x.uso), publicada: publicar });
+      estado.historico++;
+    }
+    const novo = { publicadas: publicar, pecas: pecas.map((x) => ({ id: String(x.peca_id), codigo: String(x.codigo) })) };
+    v.gravada_em = new Date();
+    v.resultado = novo;
+    return { rows: [{ ...base, gravadas: String(pecas.length), novo, marcadas: "1" }] };
+  }
   if (s.startsWith("select codigo from public.catalog_products where organization_id = $1 and codigo = any")) {
     const lista = p[1] as string[];
     return { rows: estado.catalogo.filter((c) => lista.includes(c.codigo)).map((c) => ({ codigo: c.codigo })) };
@@ -277,59 +316,65 @@ describe("cadastro em lote: o gravar é tudo ou nada", () => {
     expect([...previas.values()][0]!.gravada_em).toBeNull();
   });
 
-  it("falha no meio da gravação (chave duplicada na corrida): desfaz tudo", async () => {
+  it("corrida no gravar (chave duplicada): o comando inteiro falha, nada fica e a resposta é mudou_desde_a_previa", async () => {
     const pv = await previaCadastroLote(db, armazem, ORG, { pecas: tamanhos(4) }, new Map(), "tok");
-    // Entra entre a conferência do lote e o insert do lote: a conferência passa, o insert não.
-    const original = db as unknown as { connect: () => Promise<{ query: (s: string, p?: unknown[]) => Promise<{ rows: unknown[] }>; release: () => void }> };
-    const conectar = original.connect;
-    original.connect = async () => {
-      const c = await conectar();
-      let inserts = 0;
-      return {
-        ...c,
-        query: async (s: string, p?: unknown[]) => {
-          if (s.replace(/\s+/g, " ").trim().startsWith("insert into public.catalog_products") && ++inserts === 1) {
-            throw Object.assign(new Error("duplicate key"), { code: "23505" });
-          }
-          return c.query(s, p);
-        },
-      };
+    const alvo = db as unknown as { query: (s: string, p?: unknown[]) => Promise<{ rows: unknown[] }> };
+    const original = alvo.query;
+    alvo.query = async (s: string, p?: unknown[]) => {
+      if (s.replace(/\s+/g, " ").trim().startsWith("with p as (")) throw Object.assign(new Error("duplicate key"), { code: "23505" });
+      return original(s, p);
     };
     try {
       expect(await gravarPrevia(db, ORG, idDe(pv))).toMatchObject({ ok: false, erro: "mudou_desde_a_previa" });
     } finally {
-      original.connect = conectar;
+      alvo.query = original;
     }
     expect(estado.pecas).toHaveLength(0);
     expect(estado.catalogo.map((c) => c.codigo)).toEqual(["A-0007"]);
   });
+
+  it("prévia do formato antigo (feita antes do lote3) ainda grava, pelo caminho de antes", async () => {
+    const pv = await previaCadastroLote(db, armazem, ORG, { pecas: tamanhos(3), publicar: true }, new Map(), "tok");
+    const v = previas.get(idDe(pv))!;
+    v.dados = { ...v.dados, pecas: (v.dados.pecas as Array<Record<string, unknown>>).map(({ nome_no_catalogo: _n, descricao_no_catalogo: _d, preco_cents: _p, fotos: _f, ...x }) => x) };
+    const g = await gravarPrevia(db, ORG, idDe(pv));
+    expect(g).toMatchObject({ ok: true, acao: "cadastro_lote", repetido: false, publicadas: true });
+    expect(estado.pecas).toHaveLength(3);
+    expect(estado.pecas.every((x) => x.publicada)).toBe(true);
+  });
 });
 
 describe("cadastro em lote: o gravar em poucas idas ao banco (lote2)", () => {
-  it("120 peças gravam com o mesmo número de comandos que 3 (o banco fica a ~120 ms da VPS)", async () => {
-    const contar = async (k: number) => {
-      estado = { catalogo: [{ id: "p-velha", codigo: "A-0007", ativo: true, fotos: [] }], pecas: [], historico: 0 };
-      const pv = await previaCadastroLote(db, armazem, ORG, { pecas: tamanhos(k), publicar: true }, new Map(), "tok");
-      const original = db as unknown as { connect: () => Promise<{ query: (s: string, p?: unknown[]) => Promise<{ rows: unknown[] }>; release: () => void }> };
-      const conectar = original.connect;
+  it("o gravar é UM comando ao banco, de 3 a 120 peças; a prévia, dois (o banco fica a ~120 ms da VPS)", async () => {
+    type Alvo = { query: (s: string, p?: unknown[]) => Promise<{ rows: unknown[] }>; connect: () => Promise<{ query: (s: string, p?: unknown[]) => Promise<{ rows: unknown[] }>; release: () => void }> };
+    const alvo = db as unknown as Alvo;
+    const contar = async (fazer: () => Promise<unknown>) => {
+      const [q0, c0] = [alvo.query, alvo.connect];
       let comandos = 0;
-      original.connect = async () => {
-        const c = await conectar();
+      alvo.query = async (s: string, p?: unknown[]) => (comandos++, q0(s, p));
+      alvo.connect = async () => {
+        const c = await c0();
         return { ...c, query: async (s: string, p?: unknown[]) => (comandos++, c.query(s, p)) };
       };
       try {
-        expect(await gravarPrevia(db, ORG, idDe(pv))).toMatchObject({ ok: true, repetido: false });
+        await fazer();
       } finally {
-        original.connect = conectar;
+        alvo.query = q0;
+        alvo.connect = c0;
       }
-      expect(estado.pecas).toHaveLength(k);
-      expect(estado.historico).toBe(k);
       return comandos;
     };
-    const tres = await contar(3);
-    const cento_e_vinte = await contar(LOTE_MAXIMO);
-    expect(cento_e_vinte).toBe(tres);
-    expect(tres).toBeLessThanOrEqual(8);
+    for (const k of [3, LOTE_MAXIMO]) {
+      estado = { catalogo: [{ id: "p-velha", codigo: "A-0007", ativo: true, fotos: [] }], pecas: [], historico: 0 };
+      let pv: unknown;
+      expect(await contar(async () => (pv = await previaCadastroLote(db, armazem, ORG, { pecas: tamanhos(k), publicar: true }, new Map(), "tok")))).toBe(2);
+      let g: unknown;
+      expect(await contar(async () => (g = await gravarPrevia(db, ORG, idDe(pv))))).toBe(1);
+      expect(g).toMatchObject({ ok: true, repetido: false, publicadas: true });
+      expect(estado.pecas).toHaveLength(k);
+      expect(estado.historico).toBe(k);
+      expect(await contar(() => gravarPrevia(db, ORG, idDe(pv)))).toBe(1);
+    }
   });
 
   it("muitas fotos sobem em paralelo e, se uma falha, apagam as que subiram e apontam a peça", async () => {

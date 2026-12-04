@@ -42,6 +42,11 @@ function query(sql: string, p: unknown[] = []): { rows: unknown[] } {
     previas.set(id, { acao: String(p[1]), dados: JSON.parse(String(p[2])), gravada_em: null, resultado: null });
     return { rows: [{ id, expira_em: new Date(AGORA.getTime() + 30 * 60_000) }] };
   }
+  if (s.startsWith("with p as (")) {
+    // O comando único do gravar (lote3): para estas ações só devolve o estado da prévia (pronta = só lote).
+    const v = previas.get(String(p[1]));
+    return { rows: v ? [{ acao: v.acao, gravada_em: v.gravada_em, resultado: v.resultado, vencida: false, pronta: false, tomado: null, tomado_codigo: null, gravadas: "0", novo: null, marcadas: "0" }] : [] };
+  }
   if (s.startsWith("select id, acao, dados, fotos, gravada_em, resultado")) {
     const v = previas.get(String(p[1]));
     return { rows: v ? [{ ...v, fotos: [], vencida: false }] : [] };
