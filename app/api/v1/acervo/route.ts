@@ -19,6 +19,8 @@
  *   - `previa_reserva` aceita também {retirada?, devolucao?} combinadas (9007; juntas, retirada <= evento < devolução)
  *   - `previa_datas_reserva` {reserva_id, retirada, devolucao} (9007)
  *   - `previa_venda_com_entrega` {codigo, marcar?: true|false, motivo?} (9007: vendida, sai depois das locações já marcadas)
+ *   - `previa_excluir` {codigo} (lote4, 9009): tira a peça que nunca teve reserva, venda nem locação
+ *   - `previa_fotos` {codigo, modo: acrescentar|trocar} + `fotos` (1 a 5) no multipart (lote4, 9009)
  *   - `previa_cadastro_lote` {pecas: [{codigo?, modelo, cor, tamanho, uso, preços?, descricao?, observacoes?}] (1 a 120),
  *                             publicar?: true|false} (lote1, 9008). No multipart, as fotos da peça i vão em `fotos_<i>`
  *     (até 5 por peça, as mesmas regras). Erro numa peça: `{"ok":false,…,"peca":i}` e nada guardado. O `gravar`
@@ -43,6 +45,8 @@ import {
   LOTE_MAXIMO,
   previaCadastro,
   previaCadastroLote,
+  previaExcluir,
+  previaFotos,
   previaCancelarReserva,
   previaDatasReserva,
   previaPublicar,
@@ -95,6 +99,8 @@ const corpoSchema = z.discriminatedUnion("acao", [
     publicar: z.boolean().optional(),
   }),
   z.object({ acao: z.literal("previa_publicar"), codigo, publicar: z.boolean().optional() }),
+  z.object({ acao: z.literal("previa_excluir"), codigo }),
+  z.object({ acao: z.literal("previa_fotos"), codigo, modo: z.enum(["acrescentar", "trocar"]) }),
   z.object({ acao: z.literal("previa_status"), codigo, status: z.enum(STATUS), motivo: texto(500) }),
   z.object({
     acao: z.literal("previa_reserva"),
@@ -204,7 +210,9 @@ async function lerCorpo(req: NextRequest, requestId: string): Promise<CorpoLido>
   if ((bruto as { acao?: unknown } | undefined)?.acao !== "previa_cadastro_lote" && bytesDoCorpo > TETO_DO_CORPO) return grande();
   const p = corpoSchema.safeParse(bruto);
   if (!p.success) return ruim(p.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "acao"}: ${i.message}`).join("; "));
-  if (fotos.length > 0 && p.data.acao !== "previa_cadastro") return ruim("O campo 'fotos' só vai na previa_cadastro.");
+  if (fotos.length > 0 && p.data.acao !== "previa_cadastro" && p.data.acao !== "previa_fotos") {
+    return ruim("O campo 'fotos' só vai na previa_cadastro e na previa_fotos.");
+  }
   if (fotosDoLote.size > 0 && p.data.acao !== "previa_cadastro_lote") return ruim("Os campos 'fotos_<i>' só vão na previa_cadastro_lote.");
   return { ok: true, corpo: p.data, fotos, fotosDoLote };
 }
@@ -258,6 +266,8 @@ export async function POST(req: NextRequest) {
           const r =
             corpo.acao === "previa_cadastro" ? await previaCadastro(pool, armazemDoStorage(requestId), organizationId, corpo, fotos, tokenId)
             : corpo.acao === "previa_cadastro_lote" ? await previaCadastroLote(pool, armazemDoStorage(requestId), organizationId, corpo, fotosDoLote, tokenId)
+            : corpo.acao === "previa_excluir" ? await previaExcluir(pool, organizationId, corpo.codigo, tokenId)
+            : corpo.acao === "previa_fotos" ? await previaFotos(pool, armazemDoStorage(requestId), organizationId, corpo, fotos, tokenId)
             : corpo.acao === "previa_publicar" ? await previaPublicar(pool, organizationId, corpo.codigo, corpo.publicar ?? true, tokenId)
             : corpo.acao === "previa_status" ? await previaStatus(pool, organizationId, corpo.codigo, corpo.status, corpo.motivo ?? null, tokenId)
             : corpo.acao === "previa_reserva" ? await previaReserva(pool, organizationId, corpo, tokenId)
