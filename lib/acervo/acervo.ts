@@ -403,7 +403,7 @@ export async function previaCadastroLote(
   for (const i of fotos.keys()) {
     if (!Number.isInteger(i) || i < 0 || i >= pecas.length) return falha("foto_sem_peca", 422, `Há fotos para a peça ${i}, que não existe no lote.`, { peca: i });
   }
-  const naPeca = (i: number, f: Falha): Falha => ({ ...f, detalhe: `Peça ${i}: ${f.detalhe ?? f.erro}`, extra: { ...(f.extra ?? {}), peca: i } });
+  const naPeca = (i: number, f: Falha): Falha => ({ ...f, detalhe: `[peça ${i}] ${f.detalhe ?? f.erro}`, extra: { ...(f.extra ?? {}), peca: i } });
 
   // 1. Cada peça, e os códigos dados (normalizados, sem repetir dentro do lote).
   const conferidas: Array<{ campos: CamposConferidos; fotos: FotoConferida[]; codigo: string | null }> = [];
@@ -416,7 +416,7 @@ export async function previaCadastroLote(
       codigo = normalizarCodigo(e.codigo);
       if (!codigo) return naPeca(i, falha("codigo_invalido", 422, "O código usa letras, números, ponto, hífen ou sublinhado (até 40)."));
       const antes = dados.get(codigo);
-      if (antes !== undefined) return naPeca(i, falha("codigo_repetido_no_lote", 422, `O código ${codigo} já está na peça ${antes} deste lote.`));
+      if (antes !== undefined) return naPeca(i, falha("codigo_repetido_no_lote", 422, `Código repetido no lote: ${codigo} (já na peça ${antes}).`));
       dados.set(codigo, i);
     }
     conferidas.push({ campos: c.campos, fotos: c.conferidas, codigo });
@@ -734,7 +734,7 @@ async function aplicarCadastroLote(c: pg.PoolClient, org: string, d: Record<stri
   const tomados = new Set((rows as Array<{ codigo: string }>).map((r) => r.codigo));
   const primeira = pecas.findIndex((p) => tomados.has(String(p.codigo)));
   if (primeira >= 0) {
-    return mudou(`Peça ${primeira}: código ${String(pecas[primeira]!.codigo)} tomado depois da prévia. Faça a prévia de novo.`, { peca: primeira });
+    return mudou(`[peça ${primeira}] código ${String(pecas[primeira]!.codigo)} tomado depois da prévia. Faça a prévia de novo.`, { peca: primeira });
   }
   const feitas: Array<{ id: string; codigo: string }> = [];
   for (const [i, p] of pecas.entries()) {

@@ -179,8 +179,8 @@ async function lerCorpo(req: NextRequest, requestId: string): Promise<CorpoLido>
     for (const [campo, f] of form.entries()) {
       if (campo === "dados") continue;
       const doLote = CAMPO_DE_FOTO_DO_LOTE.exec(campo);
-      if (campo !== "fotos" && !doLote) return ruim(`Campo '${campo}' desconhecido: as fotos vão em 'fotos' ou 'fotos_<i>'.`);
-      if (!(f instanceof File)) return ruim(`Cada item de '${campo}' é um arquivo.`);
+      if (campo !== "fotos" && !doLote) return ruim("As fotos vão em 'fotos' ou 'fotos_<i>'; campo desconhecido: " + campo);
+      if (!(f instanceof File)) return ruim("Cada foto é um arquivo; não é no campo " + campo);
       if (f.size > FOTO_BYTES_MAXIMO) return { ok: false, resposta: erro("foto_grande", 413, requestId, `Cada foto tem até ${FOTO_BYTES_MAXIMO / 1024} KB.`) };
       const bytes = new Uint8Array(await f.arrayBuffer());
       bytesDoCorpo += bytes.length;

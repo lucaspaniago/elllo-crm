@@ -102,10 +102,10 @@ describe("POST /api/v1/acervo — previa_cadastro_lote (rota)", () => {
   });
 
   it("erro numa peça chega com o índice em 'peca'", async () => {
-    previaCadastroLote.mockResolvedValue({ ok: false, erro: "falta_preco", status: 422, detalhe: "Peça 3: Falta o preço", extra: { peca: 3 } });
+    previaCadastroLote.mockResolvedValue({ ok: false, erro: "falta_preco", status: 422, detalhe: "[peça 3] Falta o preço", extra: { peca: 3 } });
     const r = await json(lote(5));
     expect(r.status).toBe(422);
-    expect(await r.json()).toEqual({ ok: false, erro: "falta_preco", detalhe: "Peça 3: Falta o preço", peca: 3 });
+    expect(await r.json()).toEqual({ ok: false, erro: "falta_preco", detalhe: "[peça 3] Falta o preço", peca: 3 });
   });
 
   it("limites do corpo: 1 a 120 peças; foto até 800 KB; campos de foto no lugar certo", async () => {
