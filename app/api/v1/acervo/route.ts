@@ -19,6 +19,11 @@
  *   - `previa_reserva` aceita também {retirada?, devolucao?} combinadas (9007; juntas, retirada <= evento < devolução)
  *   - `previa_datas_reserva` {reserva_id, retirada, devolucao} (9007)
  *   - `previa_venda_com_entrega` {codigo, marcar?: true|false, motivo?} (9007: vendida, sai depois das locações já marcadas)
+ *   - `previa_cadastro_lote` {pecas: [{codigo?, modelo, cor, tamanho, uso, preços?, descricao?, observacoes?}] (1 a 120),
+ *                             publicar?: true|false} (lote1, 9008). No multipart, as fotos da peça i vão em `fotos_<i>`
+ *     (até 5 por peça, as mesmas regras). Erro numa peça: `{"ok":false,…,"peca":i}` e nada guardado. O `gravar`
+ *     cria todas numa transação só (todas ou nenhuma) e devolve `pecas: [{id, codigo}]` na ordem do lote.
+ *     São 2 chamadas (2 escritas no teto do token) para o lote todo.
  *     → `{"ok":true,"id_previa","expira_em","vai_gravar":{…},…}` (nada gravado no acervo)
  *   - `gravar` {id_previa} → `{"ok":true,"acao","repetido",…}` (exatamente o que a prévia mostrou)
  * Leitura (sem prévia):
@@ -35,7 +40,9 @@ import {
   consultar,
   disponibilidade,
   gravarPrevia,
+  LOTE_MAXIMO,
   previaCadastro,
+  previaCadastroLote,
   previaCancelarReserva,
   previaDatasReserva,
   previaPublicar,
@@ -69,18 +76,23 @@ const filtros = {
   tamanho: texto(30),
   limite: z.number().int().min(1).max(200).optional(),
 };
+const camposDaPeca = {
+  codigo: codigo.nullable().optional(),
+  modelo: z.string().min(1).max(120),
+  cor: z.string().min(1).max(60),
+  tamanho: z.string().min(1).max(30),
+  uso: z.enum(USOS),
+  preco_venda_centavos: centavos,
+  preco_locacao_centavos: centavos,
+  descricao: texto(1000),
+  observacoes: texto(2000),
+};
 const corpoSchema = z.discriminatedUnion("acao", [
+  z.object({ acao: z.literal("previa_cadastro"), ...camposDaPeca }),
   z.object({
-    acao: z.literal("previa_cadastro"),
-    codigo: codigo.nullable().optional(),
-    modelo: z.string().min(1).max(120),
-    cor: z.string().min(1).max(60),
-    tamanho: z.string().min(1).max(30),
-    uso: z.enum(USOS),
-    preco_venda_centavos: centavos,
-    preco_locacao_centavos: centavos,
-    descricao: texto(1000),
-    observacoes: texto(2000),
+    acao: z.literal("previa_cadastro_lote"),
+    pecas: z.array(z.object(camposDaPeca)).min(1).max(LOTE_MAXIMO),
+    publicar: z.boolean().optional(),
   }),
   z.object({ acao: z.literal("previa_publicar"), codigo, publicar: z.boolean().optional() }),
   z.object({ acao: z.literal("previa_status"), codigo, status: z.enum(STATUS), motivo: texto(500) }),
@@ -132,13 +144,27 @@ function armazemDoStorage(requestId: string): Armazem {
   };
 }
 
-async function lerCorpo(req: NextRequest, requestId: string): Promise<{ ok: true; corpo: Corpo; fotos: Uint8Array[] } | { ok: false; resposta: Response }> {
+/**
+ * O teto do corpo. Uma peça: 5 fotos de 800 KB + folga. O lote (lote1): na prática só a 1ª peça
+ * de cada cor leva fotos, até 8 cores — 8 × 5 × 800 KB + 256 KB (≈ 31,5 MiB). O proxy do Next
+ * (`proxyClientMaxBodySize`, 51 MiB) fica acima; a loja chama o app pela rede interna, sem Traefik.
+ */
+const TETO_DO_CORPO = FOTOS_POR_PECA * FOTO_BYTES_MAXIMO + 256 * 1024;
+const TETO_DO_CORPO_DO_LOTE = 8 * FOTOS_POR_PECA * FOTO_BYTES_MAXIMO + 256 * 1024;
+const CAMPO_DE_FOTO_DO_LOTE = /^fotos_(\d{1,3})$/;
+
+type CorpoLido = { ok: true; corpo: Corpo; fotos: Uint8Array[]; fotosDoLote: Map<number, Uint8Array[]> } | { ok: false; resposta: Response };
+
+async function lerCorpo(req: NextRequest, requestId: string): Promise<CorpoLido> {
   const ruim = (detalhe?: string) => ({ ok: false as const, resposta: erro("corpo_invalido", 400, requestId, detalhe) });
-  const lido = await lerCorpoComTeto(req, FOTOS_POR_PECA * FOTO_BYTES_MAXIMO + 256 * 1024, { requestId });
-  if (!lido.ok) return { ok: false, resposta: erro("corpo_grande", 413, requestId, "O envio passa do tamanho máximo aceito.") };
+  const grande = () => ({ ok: false as const, resposta: erro("corpo_grande", 413, requestId, "O envio passa do tamanho máximo aceito.") });
+  const lido = await lerCorpoComTeto(req, TETO_DO_CORPO_DO_LOTE, { requestId });
+  if (!lido.ok) return grande();
   const tipo = (req.headers.get("content-type") ?? "").toLowerCase();
   let bruto: unknown;
+  let bytesDoCorpo = 0;
   const fotos: Uint8Array[] = [];
+  const fotosDoLote = new Map<number, Uint8Array[]>();
   if (tipo.startsWith("multipart/form-data")) {
     const form = await lido.corpo.formData().catch(() => null);
     if (!form) return ruim();
@@ -149,18 +175,38 @@ async function lerCorpo(req: NextRequest, requestId: string): Promise<{ ok: true
     } catch {
       return ruim("O campo 'dados' não é JSON.");
     }
-    for (const f of form.getAll("fotos")) {
-      if (!(f instanceof File)) return ruim("Cada item de 'fotos' é um arquivo.");
+    bytesDoCorpo += dados.length;
+    for (const [campo, f] of form.entries()) {
+      if (campo === "dados") continue;
+      const doLote = CAMPO_DE_FOTO_DO_LOTE.exec(campo);
+      if (campo !== "fotos" && !doLote) return ruim(`Campo '${campo}' desconhecido: as fotos vão em 'fotos' ou 'fotos_<i>'.`);
+      if (!(f instanceof File)) return ruim(`Cada item de '${campo}' é um arquivo.`);
       if (f.size > FOTO_BYTES_MAXIMO) return { ok: false, resposta: erro("foto_grande", 413, requestId, `Cada foto tem até ${FOTO_BYTES_MAXIMO / 1024} KB.`) };
-      fotos.push(new Uint8Array(await f.arrayBuffer()));
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      bytesDoCorpo += bytes.length;
+      if (doLote) {
+        const i = Number(doLote[1]);
+        fotosDoLote.set(i, [...(fotosDoLote.get(i) ?? []), bytes]);
+      } else {
+        fotos.push(bytes);
+      }
     }
   } else {
-    bruto = await lido.corpo.json().catch(() => undefined);
+    const textoDoCorpo = await lido.corpo.text().catch(() => "");
+    bytesDoCorpo = textoDoCorpo.length;
+    try {
+      bruto = JSON.parse(textoDoCorpo);
+    } catch {
+      bruto = undefined;
+    }
   }
+  // Só o lote usa o teto grande; o resto continua no teto de uma peça (antes de conferir o resto).
+  if ((bruto as { acao?: unknown } | undefined)?.acao !== "previa_cadastro_lote" && bytesDoCorpo > TETO_DO_CORPO) return grande();
   const p = corpoSchema.safeParse(bruto);
   if (!p.success) return ruim(p.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "acao"}: ${i.message}`).join("; "));
-  if (fotos.length > 0 && p.data.acao !== "previa_cadastro") return ruim("Fotos só vão na previa_cadastro.");
-  return { ok: true, corpo: p.data, fotos };
+  if (fotos.length > 0 && p.data.acao !== "previa_cadastro") return ruim("O campo 'fotos' só vai na previa_cadastro.");
+  if (fotosDoLote.size > 0 && p.data.acao !== "previa_cadastro_lote") return ruim("Os campos 'fotos_<i>' só vão na previa_cadastro_lote.");
+  return { ok: true, corpo: p.data, fotos, fotosDoLote };
 }
 
 export async function POST(req: NextRequest) {
@@ -184,7 +230,7 @@ export async function POST(req: NextRequest) {
 
   const lido = await lerCorpo(req, requestId);
   if (!lido.ok) return lido.resposta;
-  const { corpo, fotos } = lido;
+  const { corpo, fotos, fotosDoLote } = lido;
   const pool = getRequestPool();
   const auditar = (action: "acervo.previewed" | "acervo.recorded", metadata: Record<string, unknown>) =>
     void audit({ action, actorApiTokenId: tokenId, organizationId, resourceType: "organization", resourceId: organizationId, requestId, metadata });
@@ -206,6 +252,7 @@ export async function POST(req: NextRequest) {
       default: {
         const r =
           corpo.acao === "previa_cadastro" ? await previaCadastro(pool, armazemDoStorage(requestId), organizationId, corpo, fotos, tokenId)
+          : corpo.acao === "previa_cadastro_lote" ? await previaCadastroLote(pool, armazemDoStorage(requestId), organizationId, corpo, fotosDoLote, tokenId)
           : corpo.acao === "previa_publicar" ? await previaPublicar(pool, organizationId, corpo.codigo, corpo.publicar ?? true, tokenId)
           : corpo.acao === "previa_status" ? await previaStatus(pool, organizationId, corpo.codigo, corpo.status, corpo.motivo ?? null, tokenId)
           : corpo.acao === "previa_reserva" ? await previaReserva(pool, organizationId, corpo, tokenId)
