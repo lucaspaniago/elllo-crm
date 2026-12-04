@@ -132,6 +132,21 @@ describe("POST /api/v1/acervo — previa_cadastro_lote (rota)", () => {
     expect(previaCadastro).not.toHaveBeenCalled();
   });
 
+  it("loga início e fim de cada ação com status e duração, sem dado de cliente", async () => {
+    const linhas: string[] = [];
+    const espiao = vi.spyOn(console, "log").mockImplementation((x: unknown) => void linhas.push(String(x)));
+    try {
+      await json(lote(35));
+    } finally {
+      espiao.mockRestore();
+    }
+    const doAcervo = linhas.filter((l) => l.startsWith("{")).map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => String(l.msg).startsWith("[acervo]"));
+    expect(doAcervo.map((l) => l.msg)).toEqual(["[acervo] início", "[acervo] fim"]);
+    expect(doAcervo[1]).toMatchObject({ acao: "previa_cadastro_lote", pecas: 35, status: 200, organizationId: ORG });
+    expect(typeof doAcervo[1]!.ms).toBe("number");
+    expect(JSON.stringify(doAcervo)).not.toContain("Vestido Aurora");
+  });
+
   it("acima do teto do lote: 413 sem chegar à regra", async () => {
     const quarentaEUma = Array.from({ length: 8 * FOTOS_POR_PECA + 1 }, (_, k): [string, number] => [`fotos_${k % 8}`, FOTO_BYTES_MAXIMO]);
     const r = await multipart(lote(8), quarentaEUma);
