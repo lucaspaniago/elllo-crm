@@ -216,7 +216,7 @@ export function espelhoNoCatalogo(p: Pick<Peca, "modelo" | "cor" | "tamanho" | "
 
 // ── as prévias ───────────────────────────────────────────────────────────────
 
-type AcaoDaPrevia = "cadastro" | "publicar" | "status" | "reserva" | "cancelar_reserva" | "datas_reserva" | "venda_com_entrega";
+type AcaoDaPrevia = "cadastro" | "cadastro_lote" | "publicar" | "status" | "reserva" | "cancelar_reserva" | "datas_reserva" | "venda_com_entrega";
 export type Previa = { ok: true; id_previa: string; expira_em: string; vai_gravar: Record<string, unknown>; [k: string]: unknown };
 
 async function guardarPrevia(db: Consulta, org: string, acao: AcaoDaPrevia, dados: Record<string, unknown>, fotos: string[], tokenId: string | null) {
@@ -276,15 +276,20 @@ async function codigoTomado(db: Consulta, org: string, codigo: string): Promise<
   return rows.length > 0;
 }
 
-export async function previaCadastro(
-  db: Db,
-  armazem: Armazem,
-  org: string,
-  entrada: DadosDoCadastro,
-  fotos: Uint8Array[],
-  tokenId: string | null,
-): Promise<Previa | Falha> {
-  await limparPreviasVencidas(db, armazem, org).catch(() => 0);
+type FotoConferida = { bytes: Uint8Array; tipo: Parameters<typeof extensaoDe>[0] };
+type CamposConferidos = {
+  modelo: string;
+  cor: string;
+  tamanho: string;
+  uso: Uso;
+  preco_venda_centavos: number | null;
+  preco_locacao_centavos: number | null;
+  descricao: string | null;
+  observacoes: string | null;
+};
+
+/** A conferência de uma peça (sem o código), a mesma no cadastro de uma e no lote. */
+function conferirCadastro(entrada: DadosDoCadastro, fotos: Uint8Array[]): { ok: true; campos: CamposConferidos; conferidas: FotoConferida[] } | Falha {
   const modelo = limparTexto(entrada.modelo);
   const cor = limparTexto(entrada.cor);
   const tamanho = limparTexto(entrada.tamanho);
@@ -295,12 +300,41 @@ export async function previaCadastro(
   if (entrada.uso !== "locacao" && venda == null) return falha("falta_preco", 422, "Falta o preço de venda (em centavos).");
   if (entrada.uso !== "venda" && locacao == null) return falha("falta_preco", 422, "Falta o preço de locação (em centavos).");
   if (fotos.length > FOTOS_POR_PECA) return falha("fotos_demais", 422, `Cada peça tem no máximo ${FOTOS_POR_PECA} fotos.`);
-  const conferidas = [];
+  const conferidas: FotoConferida[] = [];
   for (const [i, bytes] of fotos.entries()) {
     const c = conferirFoto(bytes);
     if (!c.ok) return falha(c.erro, c.erro === "foto_grande" ? 413 : 415, `Foto ${i + 1}: ${c.detalhe}`);
     conferidas.push({ bytes, tipo: c.tipo });
   }
+  return {
+    ok: true,
+    campos: {
+      modelo,
+      cor,
+      tamanho,
+      uso: entrada.uso,
+      preco_venda_centavos: venda,
+      preco_locacao_centavos: locacao,
+      descricao: limparTexto(entrada.descricao)?.slice(0, 1000) ?? null,
+      observacoes: limparTexto(entrada.observacoes)?.slice(0, 2000) ?? null,
+    },
+    conferidas,
+  };
+}
+
+export async function previaCadastro(
+  db: Db,
+  armazem: Armazem,
+  org: string,
+  entrada: DadosDoCadastro,
+  fotos: Uint8Array[],
+  tokenId: string | null,
+): Promise<Previa | Falha> {
+  await limparPreviasVencidas(db, armazem, org).catch(() => 0);
+  const conferido = conferirCadastro(entrada, fotos);
+  if (!conferido.ok) return conferido;
+  const { modelo, cor, tamanho } = conferido.campos;
+  const conferidas = conferido.conferidas;
 
   let codigo: string;
   let sugerido = false;
@@ -332,17 +366,7 @@ export async function previaCadastro(
     caminhos.push(caminho);
   }
 
-  const campos = {
-    codigo,
-    modelo,
-    cor,
-    tamanho,
-    uso: entrada.uso,
-    preco_venda_centavos: venda,
-    preco_locacao_centavos: locacao,
-    descricao: limparTexto(entrada.descricao)?.slice(0, 1000) ?? null,
-    observacoes: limparTexto(entrada.observacoes)?.slice(0, 2000) ?? null,
-  };
+  const campos = { codigo, ...conferido.campos };
   const p = await guardarPrevia(db, org, "cadastro", { peca_id: pecaId, ...campos }, caminhos, tokenId);
   const iguais = (parecidas as Array<{ codigo: string }>).map((r) => r.codigo);
   return {
@@ -351,6 +375,125 @@ export async function previaCadastro(
     vai_gravar: { ...campos, codigo_sugerido: sugerido, fotos: caminhos.length, status: "disponivel", publicada: false },
     parecidas,
     aviso_de_duplicada: iguais.length > 0 ? `Já existe peça com o mesmo modelo, cor e tamanho: ${iguais.join(", ")}.` : null,
+  };
+}
+
+// cadastro em lote (lote1, 04/12/2026: 22 peças de um modelo em 2 chamadas, não 88)
+
+/** Até quantas peças num lote. */
+export const LOTE_MAXIMO = 120;
+
+/**
+ * A prévia do LOTE: confere peça por peça como a `previa_cadastro` (e o código repetido dentro
+ * do próprio lote), sobe as fotos de cada peça e guarda UMA prévia. Erro numa peça devolve o
+ * índice dela em `peca` (a partir de 0) e nada fica guardado (fotos já subidas são apagadas).
+ * `fotos` traz as fotos por índice da peça (`fotos_<i>` no multipart).
+ */
+export async function previaCadastroLote(
+  db: Db,
+  armazem: Armazem,
+  org: string,
+  entrada: { pecas: DadosDoCadastro[]; publicar?: boolean },
+  fotos: ReadonlyMap<number, Uint8Array[]>,
+  tokenId: string | null,
+): Promise<Previa | Falha> {
+  await limparPreviasVencidas(db, armazem, org).catch(() => 0);
+  const pecas = entrada.pecas ?? [];
+  if (pecas.length < 1 || pecas.length > LOTE_MAXIMO) return falha("lote_invalido", 422, `O lote tem de 1 a ${LOTE_MAXIMO} peças.`);
+  for (const i of fotos.keys()) {
+    if (!Number.isInteger(i) || i < 0 || i >= pecas.length) return falha("foto_sem_peca", 422, `Há fotos para a peça ${i}, que não existe no lote.`, { peca: i });
+  }
+  const naPeca = (i: number, f: Falha): Falha => ({ ...f, detalhe: `[peça ${i}] ${f.detalhe ?? f.erro}`, extra: { ...(f.extra ?? {}), peca: i } });
+
+  // 1. Cada peça, e os códigos dados (normalizados, sem repetir dentro do lote).
+  const conferidas: Array<{ campos: CamposConferidos; fotos: FotoConferida[]; codigo: string | null }> = [];
+  const dados = new Map<string, number>();
+  for (const [i, e] of pecas.entries()) {
+    const c = conferirCadastro(e, fotos.get(i) ?? []);
+    if (!c.ok) return naPeca(i, c);
+    let codigo: string | null = null;
+    if (e.codigo) {
+      codigo = normalizarCodigo(e.codigo);
+      if (!codigo) return naPeca(i, falha("codigo_invalido", 422, "O código usa letras, números, ponto, hífen ou sublinhado (até 40)."));
+      const antes = dados.get(codigo);
+      if (antes !== undefined) return naPeca(i, falha("codigo_repetido_no_lote", 422, `Código repetido no lote: ${codigo} (já na peça ${antes}).`));
+      dados.set(codigo, i);
+    }
+    conferidas.push({ campos: c.campos, fotos: c.conferidas, codigo });
+  }
+
+  // 2. Código dado que já é de outra peça ou produto (uma consulta para o lote todo).
+  if (dados.size > 0) {
+    const { rows } = await db.query(
+      `select codigo from public.catalog_products where organization_id = $1 and codigo = any($2::text[])`,
+      [org, [...dados.keys()]],
+    );
+    const tomados = new Set((rows as Array<{ codigo: string }>).map((r) => r.codigo));
+    const primeira = conferidas.findIndex((x) => x.codigo != null && tomados.has(x.codigo));
+    if (primeira >= 0) return naPeca(primeira, falha("codigo_ocupado", 409, `Código ${conferidas[primeira]!.codigo} já é de outra peça ou produto.`));
+  }
+
+  // 3. Código sugerido para quem veio sem: A-NNNN em sequência, pulando os dados no lote.
+  let proximo = Number((await sugerirCodigo(db, org)).slice(2));
+  const codigos = conferidas.map((x) => {
+    if (x.codigo) return { codigo: x.codigo, sugerido: false };
+    while (dados.has(formatarCodigo(proximo))) proximo++;
+    return { codigo: formatarCodigo(proximo++), sugerido: true };
+  });
+
+  // 4. Peças iguais já no acervo (aviso, nunca recusa), numa consulta só.
+  const { rows: existentes } = await db.query(
+    `select codigo, lower(modelo) as modelo, lower(cor) as cor, lower(tamanho) as tamanho from public.acervo_pecas
+      where organization_id = $1 and lower(modelo) = any($2::text[])
+      order by codigo`,
+    [org, [...new Set(conferidas.map((x) => x.campos.modelo.toLowerCase()))]],
+  );
+  const chave = (m: string, c: string, t: string) => `${m}\u0000${c}\u0000${t}`;
+  const iguaisPorChave = new Map<string, string[]>();
+  for (const r of existentes as Array<{ codigo: string; modelo: string; cor: string; tamanho: string }>) {
+    const k = chave(r.modelo, r.cor, r.tamanho);
+    iguaisPorChave.set(k, [...(iguaisPorChave.get(k) ?? []), r.codigo]);
+  }
+
+  // 5. As fotos, só depois de tudo conferido. Falhou uma: apaga as que subiram e para.
+  const caminhos: string[] = [];
+  const doLote = [];
+  for (const [i, x] of conferidas.entries()) {
+    const pecaId = randomUUID();
+    const daPeca: string[] = [];
+    for (const f of x.fotos) {
+      const caminho = `${org}/${pecaId}/${randomUUID()}.${extensaoDe(f.tipo)}`;
+      if (!(await armazem.subir(caminho, f.bytes, f.tipo))) {
+        if (caminhos.length > 0) await armazem.apagar(caminhos).catch(() => undefined);
+        return naPeca(i, falha("falhou_foto", 502, "Não deu para guardar a foto. Tente de novo."));
+      }
+      caminhos.push(caminho);
+      daPeca.push(caminho);
+    }
+    doLote.push({ peca_id: pecaId, codigo: codigos[i]!.codigo, ...x.campos, n_fotos: daPeca.length, sugerido: codigos[i]!.sugerido });
+  }
+
+  const publicar = entrada.publicar === true;
+  const p = await guardarPrevia(
+    db,
+    org,
+    "cadastro_lote",
+    { publicar, pecas: doLote.map(({ sugerido: _s, n_fotos: _n, ...d }) => d) },
+    caminhos,
+    tokenId,
+  );
+  const avisos = doLote
+    .map((d, i) => ({ peca: i, iguais: iguaisPorChave.get(chave(d.modelo.toLowerCase(), d.cor.toLowerCase(), d.tamanho.toLowerCase())) ?? [] }))
+    .filter((a) => a.iguais.length > 0);
+  return {
+    ok: true,
+    ...p,
+    vai_gravar: {
+      quantidade: doLote.length,
+      publicar,
+      pecas: doLote.map(({ peca_id: _id, sugerido, n_fotos, ...d }) => ({ ...d, codigo_sugerido: sugerido, fotos: n_fotos, status: "disponivel", publicada: publicar })),
+    },
+    avisos_de_duplicada: avisos,
   };
 }
 
@@ -581,6 +724,35 @@ async function aplicarCadastro(c: pg.PoolClient, org: string, d: Record<string, 
   return { peca: pecaDaLinha(l!) };
 }
 
+/** O lote inteiro na MESMA transação do `gravarPrevia`: uma peça falhou, nenhuma fica. */
+async function aplicarCadastroLote(c: pg.PoolClient, org: string, d: Record<string, unknown>, fotos: string[]): Promise<Aplicado> {
+  const pecas = (Array.isArray(d.pecas) ? d.pecas : []) as Array<Record<string, unknown>>;
+  const { rows } = await c.query(
+    `select codigo from public.catalog_products where organization_id = $1 and codigo = any($2::text[])`,
+    [org, pecas.map((p) => String(p.codigo))],
+  );
+  const tomados = new Set((rows as Array<{ codigo: string }>).map((r) => r.codigo));
+  const primeira = pecas.findIndex((p) => tomados.has(String(p.codigo)));
+  if (primeira >= 0) {
+    return mudou(`[peça ${primeira}] código ${String(pecas[primeira]!.codigo)} tomado depois da prévia. Faça a prévia de novo.`, { peca: primeira });
+  }
+  const feitas: Array<{ id: string; codigo: string }> = [];
+  for (const [i, p] of pecas.entries()) {
+    const r = await aplicarCadastro(c, org, p, fotos);
+    if (ehFalha(r)) return { ...r, extra: { ...(r.extra ?? {}), peca: i } };
+    feitas.push({ id: String(p.peca_id), codigo: String(p.codigo) });
+  }
+  if (d.publicar === true && feitas.length > 0) {
+    const ids = feitas.map((f) => f.id);
+    await c.query(
+      `update public.acervo_pecas set publicada = true, publicada_em = now() where organization_id = $1 and id = any($2::uuid[])`,
+      [org, ids],
+    );
+    await c.query(`update public.catalog_products set ativo = true where organization_id = $1 and id = any($2::uuid[])`, [org, ids]);
+  }
+  return { publicadas: d.publicar === true, pecas: feitas };
+}
+
 async function aplicarPublicar(c: pg.PoolClient, org: string, d: Record<string, unknown>): Promise<Aplicado> {
   const l = await pecaPorId(c, org, String(d.peca_id), true);
   if (!l) return falha("peca_inexistente", 404, "A peça não existe mais.");
@@ -721,6 +893,7 @@ export async function gravarPrevia(db: Db, org: string, idPrevia: string): Promi
     }
     const r =
       p.acao === "cadastro" ? await aplicarCadastro(c, org, p.dados, p.fotos ?? [])
+      : p.acao === "cadastro_lote" ? await aplicarCadastroLote(c, org, p.dados, p.fotos ?? [])
       : p.acao === "publicar" ? await aplicarPublicar(c, org, p.dados)
       : p.acao === "status" ? await aplicarStatus(c, org, p.dados)
       : p.acao === "reserva" ? await aplicarReserva(c, org, p.dados)
