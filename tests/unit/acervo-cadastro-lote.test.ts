@@ -170,7 +170,7 @@ describe("cadastro em lote: a prévia", () => {
     pecas[3] = peca("40", { codigo: "AUR-4", preco_locacao_centavos: null });
     const r = await previaCadastroLote(db, armazem, ORG, { pecas }, new Map([[0, [png()]]]), "tok");
     expect(r).toMatchObject({ ok: false, erro: "falta_preco", status: 422, extra: { peca: 3 } });
-    expect((r as { detalhe: string }).detalhe).toMatch(/^Peça 3:/);
+    expect((r as { detalhe: string }).detalhe).toMatch(/^\[peça 3\]/);
     expect(previas.size).toBe(0);
     expect(subidas).toHaveLength(0);
   });
@@ -191,7 +191,7 @@ describe("cadastro em lote: a prévia", () => {
     pecas[2] = peca("38", { codigo: "aur-1" });
     const r = await previaCadastroLote(db, armazem, ORG, { pecas }, new Map(), "tok");
     expect(r).toMatchObject({ ok: false, erro: "codigo_repetido_no_lote", extra: { peca: 2 } });
-    expect((r as { detalhe: string }).detalhe).toContain("peça 0");
+    expect((r as { detalhe: string }).detalhe).toContain("já na peça 0");
   });
 
   it("código que já é de outra peça: 409 com o índice", async () => {
