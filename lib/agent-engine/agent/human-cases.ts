@@ -614,7 +614,12 @@ export async function encerrarChamadoPeloAgente(
  * UPDATE que já teria fechado o caso — o pior desfecho possível, porque a
  * transição viaja no mesmo statement da nota.
  */
-type AutorDoEncerramento = { kind: 'agent' } | { kind: 'human'; userId: string };
+type AutorDoEncerramento =
+  | { kind: 'agent' }
+  | { kind: 'human'; userId: string }
+  // fork elllo (foto2): uma integração por TOKEN (a ponte da loja). Sem pessoa: `actor_kind='system'`,
+  // valor que o CHECK de `agent_case_events.actor_kind` já aceita; o token fica na auditoria.
+  | { kind: 'system' };
 
 /**
  * O encerramento com AUTOR explícito — a mecânica única dos dois caminhos
@@ -667,7 +672,7 @@ async function encerrarChamadoComAutor(
         returning id
      )
      insert into agent_case_events (organization_id, case_id, kind, actor_kind, actor_user_id, body)
-     select $1::uuid, id, $4::text, 'human', $7::uuid, $5::text from updated`,
+     select $1::uuid, id, $4::text, ${input.autor.kind === 'system' ? "'system'" : "'human'"}, $7::uuid, $5::text from updated`,
     [
       tenantId,
       caseId,
@@ -675,7 +680,7 @@ async function encerrarChamadoComAutor(
       EVENTO_DO_DESFECHO[input.desfecho],
       input.nota,
       OPEN_STATUSES,
-      input.autor.userId,
+      input.autor.kind === 'human' ? input.autor.userId : null,
     ],
   );
   return transitioned(rowCount);
@@ -715,6 +720,28 @@ export async function encerrarChamadoPelaPessoa(
     desfecho: 'sem_necessidade',
     nota,
     autor: { kind: 'human', userId: actorUserId },
+  });
+  if (!encerrado) return false;
+  await resolverAvisosDoCaso(db, tenantId, caseId);
+  return true;
+}
+
+/**
+ * A MESMA porta da pessoa (`encerrarChamadoPelaPessoa`), chamada por uma integração com token
+ * (fork elllo, foto2: a ponte da loja fecha o caso "Família e amigos" depois do "sim" da dona).
+ * Mesmo desfecho (`sem_necessidade`), mesmos avisos do sino resolvidos; o evento sai com
+ * `actor_kind='system'` e sem pessoa, e quem assina é o token, na auditoria da rota.
+ */
+export async function encerrarChamadoPorToken(
+  db: Queryable,
+  tenantId: string,
+  caseId: string,
+  nota: string,
+): Promise<boolean> {
+  const encerrado = await encerrarChamadoComAutor(db, tenantId, caseId, {
+    desfecho: 'sem_necessidade',
+    nota,
+    autor: { kind: 'system' },
   });
   if (!encerrado) return false;
   await resolverAvisosDoCaso(db, tenantId, caseId);
