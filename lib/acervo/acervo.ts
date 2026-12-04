@@ -216,7 +216,17 @@ export function espelhoNoCatalogo(p: Pick<Peca, "modelo" | "cor" | "tamanho" | "
 
 // ── as prévias ───────────────────────────────────────────────────────────────
 
-type AcaoDaPrevia = "cadastro" | "cadastro_lote" | "publicar" | "status" | "reserva" | "cancelar_reserva" | "datas_reserva" | "venda_com_entrega";
+type AcaoDaPrevia =
+  | "cadastro"
+  | "cadastro_lote"
+  | "publicar"
+  | "status"
+  | "reserva"
+  | "cancelar_reserva"
+  | "datas_reserva"
+  | "venda_com_entrega"
+  | "excluir"
+  | "fotos";
 export type Previa = { ok: true; id_previa: string; expira_em: string; vai_gravar: Record<string, unknown>; [k: string]: unknown };
 
 async function guardarPrevia(db: Consulta, org: string, acao: AcaoDaPrevia, dados: Record<string, unknown>, fotos: string[], tokenId: string | null) {
@@ -227,8 +237,23 @@ async function guardarPrevia(db: Consulta, org: string, acao: AcaoDaPrevia, dado
     [org, acao, JSON.stringify(dados), fotos, tokenId, VALIDADE_DA_PREVIA_MINUTOS],
   );
   const r = rows[0] as { id: string; expira_em: Date | string };
+  lembrarAcao(r.id, acao);
   return { id_previa: r.id, expira_em: new Date(r.expira_em).toISOString() };
 }
+
+/**
+ * A ação de cada prévia guardada por este processo (lote4). O gravar sabe, sem ir ao banco, se usa o comando único
+ * (lote e fotos) ou o caminho de sempre. Prévia que este processo não guardou (depois de reiniciar): pergunta ao banco.
+ */
+const ACAO_DA_PREVIA = new Map<string, AcaoDaPrevia>();
+function lembrarAcao(id: string, acao: AcaoDaPrevia) {
+  ACAO_DA_PREVIA.set(id, acao);
+  if (ACAO_DA_PREVIA.size > 2000) {
+    const velha = ACAO_DA_PREVIA.keys().next().value;
+    if (velha !== undefined) ACAO_DA_PREVIA.delete(velha);
+  }
+}
+const ACOES_NUMA_IDA = new Set<AcaoDaPrevia>(["cadastro_lote", "fotos"]);
 
 /** Apaga as prévias vencidas que nunca foram gravadas, e as fotos que elas subiram. */
 export async function limparPreviasVencidas(db: Consulta, armazem: Armazem, org: string): Promise<number> {
@@ -547,6 +572,74 @@ export async function previaPublicar(db: Db, org: string, codigoBruto: string, p
   return { ok: true, ...p, vai_gravar: { codigo: peca.codigo, publicada_antes: peca.publicada, publicada_depois: publicar }, peca };
 }
 
+// excluir e fotos (lote4)
+
+/**
+ * Tirar a peça do acervo: só peça que nunca teve reserva (nem cancelada), não vendida (nem com entrega depois) e
+ * nunca alugada. A prévia não muda nada; o gravar confere de novo e apaga. 2 idas ao banco.
+ */
+export async function previaExcluir(db: Db, org: string, codigoBruto: string, tokenId: string | null): Promise<Previa | Falha> {
+  const codigo = normalizarCodigo(codigoBruto);
+  const { rows } = codigo
+    ? await db.query(
+        `select ap.id, ap.codigo, ap.status, ap.vezes_alugada, ap.vendida_com_entrega_em,
+                exists (select 1 from public.acervo_reservas r where r.organization_id = ap.organization_id and r.peca_id = ap.id) as tem_reserva
+           from public.acervo_pecas ap where ap.organization_id = $1 and ap.codigo = $2`,
+        [org, codigo],
+      )
+    : { rows: [] };
+  const l = rows[0] as { id: string; codigo: string; status: string; vezes_alugada: number; vendida_com_entrega_em: unknown; tem_reserva: boolean } | undefined;
+  if (!l) return falha("peca_inexistente", 404, "Não achei peça com esse código.");
+  if (l.tem_reserva || l.status === "vendida" || Number(l.vezes_alugada) > 0 || l.vendida_com_entrega_em != null) {
+    return falha("peca_com_historico", 409, "A peça já teve reserva ou venda.");
+  }
+  const p = await guardarPrevia(db, org, "excluir", { peca_id: l.id, codigo: l.codigo }, [], tokenId);
+  return { ok: true, ...p, vai_gravar: { codigo: l.codigo, excluida: true } };
+}
+
+export type ModoDasFotos = "acrescentar" | "trocar";
+
+/**
+ * Fotos depois do cadastro: `acrescentar` soma às da peça (no máximo FOTOS_POR_PECA no total); `trocar` põe estas no
+ * lugar. Confere cada foto como o cadastro, sobe todas ao mesmo tempo e guarda a prévia. O gravar troca a lista em
+ * `catalog_products.fotos` num comando só. 2 idas ao banco.
+ */
+export async function previaFotos(
+  db: Db,
+  armazem: Armazem,
+  org: string,
+  entrada: { codigo: string; modo: ModoDasFotos },
+  fotos: Uint8Array[],
+  tokenId: string | null,
+): Promise<Previa | Falha> {
+  void limparPreviasVencidas(db, armazem, org).catch(() => 0);
+  if (fotos.length < 1) return falha("sem_fotos", 422, "Mande pelo menos uma foto.");
+  if (fotos.length > FOTOS_POR_PECA) return falha("fotos_demais", 422, `Cada peça tem no máximo ${FOTOS_POR_PECA} fotos.`);
+  const conferidas: FotoConferida[] = [];
+  for (const [i, bytes] of fotos.entries()) {
+    const c = conferirFoto(bytes);
+    if (!c.ok) return falha(c.erro, c.erro === "foto_grande" ? 413 : 415, `Foto ${i + 1}: ${c.detalhe}`);
+    conferidas.push({ bytes, tipo: c.tipo });
+  }
+  const codigo = normalizarCodigo(entrada.codigo);
+  const l = codigo ? await pecaPorCodigo(db, org, codigo) : null;
+  if (!l) return falha("peca_inexistente", 404, "Não achei peça com esse código.");
+  const antes = entrada.modo === "trocar" ? 0 : Number(l.n_fotos ?? 0);
+  if (antes + conferidas.length > FOTOS_POR_PECA) {
+    return falha("fotos_demais", 422, `Cada peça tem no máximo ${FOTOS_POR_PECA} fotos, e esta já tem ${antes}.`);
+  }
+  const planos = conferidas.map((x) => ({ x, caminho: `${org}/${l.id}/${randomUUID()}.${extensaoDe(x.tipo)}` }));
+  const subiu = await Promise.all(planos.map((p) => armazem.subir(p.caminho, p.x.bytes, p.x.tipo).catch(() => false)));
+  if (subiu.some((ok) => !ok)) {
+    const subiram = planos.filter((_, i) => subiu[i]).map((p) => p.caminho);
+    if (subiram.length > 0) await armazem.apagar(subiram).catch(() => undefined);
+    return falha("falhou_foto", 502, "Não deu para guardar a foto. Tente de novo.");
+  }
+  const caminhos = planos.map((p) => p.caminho);
+  const p = await guardarPrevia(db, org, "fotos", { peca_id: l.id, codigo: String(l.codigo), modo: entrada.modo }, caminhos, tokenId);
+  return { ok: true, ...p, vai_gravar: { codigo: String(l.codigo), modo: entrada.modo, fotos: antes + conferidas.length } };
+}
+
 // status
 
 export async function previaStatus(db: Db, org: string, codigoBruto: string, para: Status, motivo: string | null, tokenId: string | null): Promise<Previa | Falha> {
@@ -826,6 +919,48 @@ async function aplicarCadastroLote(c: pg.PoolClient, org: string, d: Record<stri
   return { publicadas: publicar, pecas: linhas.map((l) => ({ id: l.id, codigo: l.codigo })) };
 }
 
+/**
+ * Excluir (lote4): trava a peça e só então apaga, com a conferência de reserva no MESMO comando do delete (foto nova
+ * do banco, depois da trava): uma reserva gravada no meio não some no cascade. O catálogo leva junto, pelo
+ * `on delete cascade`, a peça, o histórico de status e as apresentações. As fotos guardadas ficam para a limpeza.
+ */
+async function aplicarExcluir(c: pg.PoolClient, org: string, d: Record<string, unknown>): Promise<Aplicado> {
+  const { rows } = await c.query(
+    `select ap.id, ap.codigo, ap.status, ap.vezes_alugada, ap.vendida_com_entrega_em
+       from public.acervo_pecas ap where ap.organization_id = $1 and ap.id = $2 for update`,
+    [org, String(d.peca_id)],
+  );
+  const l = rows[0] as { id: string; codigo: string; status: string; vezes_alugada: number; vendida_com_entrega_em: unknown } | undefined;
+  if (!l) return falha("peca_inexistente", 404, "A peça não existe mais.");
+  const comHistorico = () => mudou("A peça ganhou reserva ou venda depois da prévia.");
+  if (l.status === "vendida" || Number(l.vezes_alugada) > 0 || l.vendida_com_entrega_em != null) return comHistorico();
+  const { rows: apagadas } = await c.query(
+    `delete from public.catalog_products cp
+      where cp.organization_id = $1 and cp.id = $2
+        and not exists (select 1 from public.acervo_reservas r where r.organization_id = $1 and r.peca_id = $2)
+      returning cp.id`,
+    [org, l.id],
+  );
+  if (apagadas.length === 0) return comHistorico();
+  return { peca: { id: l.id, codigo: l.codigo, excluida: true } };
+}
+
+/** Fotos (lote4), caminho de sempre: o comando único faz o mesmo; este fica para a prévia que ele não reconhecer. */
+async function aplicarFotos(c: pg.PoolClient, org: string, d: Record<string, unknown>, fotos: string[]): Promise<Aplicado> {
+  const { rows } = await c.query(
+    `update public.catalog_products cp
+        set fotos = case when $3::text = 'trocar' then $4::text[] else coalesce(cp.fotos, '{}'::text[]) || $4::text[] end
+      where cp.organization_id = $1 and cp.id = $2
+        and ($3::text = 'trocar' or coalesce(cardinality(cp.fotos), 0) + cardinality($4::text[]) <= ${FOTOS_POR_PECA})
+      returning cp.id, cp.codigo, cardinality(cp.fotos) as n`,
+    [org, String(d.peca_id), String(d.modo), fotos],
+  );
+  const r = rows[0] as { id: string; codigo: string; n: number } | undefined;
+  if (r) return { peca: { id: r.id, codigo: r.codigo, fotos: Number(r.n) } };
+  if (!(await pecaPorId(c, org, String(d.peca_id)))) return falha("peca_inexistente", 404, "A peça não existe mais.");
+  return mudou(`A peça ganhou fotos depois da prévia e passaria de ${FOTOS_POR_PECA}. Faça a prévia de novo.`);
+}
+
 async function aplicarPublicar(c: pg.PoolClient, org: string, d: Record<string, unknown>): Promise<Aplicado> {
   const l = await pecaPorId(c, org, String(d.peca_id), true);
   if (!l) return falha("peca_inexistente", 404, "A peça não existe mais.");
@@ -948,7 +1083,7 @@ async function aplicarVendaComEntrega(c: pg.PoolClient, org: string, d: Record<s
  * estrangeiras) e marca a prévia. Um comando é uma transação: tudo ou nada. O banco fica a ~120 ms da VPS.
  */
 const SQL_GRAVAR_NUMA_IDA = `with p as (
-    select id, acao, dados, gravada_em, resultado, (expira_em <= now()) as vencida
+    select id, acao, dados, coalesce(fotos, '{}'::text[]) as fotos, gravada_em, resultado, (expira_em <= now()) as vencida
       from public.acervo_previas where organization_id = $1::uuid and id = $2::uuid
        for update
   ),
@@ -991,7 +1126,7 @@ const SQL_GRAVAR_NUMA_IDA = `with p as (
     select $1::uuid, id, null, 'disponivel', 'cadastro' from ins_pecas
     returning 1
   ),
-  novo as (
+  novo_lote as (
     select jsonb_build_object(
              'publicadas', pronta.publicar,
              'pecas', jsonb_agg(jsonb_build_object('id', l.v->>'peca_id', 'codigo', l.v->>'codigo') order by l.n)) as r
@@ -999,14 +1134,34 @@ const SQL_GRAVAR_NUMA_IDA = `with p as (
      where exists (select 1 from ins_pecas)
      group by pronta.publicar
   ),
+  fotos_pronta as (
+    select (p.dados->>'peca_id')::uuid as peca_id, p.dados->>'modo' as modo, p.fotos as novas from p
+     where p.acao = 'fotos' and p.gravada_em is null and not p.vencida
+  ),
+  fotos_upd as (
+    update public.catalog_products cp
+       set fotos = case when f.modo = 'trocar' then f.novas else coalesce(cp.fotos, '{}'::text[]) || f.novas end
+      from fotos_pronta f
+     where cp.organization_id = $1::uuid and cp.id = f.peca_id
+       and (f.modo = 'trocar' or coalesce(cardinality(cp.fotos), 0) + cardinality(f.novas) <= ${FOTOS_POR_PECA})
+    returning cp.id, cp.codigo, cardinality(cp.fotos) as n
+  ),
+  novo_fotos as (
+    select jsonb_build_object('peca', jsonb_build_object('id', id, 'codigo', codigo, 'fotos', n)) as r from fotos_upd
+  ),
+  novo as (
+    select r from novo_lote union all select r from novo_fotos
+  ),
   marca as (
     update public.acervo_previas a set gravada_em = now(), resultado = novo.r
       from novo where a.organization_id = $1::uuid and a.id = $2::uuid
     returning 1
   )
-select p.acao, p.gravada_em, p.resultado, p.vencida, exists (select 1 from pronta) as pronta,
+select p.acao, p.gravada_em, p.resultado, p.vencida, exists (select 1 from pronta) or exists (select 1 from fotos_pronta) as pronta,
        (select n from tomado) as tomado, (select codigo from tomado) as tomado_codigo,
-       (select count(*) from ins_historico) as gravadas, (select r from novo) as novo, (select count(*) from marca) as marcadas
+       (select count(*) from ins_historico) as gravadas, (select r from novo) as novo, (select count(*) from marca) as marcadas,
+       exists (select 1 from public.catalog_products cp join fotos_pronta f on cp.organization_id = $1::uuid and cp.id = f.peca_id)
+         as fotos_peca_existe
   from p`;
 
 type LidoNumaIda = {
@@ -1020,6 +1175,7 @@ type LidoNumaIda = {
   gravadas: string | number;
   novo: Record<string, unknown> | null;
   marcadas: string | number;
+  fotos_peca_existe: boolean;
 };
 
 /** `null` = prévia pendente de outra ação, ou lote do formato antigo: segue o caminho de sempre. */
@@ -1035,6 +1191,11 @@ async function gravarNumaIda(db: Consulta, org: string, idPrevia: string): Promi
   if (r.gravada_em) return { ok: true, acao: r.acao, repetido: true, ...(r.resultado ?? {}) };
   if (r.vencida) return falha("previa_vencida", 410, `A prévia vale ${VALIDADE_DA_PREVIA_MINUTOS} minutos. Faça de novo.`);
   if (!r.pronta) return null;
+  if (r.acao === "fotos") {
+    if (Number(r.marcadas) === 1 && r.novo) return { ok: true, acao: r.acao, repetido: false, ...r.novo };
+    if (!r.fotos_peca_existe) return falha("peca_inexistente", 404, "A peça não existe mais.");
+    return mudou(`A peça ganhou fotos depois da prévia e passaria de ${FOTOS_POR_PECA}. Faça a prévia de novo.`);
+  }
   if (r.tomado != null) {
     const i = Number(r.tomado) - 1;
     return mudou(`[peça ${i}] código ${String(r.tomado_codigo)} tomado depois da prévia. Faça a prévia de novo.`, { peca: i });
@@ -1044,8 +1205,11 @@ async function gravarNumaIda(db: Consulta, org: string, idPrevia: string): Promi
 }
 
 export async function gravarPrevia(db: Db, org: string, idPrevia: string): Promise<Gravado | Falha> {
-  const numaIda = await gravarNumaIda(db, org, idPrevia);
-  if (numaIda) return numaIda;
+  const lembrada = ACAO_DA_PREVIA.get(idPrevia);
+  if (lembrada === undefined || ACOES_NUMA_IDA.has(lembrada)) {
+    const numaIda = await gravarNumaIda(db, org, idPrevia);
+    if (numaIda) return numaIda;
+  }
   const c = await db.connect();
   try {
     await c.query("begin");
@@ -1075,6 +1239,8 @@ export async function gravarPrevia(db: Db, org: string, idPrevia: string): Promi
       : p.acao === "reserva" ? await aplicarReserva(c, org, p.dados)
       : p.acao === "datas_reserva" ? await aplicarDatasReserva(c, org, p.dados)
       : p.acao === "venda_com_entrega" ? await aplicarVendaComEntrega(c, org, p.dados)
+      : p.acao === "excluir" ? await aplicarExcluir(c, org, p.dados)
+      : p.acao === "fotos" ? await aplicarFotos(c, org, p.dados, p.fotos ?? [])
       : await aplicarCancelarReserva(c, org, p.dados);
     if (ehFalha(r)) {
       await c.query("rollback");

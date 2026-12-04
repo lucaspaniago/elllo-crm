@@ -36,11 +36,13 @@ vi.mock("@/lib/mcp/auth", async () => {
 vi.mock("@/lib/agent-engine/db/request-pool", () => ({ getRequestPool: () => ({}) }));
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: vi.fn(() => ({ storage: { from: vi.fn() } })) }));
 const previaCadastroLote = vi.fn();
+const previaExcluir = vi.fn();
+const previaFotos = vi.fn();
 const previaCadastro = vi.fn();
 const gravarPrevia = vi.fn();
 vi.mock("@/lib/acervo/acervo", async () => {
   const actual = await vi.importActual<typeof import("@/lib/acervo/acervo")>("@/lib/acervo/acervo");
-  return { ...actual, previaCadastroLote, previaCadastro, gravarPrevia };
+  return { ...actual, previaCadastroLote, previaCadastro, gravarPrevia, previaExcluir, previaFotos };
 });
 
 const { validateBearerToken } = await import("@/lib/mcp/auth");
@@ -145,6 +147,26 @@ describe("POST /api/v1/acervo — previa_cadastro_lote (rota)", () => {
     expect(doAcervo[1]).toMatchObject({ acao: "previa_cadastro_lote", pecas: 35, status: 200, organizationId: ORG });
     expect(typeof doAcervo[1]!.ms).toBe("number");
     expect(JSON.stringify(doAcervo)).not.toContain("Vestido Aurora");
+  });
+
+  it("previa_excluir (lote4): só o código chega à regra", async () => {
+    previaExcluir.mockReset().mockResolvedValue({ ok: true, id_previa: PREVIA, expira_em: "x", vai_gravar: { codigo: "AUR-1", excluida: true } });
+    const r = await json({ acao: "previa_excluir", codigo: "AUR-1" });
+    expect(r.status).toBe(200);
+    expect(previaExcluir.mock.calls[0]!.slice(1, 3)).toEqual([ORG, "AUR-1"]);
+    expect((await json({ acao: "previa_excluir" })).status).toBe(400);
+  });
+
+  it("previa_fotos (lote4): fotos no campo 'fotos' do multipart, com o modo", async () => {
+    previaFotos.mockReset().mockResolvedValue({ ok: true, id_previa: PREVIA, expira_em: "x", vai_gravar: { codigo: "AUR-1", fotos: 3 } });
+    const r = await multipart({ acao: "previa_fotos", codigo: "AUR-1", modo: "acrescentar" }, [["fotos", 1000], ["fotos", 1000]]);
+    expect(r.status).toBe(200);
+    const [, , org, entrada, fotos] = previaFotos.mock.calls[0]!;
+    expect(org).toBe(ORG);
+    expect(entrada).toMatchObject({ codigo: "AUR-1", modo: "acrescentar" });
+    expect(fotos as unknown[]).toHaveLength(2);
+    expect((await multipart({ acao: "previa_fotos", codigo: "AUR-1", modo: "apagar" }, [["fotos", 1000]])).status).toBe(400);
+    expect((await multipart({ acao: "previa_publicar", codigo: "AUR-1" }, [["fotos", 1000]])).status).toBe(400);
   });
 
   it("acima do teto do lote: 413 sem chegar à regra", async () => {
