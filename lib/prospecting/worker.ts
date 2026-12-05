@@ -11,9 +11,16 @@ import {
   proximaAberturaDaProspeccao,
 } from "@/lib/agent-engine/pacing/engine";
 import { gerarAbordagemDeFormulario } from "@/lib/agent-engine/agent/abordagem-de-formulario";
+import {
+  contatoIndicadoLigado,
+  dispensaAprovacaoDaPrevia,
+  LINHA_DA_INDICACAO,
+} from "@/lib/email-da-helo/indicacao-na-fila";
 import { llmEdgeConfigFromEnv } from "@/lib/agent-engine/edge/llm/credentials";
 import { assertServiceBoundarySupabase } from "@/lib/atendimento/origem";
 import { comSaida } from "./rodape-de-saida";
+import { colocarSaida, tetoDeBaloes } from "./baloes-da-abordagem";
+import { abordagemEmBaloes } from "@/lib/escalacao/passagem-vira-caso";
 import { splitForSend } from "@/lib/agent-engine/agent/split-message";
 import type { Message } from "@/lib/types/messaging";
 import {
@@ -55,6 +62,7 @@ import {
 import { fusoUtilizavel } from "@/lib/tempo/fusos";
 // O carimbo do pedido da prospecção: `prospecting:` — nunca `rule:` (#3072).
 import { pedidoDaProspeccao } from "./pedido-da-prospeccao";
+import { saidaGarantida } from "@/lib/escalacao/passagem-vira-caso";
 import {
   abordagensComMidiaDesde,
   prepararMidiaDaAbordagem,
@@ -290,7 +298,11 @@ export async function sendNextCandidate(
   }
   const queued = (
     await db.query<Candidate>(
-      "select * from prospecting_candidates where organization_id=$1 and campaign_id=$2 and status='queued' order by created_at,id limit 1",
+      // fork elllo (indicado1): na organização de CONTATO_INDICADO_ORGS o indicado passa na
+      // frente da fila — quem indicou está esperando. Fora dela, a ordem de sempre.
+      contatoIndicadoLigado(c.organization_id)
+        ? "select * from prospecting_candidates where organization_id=$1 and campaign_id=$2 and status='queued' order by (data ? 'indicacao') desc,created_at,id limit 1"
+        : "select * from prospecting_candidates where organization_id=$1 and campaign_id=$2 and status='queued' order by created_at,id limit 1",
       [c.organization_id, c.id],
     )
   ).rows[0];
@@ -306,6 +318,8 @@ export async function sendNextCandidate(
   if (
     cfg.exigir_aprovacao_da_previa &&
     (queued.automatic_sends ?? 0) === 0 &&
+    // fork elllo (indicado1): o indicado sai sem a aprovação da prévia (ver indicacao-na-fila.ts).
+    !dispensaAprovacaoDaPrevia(c.organization_id, queued.data) &&
     !previaAprovadaDoAgente(queued.data, cfg.agent_id, cfg.briefing_editado_em, cfg.fonte_da_abordagem ?? "estrategia")
   ) {
     const pause = await db.query(
@@ -475,7 +489,8 @@ export async function sendNextCandidate(
       tenantId: c.organization_id,
       agentId: cfg.agent_id,
       leadId: p.contact_id,
-      instrucao,
+      // fork elllo (indicado1): o indicado ganha a linha que manda dizer quem passou o contato.
+      instrucao: dispensaAprovacaoDaPrevia(c.organization_id, p.data) ? `${instrucao}\n${LINHA_DA_INDICACAO}` : instrucao,
       origem: "Pesquisa de empresas",
       // NÃO é `automacao`: a pessoa não entrou em funil nenhum. O prompt do
       // ramo frio é o único que proíbe afirmar preenchimento — ver blocoDeModo.
@@ -579,7 +594,8 @@ export async function sendNextCandidate(
       generated.texto,
       comMidia ? true : (agent.split_messages ?? false),
       tetoDaBolha,
-      TETO_DE_BOLHAS_DA_ABORDAGEM,
+      // fork elllo (helo-numero): até 4 balões para a organização em ABORDAGEM_EM_BALOES_ORGS.
+      abordagemEmBaloes(c.organization_id) && !comMidia ? tetoDeBaloes(true) : TETO_DE_BOLHAS_DA_ABORDAGEM,
     );
     // Texto vazio com o estilo ligado não devolve bolha nenhuma (`splitForSend` →
     // `[]`), e a abordagem fria não pode sair sem bolha nenhuma: neste caso a
@@ -598,7 +614,20 @@ export async function sendNextCandidate(
     // vazio cai na frase padrão de sempre, e texto sem a palavra que o detector
     // reconhece é trocado pelo padrão em `rodape-de-saida.ts` — a saída não pode
     // depender da redação ter dado certo.
-    if (cfg.exit_offer === "first_message") baloes[0] = comSaida(baloes[0]!, locale, cfg.texto_da_saida);
+    // fork elllo (helo-numero): na organização em ABORDAGEM_EM_BALOES_ORGS (e sem mídia, que
+    // tem a legenda no 1º balão) a saída fecha a mensagem, no ÚLTIMO balão, com o texto
+    // livre da campanha (`texto_da_saida_livre`) quando houver. As demais: como sempre.
+    const emBaloes = abordagemEmBaloes(c.organization_id) && !comMidia;
+    if (!emBaloes && cfg.exit_offer === "first_message") baloes[0] = comSaida(baloes[0]!, locale, cfg.texto_da_saida);
+    if (emBaloes && cfg.exit_offer === "first_message") {
+      const livre = (cfg.texto_da_saida_livre ?? "").trim();
+      const comA = colocarSaida(
+        baloes,
+        (t) => (livre ? comSaida(t, locale, livre, true) : comSaida(t, locale, cfg.texto_da_saida)),
+        true,
+      );
+      baloes.splice(0, baloes.length, ...comA);
+    }
     // A MÍDIA VAI JUNTO DA PRIMEIRA BOLHA — e é a MESMA mensagem física, não uma
     // segunda logo antes dela. Três razões, todas medidas no caminho que já
     // existe:
@@ -768,10 +797,13 @@ export async function sendNextCandidate(
     // conversa (a bolha marcada `failed`) e na trilha (`bubbles_sent`).
     const abordou = entregues > 0;
     const ehPrimeira = cfg.exit_offer === "first_message";
+    // fork elllo (robo1): em balões a saída mora no ÚLTIMO; se a conversa parou antes dele, ela
+    // não saiu e fica pendente para a próxima mensagem automática (saida-configuravel.ts).
+    const marcaSaida = ehPrimeira && !(saidaGarantida(c.organization_id) && emBaloes && entregues < baloes.length);
     await db.query(
       `update prospecting_candidates set status=$3,
         automatic_sends = case when $3 = 'sent' then 1 else automatic_sends end,
-        exit_offered_at = case when $3 = 'sent' and ${ehPrimeira} then now() else exit_offered_at end,
+        exit_offered_at = case when $3 = 'sent' and ${marcaSaida} then now() else exit_offered_at end,
         error=$4, updated_at=now() where organization_id=$1 and id=$2`,
       [
         c.organization_id,

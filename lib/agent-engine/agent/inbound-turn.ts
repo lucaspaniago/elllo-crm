@@ -1,4 +1,11 @@
+import { guardaContraRobo } from './conversa-com-robo';
 import { contemAssuntoComercialNaSaida, contemAssuntoComercialRestrito, comercialExigeHumano } from '@/lib/escalacao/assunto-comercial';
+import { passagemViraCaso, protecaoContraRobo, pausaComCaso } from "@/lib/escalacao/passagem-vira-caso";
+import { emailDaHeloLigado } from "@/lib/email-da-helo/config";
+import { montarFerramentaDeEmail } from "@/lib/email-da-helo/ferramenta";
+import { contatoIndicadoLigado, montarFerramentaDeIndicado } from "@/lib/email-da-helo/indicado";
+import { turnoDeEmail } from "@/lib/email-da-helo/entrada";
+import { abrirCasoEPausar, aplicaADescricaoDaPausa, MENSAGEM_DA_PAUSA_AO_MODELO } from "./pausa-com-caso";
 import { prospectingConversationContext } from "@/lib/prospecting/context";
 import { setExecutionAgentOperation } from '@/lib/atendimento/fronteira-server';
 import { TIPOS_DE_CASO, TIPOS_DE_CASO_PARA_A_IA } from "@/lib/ai/case-copy";
@@ -15,6 +22,8 @@ import { etiquetarProdutoAposEnvio } from './etiqueta-apos-envio';
 import { textosDoClienteNoHistorico } from './pedido-de-audio';
 import { claimOfJob } from '../queue/claim';
 import { currentExecutionBoundary, guardServiceEffect } from '@/lib/atendimento/fronteira-server';
+import { buildAtendimentosAnterioresBlock } from './abertura/atendimentos-anteriores';
+import { buildCitacaoBlock } from './abertura/mensagem-citada';
 /**
  * Loop do agente v0 — handler do job `inbound_turn` (F2-09; blueprint 8.8).
  *
@@ -162,6 +171,8 @@ import { buildOpeningMessage, ritualBlocks, type FormatoDoHistorico } from "./ab
 import { snapshotDoCaso } from "./conversa-do-caso/contexto";
 import { lerRemetenteDeGrupo, type RemetenteDeGrupo } from "@/lib/messaging/remetente-de-grupo";
 import { applySaveLeadNote, buildNotesIndexBlock, getLeadNoteBody } from './lead-notes';
+import { CATEGORIAS_DO_DOSSIE, SIGNIFICADO_DA_CATEGORIA, ehReservada, trechosReservados } from './dossie';
+import { jaDitoAoContato } from './ja-dito-ao-contato';
 import { buildCompromissosBlock } from './compromissos-do-contato';
 import { buildKnowledgeIndexBlock, ORCAMENTO_PADRAO_DO_INDICE } from './indice-de-conhecimento';
 import { lerDocumentoDoMaterial } from './ler-documento';
@@ -171,6 +182,7 @@ import {
   planejarConhecimentoDoTurno,
 } from './modo-de-conhecimento';
 import { buildOrigemBlock } from './abertura/origem-do-contato';
+import { buildRecadosAbertosBlock, sondarEMissaoLigado } from './abertura/recados-abertos';
 import { agendaNoFechamento } from './abertura/agenda-no-fechamento';
 import { applyScheduleFollowup, type FollowupWindowKnobs } from './schedule-followup';
 import { podeExporScheduleFollowup } from '@/lib/followup/callback-policy';
@@ -293,7 +305,7 @@ import {
 import { criarEfeitoDasEscrituras } from '@/lib/ai/runtime/efeito-das-escritas';
 import { lerAgendaDaRevisao, type EvidenciaDeAgendamento } from '@/lib/ai/runtime/recibos-de-agendamento';
 import { ferramentasDeRegistroDoAgente } from '../guardrails/registro-sem-efeito';
-import { colherDaFerramenta } from '../guardrails/horario-da-agenda';
+import { colherDaFerramenta, horariosCitados } from '../guardrails/horario-da-agenda';
 import { isStatusSendable } from '../../channels/meta/template-binding';
 import { capabilitiesOf } from '@/lib/channels/capabilities';
 import { renderTemplateBody } from '@/lib/channels/meta/render-template';
@@ -314,6 +326,7 @@ import { montarContextoDaRevisao } from '../guardrails/promise/contexto-da-revis
 import { deveAbrirCasoDoFailsafe } from '../guardrails/failsafe-do-caso';
 import { expectativaDeAtendimento } from '@/lib/escalacao/disponibilidade';
 import { montarResumoDoCaso } from '@/lib/escalacao/resumo-do-caso';
+import { ACOES_DO_AVISO_AO_DONO, camposDoAvisoAoDono } from '@/lib/escalacao/aviso-ao-dono';
 import {
   montarBriefingDaPassagem,
   type BriefingDaPassagem,
@@ -569,7 +582,10 @@ export const AGENT_TOOL_DEFS = {
       'você vai querer lembrar depois: preferências, contexto pessoal, restrições, o que já foi ' +
       'oferecido. A headline (linha curta) entra sempre no índice de memória do lead; o corpo completo ' +
       'fica guardado e você o relê sob demanda com get_lead_note. Para CONSOLIDAR notas antigas, ' +
-      'liste os ids delas em "supersedes" (você os vê no índice) — elas são removidas ao salvar a nova.',
+      'liste os ids delas em "supersedes" (você os vê no índice) — elas são removidas ao salvar a nova ' +
+      '(as que o Lucas contou ficam). Diga a categoria (o dossiê desta pessoa, para o rapport). ' +
+      'Guarde só o que a pessoa contou de si ou o que você notou do jeito e do tom dela; nunca o ' +
+      'que ela contou de outra pessoa.',
     // Schema LARGO para o SDK (o modelo vê os campos); a validação REAL é a whitelist
     // .strict() + guard de prototype pollution dentro de applySaveLeadNote — campo
     // extra/forjado vira erro de ENSINO ao modelo, nunca exceção do SDK nem strip silencioso.
@@ -581,6 +597,12 @@ export const AGENT_TOOL_DEFS = {
           .array(z.string())
           .optional()
           .describe('ids de notas que esta substitui/consolida (vistos no índice de memória)'),
+        categoria: z
+          .enum(CATEGORIAS_DO_DOSSIE)
+          .optional()
+          .describe(
+            `do que a nota fala (ausente = fato): ${CATEGORIAS_DO_DOSSIE.map((c) => `${c} = ${SIGNIFICADO_DA_CATEGORIA[c]}`).join('; ')}`,
+          ),
       })
       .passthrough(),
   },
@@ -720,6 +742,31 @@ export const AGENT_TOOL_DEFS = {
                 .join('; ') +
               '. Na dúvida entre dois, escolha o que descreve o PEDIDO, não o obstáculo.',
           ),
+        aviso_ao_dono: z
+          .object({
+            texto: z
+              .string()
+              .describe(
+                '1 a 2 frases ao responsável, começando com 1 emoji (📅 horário, ❓ dúvida, ⚠️ problema, 💰 pagamento, ' +
+                  '🔑 acesso, 📌 outro): quem pediu o quê, o que você JÁ disse ao cliente, e a pergunta de decisão no fim ' +
+                  '(ex.: "Ponho na sua agenda?", "O que eu respondo?"). Sem link, telefone nem CPF.',
+              ),
+            acao_proposta: z
+              .enum(ACOES_DO_AVISO_AO_DONO)
+              .optional()
+              .describe('o que o "pode" do responsável faria'),
+            compromisso: z
+              .object({
+                inicio: z.string().describe('ISO 8601 com fuso, ex.: 2026-12-04T09:40:00-04:00'),
+                duracao_min: z.number().optional(),
+                titulo: z.string(),
+              })
+              .nullable()
+              .optional()
+              .describe('só quando há data E hora certas; senão omita'),
+          })
+          .optional()
+          .describe('o aviso que o responsável lê no WhatsApp. Nunca vai ao cliente.'),
       })
       .passthrough(),
   },
@@ -2169,6 +2216,12 @@ export interface AgentTurnInput {
   /** Id da mensagem que criou o job inbound; não é usado por follow-ups. */
   inboundMessageId?: string;
   /**
+   * Fork elllo (voz2): a nota do dono no caso CONCLUÍDO, na volta do caso (só com a org em
+   * SONDAR_E_MISSAO_ORGS). Os dias e horários dela contam como do contato no gate de horário,
+   * e a promessa que só a repete passa no semântico — ver `guardrails/voz-da-helo.ts`.
+   */
+  decisaoDoDono?: string;
+  /**
    * A apresentação do catálogo retomada no início do job foi vetada por um gate
    * de envio: o turno segue pelo modelo, sem a ferramenta, e as mensagens dela
    * que já saíram ocupam as seqs até `proximaSeq - 1` no send_ledger.
@@ -2210,6 +2263,12 @@ export interface AgentTurnInput {
     passagemBlock?: string;
     /** Texto exato da mensagem que acordou este turno inbound. */
     currentInboundText?: string;
+    /**
+     * A mensagem que o cliente CITOU ("responder em cima"), em texto — ver
+     * `abertura/mensagem-citada.ts`. Opcional pela mesma razão de `projeta`;
+     * vazio = o cliente não citou nada, e o prompt não muda.
+     */
+    citacaoBlock?: string;
     /**
      * #2729 — quem escreveu a mensagem que acordou este turno, quando ela veio
      * de um GRUPO. Opcional pela mesma razão de `projeta`: quem monta um ritual
@@ -2453,6 +2512,9 @@ export async function deteccoesDeterministicasDoAssistido(
   // reconhecer robô. A palavra-chave CONFIGURADA na tela não passa pela guarda: é
   // escolha de quem opera o agente, e não a regra que esta issue corrige.
   if (
+    // fork elllo (helo-numero): na organização em PASSAGEM_VIRA_CASO_ORGS o pedido de pessoa
+    // não passa a conversa aqui; o modelo abre o caso e segue (`passagem-vira-caso.ts`).
+    !passagemViraCaso(tenantId) &&
     inboundsPendentes.some(
       (texto) =>
         (detectHumanHandoffRequest(texto) && !ehRespostaDeRobo(texto, historicoDoTurno)) ||
@@ -2914,6 +2976,38 @@ async function executarTurnoDoAgente(
   if (!preview && (await isLeadInHandoff(pool, tenantId, leadId, { conversationId: input.conversationId }))) {
     runLog.info('turno pulado — lead em handoff humano (bot silenciado)', { kind: liveJob().kind });
     return;
+  }
+
+  // fork elllo (robo1): conversa com atendimento automático e o limite de respostas sem humano.
+  // Ver `conversa-com-robo.ts`. Desligada (fora de PROTECAO_CONTRA_ROBO_ORGS), nada muda.
+  let avisoDeRobo: string | null = null;
+  if (!preview && input.conversationId && protecaoContraRobo(tenantId)) {
+    const payloadDoJob = (job?.payload ?? {}) as Record<string, unknown>;
+    const retomadaDe = payloadDoJob.retomada === true && typeof payloadDoJob.inbound_message_id === 'string' ? payloadDoJob.inbound_message_id : null;
+    const guarda = await guardaContraRobo(pool, tenantId, input.conversationId, clock(), retomadaDe).catch((e: unknown) => {
+      runLog.warn('[robo] guarda falhou; o turno segue como sempre', { error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
+      return null;
+    });
+    if (guarda?.pular) {
+      runLog.warn('[robo] turno pulado', { motivo: guarda.motivo, sinais: guarda.sinais, respostas: guarda.respostas, conversation_id: input.conversationId });
+      // Freio do limite: a resposta fica PENDENTE e volta sozinha ao fim da janela (uma vez).
+      if (guarda.motivo === 'limite' && guarda.retomarEm && job) {
+        await enqueueJob(pool, tenantId, {
+          kind: job.kind,
+          leadId: job.contact_id,
+          sourceEventId: `retomada:${job.id}`,
+          payload: { ...payloadDoJob, retomada: true },
+          runAfter: guarda.retomarEm,
+        })
+          .then(() => runLog.info('[robo] resposta pendente; volta ao fim da janela', { retomar_em: guarda.retomarEm?.toISOString(), conversation_id: input.conversationId }))
+          .catch((e: unknown) => runLog.warn('[robo] não consegui agendar a retomada', { error: e instanceof Error ? e.message.slice(0, 200) : String(e) }));
+      }
+      return;
+    }
+    if (guarda?.instrucao) {
+      avisoDeRobo = guarda.instrucao;
+      runLog.info('[robo] atendimento automático: uma frase curta e depois silêncio', { sinais: guarda.sinais, conversation_id: input.conversationId });
+    }
   }
 
   // GATE DE ELEGIBILIDADE (opt-in por canal — `metadata.ai_gate = 'allowlist'`).
@@ -3596,7 +3690,7 @@ async function executarTurnoDoAgente(
   blocosNoIdioma(blocosResidentes, idiomaDaOrg).forEach((bloco, indice) => {
     blocosResidentes[indice] = bloco;
   });
-  const system = blocosResidentes.join('\n\n');
+  const system = blocosResidentes.join('\n\n') + (avisoDeRobo !== null ? `\n\n${avisoDeRobo}` : '');
 
   // Seam de canal (F2-25): o envio vai SÓ pela interface ChannelAdapter — o
   // default WAHA-via-CRM envolve o sink F2-06. Instanciado por job (o pool é
@@ -3729,6 +3823,8 @@ async function executarTurnoDoAgente(
   // do modelo e sem gastar token quando ela barra).
   if (
     !preview &&
+    // fork elllo (helo-numero): ver `passagem-vira-caso.ts`.
+    !passagemViraCaso(tenantId) &&
     inboundsPendentes.some(
       (texto) =>
         (detectHumanHandoffRequest(texto) &&
@@ -4189,21 +4285,51 @@ async function executarTurnoDoAgente(
     knowledgeSourceIds: agentConfig?.knowledgeSourceIds ?? [],
     activeKbVersionId: agentConfig?.activeKbVersionId ?? null,
   });
-  const [notesIndexBlock, compromissosBlock, origemBlock, noteIdRows, indiceDeConhecimentoBlock] =
+  // Fork elllo: quatro trilhas, nunca mais (o teto de `tests/unit/turno-le-em-paralelo.test.ts`).
+  // A origem e o resumo anterior numa; a citação depois da leitura das notas, noutra.
+  const [notesIndexBlockDoContato, compromissosBlock, [origemBlock, anterioresBlock, recadosAbertosBlock], [noteIdRows, citacao], indiceDeConhecimentoBlock] =
     await Promise.all([
       notasDaPrevia
         ? notasDaPrevia.bloco
         : buildNotesIndexBlock(pool, tenantId, leadId, deps.knobs.notesIndexMaxTokens),
       preview?.kind === 'sandbox' ? '' : buildCompromissosBlock(pool, tenantId, leadId, new Date()),
-      preview ? '' : buildOrigemBlock(pool, tenantId, leadId, new Date()),
-      preview
-        ? null
-        : pool
-            .query<{ id: string }>(
-              'select id from lead_notes where organization_id = $1 and contact_id = $2 order by created_at',
-              [tenantId, leadId],
-            )
-            .then((r) => r.rows),
+      (async () =>
+        [
+          preview ? '' : await buildOrigemBlock(pool, tenantId, leadId, new Date()),
+          // O resumo do atendimento ANTERIOR do contato, rotulado como passado (ver
+          // `abertura/atendimentos-anteriores.ts`). Fora da prévia; sem fronteira, ''.
+          preview ? '' : await buildAtendimentosAnterioresBlock(pool, tenantId, leadId, currentExecutionBoundary()),
+          // Fork elllo: os recados do Lucas abertos em OUTROS contatos, para o contato novo
+          // (ver `abertura/recados-abertos.ts`). Atrás de SONDAR_E_MISSAO_ORGS; fora, ''.
+          preview?.kind === 'sandbox' ? '' : await buildRecadosAbertosBlock(pool, tenantId, leadId, new Date()),
+        ] as const)(),
+      (async () =>
+        [
+          preview
+            ? null
+            : await pool
+                // Fork elllo (9005): a mesma leitura traz o texto das notas do Lucas, para a
+                // cerca `nota_do_lucas` (o corpo das outras não é lido aqui).
+                .query<{ id: string; headline: string; body: string; fonte: string; liberada: boolean }>(
+                  `select id, headline, case when fonte = 'lucas' and not liberada then body else '' end as body,
+                          fonte, liberada
+                     from lead_notes where organization_id = $1 and contact_id = $2 order by created_at`,
+                  [tenantId, leadId],
+                )
+                .then((r) => r.rows),
+          // A mensagem que o cliente citou (ver `abertura/mensagem-citada.ts`). O cenário
+          // do sandbox não tem conversa real; o rascunho assistido lê sem âncora.
+          preview?.kind === 'sandbox'
+            ? { bloco: '', origens: [] as string[] }
+            : await buildCitacaoBlock(pool, {
+                organizationId: tenantId,
+                conversationId: input.conversationId,
+                inboundMessageId: input.inboundMessageId ?? null,
+                historico: effectiveContext.messages,
+                fuso: fusoDaOrg,
+                verImagens: agentConfig?.imageVisionEnabled ?? true,
+              }),
+        ] as const)(),
       // Índice da base de conhecimento no contexto (#4133, item 1) — SÓ no modo
       // `leitura_direta`; no `busca` o turno é o de hoje, byte a byte.
       planoDeConhecimento.injetaIndice
@@ -4215,6 +4341,31 @@ async function executarTurnoDoAgente(
           )
         : Promise.resolve(''),
     ]);
+  // Fork elllo (9005): o que o Lucas contou deste contato e a conversa ainda não tem —
+  // a cerca `nota_do_lucas` do envio. Na prévia, quem monta é `previewGateContext`.
+  // Fork elllo (voz1): "já dito" é tudo o que saiu a este contato (ou ele disse), em
+  // QUALQUER conversa dele ou de um contato juntado, não só a janela do turno — ver
+  // `ja-dito-ao-contato.ts`. A leitura só roda quando há nota reservada.
+  const trechosDoLucas =
+    noteIdRows === null
+      ? undefined
+      : trechosReservados(noteIdRows, [
+          ...effectiveContext.messages.map((m) => m.body),
+          ...(noteIdRows.some(ehReservada) ? await jaDitoAoContato(pool, tenantId, leadId) : []),
+        ]);
+  if (citacao.origens.length > 0) {
+    // Só contagem e origem: o texto citado é PII e nunca vai a log.
+    runLog.info('mensagem citada pelo cliente entrou no turno', { citacoes: citacao.origens });
+  }
+  // Entra junto do índice de notas, sob "Memória do lead": é memória do contato
+  // que atravessa atendimentos. Vazio não muda o prompt.
+  const notesIndexBlockComAnteriores =
+    anterioresBlock !== '' ? `${notesIndexBlockDoContato}\n\n${anterioresBlock}` : notesIndexBlockDoContato;
+  // Fork elllo: vazio (opção desligada, contato antigo ou sem recado aberto) não muda o prompt.
+  const notesIndexBlock =
+    recadosAbertosBlock !== ''
+      ? `${notesIndexBlockComAnteriores}\n\n${recadosAbertosBlock}`
+      : notesIndexBlockComAnteriores;
   // Observabilidade da memória (Fase 2A): SÓ ids/contagens no log — headline/corpo
   // são PII e nunca saem do prompt. Prova auditável de que a memória durável do
   // lead entrou no contexto DESTE turno.
@@ -4223,6 +4374,7 @@ async function executarTurnoDoAgente(
       checkpoint_seq: effectivePrevious?.seq ?? null,
       notes_count: noteIdRows.length,
       note_ids: noteIdRows.map((r) => r.id),
+      resumo_anterior: anterioresBlock !== '',
     });
   }
 
@@ -4531,13 +4683,25 @@ async function executarTurnoDoAgente(
           });
         })
     : Promise.resolve();
+  // Fork elllo (voz2): a voz da Helô (forma das travas) e a decisão do dono na volta do caso.
+  const vozDaHelo = sondarEMissaoLigado(tenantId);
+  const decisaoDoDono = vozDaHelo && input.decisaoDoDono ? input.decisaoDoDono : undefined;
   const horariosDaAgenda = (): NonNullable<GateContext['horariosDaAgenda']> => ({
     ativo: agentConfig !== null && temFerramentaDeAgenda(agentConfig.toolIds),
     fuso: fusoDaAgenda ?? 'America/Sao_Paulo',
     livres: [...horariosLivresDoTurno],
-    doContato: [...compromissosDoContato, ...marcadosNesteTurno],
+    doContato: [
+      ...compromissosDoContato,
+      ...marcadosNesteTurno,
+      ...(decisaoDoDono === undefined
+        ? []
+        : horariosCitados(decisaoDoDono, new Date(), fusoDaAgenda ?? 'America/Sao_Paulo').map((c) =>
+            new Date(c.instante).toISOString(),
+          )),
+    ],
     marcouNesteTurno,
     vetosAnteriores: horarioVetoCount,
+    ...(vozDaHelo ? { saidaNaVozDaHelo: true } : {}),
   });
   // Lido pelo `casePromiseGate` (#1873): true só depois de `schedule_followup` AGENDAR com
   // sucesso neste turno. Libera apenas a promessa de retorno do próprio assistente.
@@ -4767,6 +4931,20 @@ async function executarTurnoDoAgente(
         error: (err instanceof Error ? err.message : String(err)).slice(0, 160),
       });
       materiaisDoTurno = [];
+    }
+  }
+
+  // Fork elllo (entrada1): a mensagem que disparou o turno é um E-MAIL recebido? Então a
+  // resposta vai por e-mail: o `send_message` recusa e aponta o `send_email`. Só na
+  // organização de EMAIL_DA_HELO_ORGS; fora dela não há consulta. Falha = turno normal.
+  let emailDoTurno: Awaited<ReturnType<typeof turnoDeEmail>> = null;
+  if (!preview && emailDaHeloLigado(tenantId)) {
+    try {
+      emailDoTurno = await turnoDeEmail(pool, { tenantId, inboundMessageId: input.inboundMessageId });
+    } catch (err) {
+      runLog.warn('turno de e-mail não conferido — turno segue normal', {
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 120),
+      });
     }
   }
 
@@ -5033,6 +5211,19 @@ async function executarTurnoDoAgente(
         cliente_pediu,
         imagem_url,
       }) => {
+        // Fork elllo (entrada1): turno que nasceu de um e-mail responde por e-mail.
+        if (emailDoTurno !== null) {
+          return {
+            ok: false,
+            error: {
+              code: 'responda_por_email',
+              message:
+                `esta mensagem chegou por E-MAIL de ${emailDoTurno.de}: responda com send_email ` +
+                `(para=${emailDoTurno.de}, motivo='resposta'${emailDoTurno.messageId ? `, em_resposta_a='${emailDoTurno.messageId}'` : ''}). ` +
+                'Não mande WhatsApp neste turno.',
+            },
+          };
+        }
         const numeroDaCandidata = ++tentativasDeEnvio;
         // Recusa definitiva já neste turno: nem chama a cadeia (ver a declaração da flag).
         if (falhaPermanenteNoTurno) return { ok: false, error: ERRO_DA_FALHA_PERMANENTE };
@@ -5519,6 +5710,11 @@ async function executarTurnoDoAgente(
             // não é dele, e a única saída seria o silêncio. O follow-up determinístico
             // idem (ver GateContext.internalVocabularyEnforced).
             enforceInternalVocabulary: true,
+            // Fork elllo (9005): fica armada também no re-run do fail-safe (que só desarma o
+            // vocabulário interno) — ver `notaDoLucasGate`.
+            ...(trechosDoLucas !== undefined ? { trechosDoLucas } : {}),
+            ...(vozDaHelo ? { vozDaHelo: true } : {}),
+            ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
             // Afirmação clínica: mesma razão do vocabulário (só o corpo do MODELO), e
             // só para a organização que ligou a camada — ver
             // `GateContext.clinicalClaimEnforced`. Sem linha, desligada: não há padrão de
@@ -6209,6 +6405,28 @@ async function executarTurnoDoAgente(
         // passar para a equipe", até o `finally`.
         pararDigitando();
         try {
+          // fork elllo (pausa-com-caso): na organização em PAUSA_COM_CASO_ORGS a passagem
+          // vira caso para o dono + pausa só nesta conversa, sem o aviso de passagem ao
+          // cliente ("uma pessoa vai assumir" seria falso). A resposta do dono ao caso solta
+          // a pausa (`case-reply-turn.ts`). `fallback` = a passagem de sempre, logo abaixo.
+          if (pausaComCaso(tenantId)) {
+            const pausa = await abrirCasoEPausar(
+              pool,
+              { tenantId, conversationId: input.conversationId, agentId: agentConfig?.agentId ?? null },
+              raw,
+              snapshotDoCaso(effectiveContext.contact.name, effectiveContext.messages),
+            );
+            if (pausa.ok) {
+              openedCaseThisTurn = true;
+              runLog.info('passagem virou caso + pausa da conversa (pausa-com-caso)', { pausada: pausa.pausada });
+              return { ok: true, status: 'caso_aberto_e_conversa_pausada', case_id: pausa.caseId, message: MENSAGEM_DA_PAUSA_AO_MODELO };
+            }
+            if ('error' in pausa) {
+              passouParaAEquipe = false;
+              return pausa;
+            }
+            runLog.info('pausa com caso não se aplica — segue a passagem de sempre', { motivo: pausa.fallback });
+          }
           // ═══ O PISO: se o modelo não falou, o sistema fala ═══
           //
           // A descrição da tool manda avisar o lead ANTES de chamá-la, e a
@@ -6375,6 +6593,38 @@ async function executarTurnoDoAgente(
     }
   }
 
+  // Fork elllo (email1): o e-mail da assistente — só na organização de
+  // EMAIL_DA_HELO_ORGS e com agente publicado. Ids do fechamento do turno (no
+  // harness, `leadId` é o CONTATO); na prévia ela redige e confere, sem entregar nem
+  // gravar. Ver `lib/email-da-helo/`.
+  if (agentConfig !== null && emailDaHeloLigado(tenantId)) {
+    rawTools.send_email = montarFerramentaDeEmail({
+      pool,
+      llmCfg: deps.llmCfg,
+      tenantId,
+      agentId: agentConfig.agentId,
+      conversationId: input.conversationId,
+      contactId: leadId,
+      leadId: null,
+      previa: preview !== undefined,
+      avisar: (msg, extra) => runLog.warn(msg, extra),
+    });
+  }
+
+  // Fork elllo (indicado1): o contato que o lead indicou — só na organização de
+  // CONTATO_INDICADO_ORGS. Ver `lib/email-da-helo/indicado.ts`.
+  if (agentConfig !== null && contatoIndicadoLigado(tenantId)) {
+    rawTools.registrar_contato_indicado = montarFerramentaDeIndicado({
+      pool,
+      tenantId,
+      agentId: agentConfig.agentId,
+      conversationId: input.conversationId,
+      contactId: leadId,
+      previa: preview !== undefined,
+      avisar: (msg, extra) => runLog.warn(msg, extra),
+    });
+  }
+
   // Fase 2B: a tela pode DESLIGAR a tool de handoff do modelo (a detecção
   // determinística de pedido de humano continua ativa — guardrail nunca sai).
   if (agentConfig !== null && !agentConfig.handoffToolEnabled) {
@@ -6391,6 +6641,8 @@ async function executarTurnoDoAgente(
   // `aplicaAChaveDeAssuntoJuridico` para o teste do turno exercitá-la fora do
   // turno (tests/unit/chave-juridico-so-troca-a-descricao.test.ts).
   aplicaAChaveDeAssuntoJuridico(rawTools, agentConfig?.handoffLegalEnabled);
+  // fork elllo (pausa-com-caso): a mesma ferramenta, com a descrição do que ela faz ali.
+  if (pausaComCaso(tenantId)) aplicaADescricaoDaPausa(rawTools);
 
   // Spec 15: snapshot mínimo do contexto disponível pro humano que for atender o
   // caso — campo de CONVENIÊNCIA pra UI, não load-bearing (nada aqui é relido pelo
@@ -6427,10 +6679,17 @@ async function executarTurnoDoAgente(
           };
         }
         try {
+          // Fork elllo: o aviso ao dono mora no snapshot (jsonb), já LIMPO — o banco guarda o que
+          // vai ao dono (aviso_ao_dono, aviso_acao, aviso_compromisso; ver `aviso-ao-dono.ts`).
+          const { aviso_ao_dono: avisoAoDonoBruto, ...dadosDoCaso } = parsed.data;
+          const camposDoAviso = camposDoAvisoAoDono(avisoAoDonoBruto);
           const res = await openCase(
             pool,
             { tenantId, conversationId: input.conversationId, agentId: agentConfig.agentId },
-            { ...parsed.data, contextSnapshot: buildCaseContextSnapshot() },
+            {
+              ...dadosDoCaso,
+              contextSnapshot: { ...buildCaseContextSnapshot(), ...(camposDoAviso ?? {}) },
+            },
           );
           if (!res.ok) return res;
           openedCaseThisTurn = true;
@@ -6905,6 +7164,8 @@ async function executarTurnoDoAgente(
                 toolCalledThisTurn: agendaToolCalledThisTurn,
               },
               horariosDaAgenda: horariosDaAgenda(),
+              ...(vozDaHelo ? { vozDaHelo: true } : {}),
+              ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
               // Síncrono: sem a leitura das enviadas fora da janela — o Testar pode mostrar
               // um veto que a produção resolveria com elas.
               lastroComercial: lastroDoTurno(),
@@ -7235,6 +7496,7 @@ async function executarTurnoDoAgente(
       origemBlock,
       passagemBlock,
       formatoDoHistorico: deps.knobs.historyFormat ?? 'json',
+      citacaoBlock: citacao.bloco,
       ...(currentInboundText !== null ? { currentInboundText } : {}),
       // #2729 — o autor da mensagem canônica, quando ela é de grupo. Vai junto
       // do texto: sem ele o modelo ouve a voz e não sabe de quem é.
@@ -8383,6 +8645,7 @@ export async function runAgentPreview(
         tracoDoTurno: { coletor, desfecho },
         channelSessionId: preview.channelId ?? '',
         conversationId: preview.context.context.conversation_id ?? '',
+        ...(preview.decisaoDoDono !== undefined ? { decisaoDoDono: preview.decisaoDoDono } : {}),
         buildOpening: ({
           previous,
           leadState,
@@ -8392,6 +8655,8 @@ export async function runAgentPreview(
           entregues,
           compromissosBlock,
           formatoDoHistorico,
+          passagemBlock,
+          citacaoBlock,
         }) =>
           buildOpeningMessage(
             previous,
@@ -8405,6 +8670,8 @@ export async function runAgentPreview(
             undefined,
             '',
             formatoDoHistorico,
+            passagemBlock,
+            citacaoBlock,
           ),
       },
       preview,
@@ -8630,6 +8897,7 @@ export function createInboundTurnHandler(deps: InboundTurnDeps) {
         currentInboundSender,
         formatoDoHistorico,
         passagemBlock,
+        citacaoBlock,
       }) =>
         buildOpeningMessage(
           previous,
@@ -8644,6 +8912,7 @@ export function createInboundTurnHandler(deps: InboundTurnDeps) {
           origemBlock,
           formatoDoHistorico,
           passagemBlock,
+          citacaoBlock,
         ),
     });
   };
