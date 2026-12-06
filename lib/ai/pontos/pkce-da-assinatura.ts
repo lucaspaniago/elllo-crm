@@ -138,11 +138,46 @@ export function lerRetornoColado(
 
 export type MotivoDeFalhaDeToken = "refresh_token_revoked" | "recusado" | "rede";
 
+/**
+ * Fork elllo (pkce1): o que a OpenAI disse, sem segredo, para o log do servidor.
+ * Só os campos `error`/`error_description` (cortados) e os NOMES dos campos de
+ * um 200 incompleto. Nunca valores de token, code ou verifier.
+ */
+export interface FalaDoProvedor {
+  error?: string;
+  errorDescription?: string;
+  /** 200 sem `refresh_token` (com `access_token`): o `offline_access` não veio. */
+  semRefresh?: boolean;
+  /** 200 sem `access_token`. */
+  semAccess?: boolean;
+  /** Os nomes dos campos de um 200 incompleto (só os nomes). */
+  camposRecebidos?: string[];
+}
+
+function falaDoProvedor(ok: boolean, corpo: unknown): FalaDoProvedor {
+  if (!corpo || typeof corpo !== "object" || Array.isArray(corpo)) return {};
+  const c = corpo as Record<string, unknown>;
+  const corte = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : undefined);
+  const fala: FalaDoProvedor = {};
+  const error = corte(c.error, 100);
+  const errorDescription = corte(c.error_description, 300);
+  if (error) fala.error = error;
+  if (errorDescription) fala.errorDescription = errorDescription;
+  if (ok) {
+    fala.semAccess = typeof c.access_token !== "string";
+    fala.semRefresh = !fala.semAccess && typeof c.refresh_token !== "string";
+    fala.camposRecebidos = Object.keys(c).slice(0, 30);
+  }
+  return fala;
+}
+
 export class ErroDeToken extends Error {
   constructor(
     readonly motivo: MotivoDeFalhaDeToken,
     readonly status: number | null,
     detalhe?: string,
+    // Fork elllo (pkce1): antes o corpo era descartado e o log não sabia por quê.
+    readonly fala: FalaDoProvedor = {},
   ) {
     super(detalhe ?? `falha na troca de token (${status ?? "sem resposta"})`);
     this.name = "ErroDeToken";
@@ -195,6 +230,8 @@ async function trocar(entrada: {
     throw new ErroDeToken(
       classificarFalhaDeToken(resposta.ok ? 400 : resposta.status, corpo),
       resposta.status,
+      undefined,
+      falaDoProvedor(resposta.ok, corpo),
     );
   }
   const segundos = typeof dados.expires_in === "number" ? dados.expires_in : null;

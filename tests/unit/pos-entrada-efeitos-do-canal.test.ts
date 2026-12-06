@@ -53,6 +53,15 @@ const casarOrigemPorHorario = vi.fn(async (..._a: unknown[]) => {
 vi.mock("@/lib/leads/origem-por-horario", () => ({
   casarOrigemPorHorario: (...a: unknown[]) => casarOrigemPorHorario(...a),
 }));
+// Fork elllo (pausa-com-caso): a nota ao dono de quem pediu para sair. O envio tem o
+// próprio arquivo (`aviso-de-saida-ao-dono.test.ts`); aqui só importa QUANDO é chamado.
+const avisarDonoDaSaida = vi.fn(async (..._a: unknown[]) => {
+  sequencia.push("aviso:saida");
+  return "enviado";
+});
+vi.mock("@/lib/escalacao/aviso-de-saida-ao-dono", () => ({
+  avisarDonoDaSaida: (...a: unknown[]) => avisarDonoDaSaida(...a),
+}));
 vi.mock("@/lib/dev/kick-local-pipeline", () => ({
   acelerarFollowupDoInbound: vi.fn(async () => {}),
   drenarEventosDoInbound: vi.fn(async () => {}),
@@ -62,6 +71,8 @@ vi.mock("@/lib/dev/kick-local-pipeline", () => ({
 
 /** A sequência do que ACONTECEU — é o que os casos de ordem inspecionam. */
 let sequencia: string[] = [];
+/** `contacts.is_blocked` ANTES do pedido (só lido com a chave da pausa com caso). `null` = contato não lido. */
+let contatoJaBloqueado: boolean | null = false;
 let updateErro: { message: string } | null = null;
 let rpcErro: { message: string } | null = null;
 /**
@@ -197,6 +208,9 @@ const admin = {
             return consulta;
           },
           async maybeSingle() {
+            if (tabela === "contacts" && _colunas === "is_blocked") {
+              return { data: contatoJaBloqueado === null ? null : { is_blocked: contatoJaBloqueado }, error: null };
+            }
             if (tabela === "contacts" && _colunas === "is_personal") {
               return { data: { is_personal: caminhoWaha === "pessoal" }, error: null };
             }
@@ -269,6 +283,9 @@ async function rodar(over: Partial<EntradaDeMensagem> = {}) {
 
 beforeEach(() => {
   sequencia = [];
+  contatoJaBloqueado = false;
+  avisarDonoDaSaida.mockClear();
+  delete process.env.PAUSA_COM_CASO_ORGS;
   updateErro = null;
   rpcErro = null;
   historicoDoContato = { id: "msg-1", count: 1 };
@@ -1194,5 +1211,57 @@ describe("sem código no texto, a origem pode vir do horário do clique", () => 
   it("com o `[dk1:]` no texto, também não", async () => {
     await rodar({ texto: `oi ${DK1}` });
     expect(casarOrigemPorHorario).not.toHaveBeenCalled();
+  });
+});
+
+describe("pausa com caso: quem pede para sair vira nota ao dono (fork elllo)", () => {
+  it("chave ligada: bloqueia como sempre e, DEPOIS do bloqueio, avisa o dono de quem saiu", async () => {
+    process.env.PAUSA_COM_CASO_ORGS = ENTRADA.organizationId;
+    await rodar({ texto: "PARAR" });
+    expect(ultimoUpdate).toMatchObject({ is_blocked: true, blocked_reason: "stop_keyword" });
+    expect(avisarDonoDaSaida).toHaveBeenCalledTimes(1);
+    expect(avisarDonoDaSaida.mock.calls[0]![1]).toEqual({
+      organizationId: ENTRADA.organizationId,
+      contactId: ENTRADA.contactId,
+      conversationId: ENTRADA.conversationId,
+      texto: "PARAR",
+    });
+    expect(sequencia.indexOf("update:contacts")).toBeLessThan(sequencia.indexOf("aviso:saida"));
+  });
+
+  it("chave ligada, mas o contato JÁ estava bloqueado: nenhuma nota repetida", async () => {
+    process.env.PAUSA_COM_CASO_ORGS = ENTRADA.organizationId;
+    contatoJaBloqueado = true;
+    await rodar({ texto: "PARAR" });
+    expect(ultimoUpdate).toMatchObject({ is_blocked: true });
+    expect(avisarDonoDaSaida).not.toHaveBeenCalled();
+  });
+
+  it("chave ligada, contato não lido: bloqueia e não avisa", async () => {
+    process.env.PAUSA_COM_CASO_ORGS = ENTRADA.organizationId;
+    contatoJaBloqueado = null;
+    await rodar({ texto: "PARAR" });
+    expect(ultimoUpdate).toMatchObject({ is_blocked: true });
+    expect(avisarDonoDaSaida).not.toHaveBeenCalled();
+  });
+
+  it("chave ligada, bloqueio que falha: sem nota (nada foi bloqueado)", async () => {
+    process.env.PAUSA_COM_CASO_ORGS = ENTRADA.organizationId;
+    updateErro = { message: "falhou" };
+    await rodar({ texto: "PARAR" });
+    expect(avisarDonoDaSaida).not.toHaveBeenCalled();
+  });
+
+  it("chave ligada, mensagem que não pede para sair: nada", async () => {
+    process.env.PAUSA_COM_CASO_ORGS = ENTRADA.organizationId;
+    await rodar({ texto: "oi, tudo bem?" });
+    expect(avisarDonoDaSaida).not.toHaveBeenCalled();
+  });
+
+  it("chave desligada (ou de outra organização): bloqueia como sempre e não avisa ninguém", async () => {
+    process.env.PAUSA_COM_CASO_ORGS = "11111111-1111-4111-8111-111111111111";
+    await rodar({ texto: "PARAR" });
+    expect(ultimoUpdate).toMatchObject({ is_blocked: true, blocked_reason: "stop_keyword" });
+    expect(avisarDonoDaSaida).not.toHaveBeenCalled();
   });
 });

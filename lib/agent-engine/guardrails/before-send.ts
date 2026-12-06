@@ -58,10 +58,12 @@ import { decideSpinning } from '../spinning/engine';
 import type { RecentCopy } from '../spinning/engine';
 import { loadRecentCopies, loadSpinningKnobs, recordCopy } from '../spinning/store';
 import type { SpinningKnobs } from '../spinning/defaults';
+import { ENSINO_DA_NOTA_DO_LUCAS, trechosRepetidos } from '../agent/dossie';
 import { decidePromise } from './promise/engine';
 import { loadPromiseTable } from './promise/table';
 import type { PromiseTable } from './promise/table';
 import { renderSemanticPromiseVeto } from './promise/semantic';
+import { decisaoAutoriza, ensinoDePromessaSemCaso } from './voz-da-helo';
 import type { PromiseClassification } from './promise/semantic';
 import {
   bodyContainsDisclosure,
@@ -339,6 +341,24 @@ export interface GateContext {
    */
   factualClaim?: ConferenciaDeFato | null;
   internalVocabularyEnforced?: boolean;
+  /**
+   * Fork elllo (9005): os trechos (5 palavras) das notas que o LUCAS contou sobre este
+   * contato e não liberou, menos os que a conversa já tem (`trechosReservados`,
+   * `lib/agent-engine/agent/dossie.ts`). Arma o `notaDoLucasGate`. Ausente ou vazio =
+   * no-op: o caminho determinístico (follow-up, template) não tem texto do modelo.
+   */
+  trechosDoLucas?: ReadonlySet<string>;
+  /**
+   * Fork elllo (voz2): a org está em SONDAR_E_MISSAO_ORGS. Muda só a FORMA do ensino de
+   * algumas travas (`./voz-da-helo.ts`), nunca a garantia. Ausente = o de sempre.
+   */
+  vozDaHelo?: boolean;
+  /**
+   * Fork elllo (voz2): na volta de um caso que o dono CONCLUIU, a nota dele. A promessa
+   * que só repete o que ele decidiu passa no `semanticPromiseGate` (`decisaoAutoriza`);
+   * compra e pagamento, nunca. Ausente = o de sempre.
+   */
+  decisaoDoDono?: string;
   /**
    * Arma o `clinicalClaimGate` (diagnóstico, prescrição, promessa de resultado,
    * afirmação de câncer — `./afirmacao-clinica.ts`). Ausente = DESARMADO, pelas DUAS
@@ -655,6 +675,10 @@ export const semanticPromiseGate: Gate = {
   name: 'semantic_promise',
   evaluate: (ctx) => {
     if (ctx.semanticPromise === null || !ctx.semanticPromise.isPromise) return { pass: true };
+    // Fork elllo (voz2): na volta do caso, repetir a decisão do dono não é promessa nova.
+    if (ctx.decisaoDoDono !== undefined && decisaoAutoriza(ctx.semanticPromise.suspectPhrase, ctx.decisaoDoDono)) {
+      return { pass: true };
+    }
     return {
       pass: false,
       code: 'promise_semantic',
@@ -798,7 +822,11 @@ export const casePromiseGate: Gate = {
       pass: false,
       code: 'case_promise_without_case',
       reason:
-        // #5191 — com a ferramenta de passagem NO TURNO, a promessa explícita de
+        // Fork elllo (voz2): na voz da Helô o ensino vem antes de tudo (open_human_case,
+        // que conversa com a passagem que vira caso do fork). Fora dela, a regra do #5191.
+        ctx.vozDaHelo === true
+          ? ensinoDePromessaSemCaso(ctx.followup?.disponivel === true)
+          : // #5191 — com a ferramenta de passagem NO TURNO, a promessa explícita de
         // humano tem destino real: a razão manda chamar `request_human_handoff`
         // em vez de abrir um caso ao lado da passagem. O texto continua VETADO
         // até a chamada — o gate não consegue provar uma chamada futura, e a
@@ -851,6 +879,35 @@ export const internalVocabularyGate: Gate = {
       // nunca os termos — termo casado é trecho da candidata, e um snake_case pode ter
       // vindo de um dado do lead. A medição que a doutrina pede cabe nestes dois campos.
       detail: { leaked_count: achado.termos.length, leaked_kinds: achado.categorias.join(',') },
+    };
+  },
+};
+
+/**
+ * Fork elllo (9005) — o que o Lucas contou do contato não vai ao contato. Barra a
+ * mensagem do MODELO que repete um trecho de 5 palavras de uma nota de fonte `lucas`
+ * não liberada que a conversa ainda não tem. É a garantia de código da regra do dossiê
+ * (a nota entra no prompt para dar o tom; o texto dela não sai).
+ *
+ * Sem fail-safe que o desarme: entre a pessoa ficar sem resposta neste turno e receber
+ * o que o dono contou em confiança, fica a primeira. O ensino pede para reescrever.
+ *
+ * Posição: logo depois do `internalVocabularyGate`, pela mesma razão — antes de o
+ * disclosure emendar o corpo, para ver só o texto do modelo.
+ */
+export const notaDoLucasGate: Gate = {
+  name: 'nota_do_lucas',
+  evaluate: (ctx) => {
+    const reservados = ctx.trechosDoLucas;
+    if (reservados === undefined || reservados.size === 0) return { pass: true };
+    const repetidos = trechosRepetidos(ctx.body, reservados);
+    if (repetidos === 0) return { pass: true };
+    return {
+      pass: false,
+      code: 'nota_do_lucas_repetida',
+      reason: ENSINO_DA_NOTA_DO_LUCAS,
+      // Só a contagem: o trecho é da nota (PII), nunca vai a log nem a trace.
+      detail: { trechos: repetidos },
     };
   },
 };
@@ -1437,7 +1494,9 @@ const spinningGate: Gate = {
 // mesmo molde, cadência de robô) e cala a conversa com aviso na Central. Desarmado por default;
 // só o turno de entrada arma. O teto conta a CONTAGEM, o limite da rede conta a REDE e este lê o
 // CONTEÚDO recebido — réguas independentes.
-export const BEFORE_SEND_CHAIN_VERSION = 16;
+// v17 (fork elllo, 9005): insere `notaDoLucasGate` logo depois de `internal_vocabulary` —
+// trecho do que o Lucas contou do contato, que a conversa ainda não tem, não sai.
+export const BEFORE_SEND_CHAIN_VERSION = 17;
 
 /**
  * Gate 6.3 — CONFERÊNCIA DE FATO (#2231): a afirmação de FATO da resposta
@@ -1493,6 +1552,7 @@ export const factualClaimGate: Gate = {
  *   (6.5) case_promise — anti-alucinação de casos humanos (spec 15 §10.2, Wave 4);
  *   (6.7) internal_vocabulary — vazamento de vocabulário interno ao cliente (doutrina
  *         `separacao-fala-e-operacao.md`); antes do disclosure porque ele pode emendar o corpo;
+ *   (6.75) nota_do_lucas — fork elllo (9005): trecho do que o Lucas contou do contato;
  *   (6.8) clinical_claim — diagnóstico, prescrição, promessa de resultado ou afirmação de
  *         câncer escritos pelo modelo; só arma com a camada `afirmacao_clinica` ligada;
  *   (6.9) agenda_stall — "vou verificar/confirmar horário" sem ter chamado a ferramenta de
@@ -1518,6 +1578,7 @@ export const BEFORE_SEND_GATES: readonly Gate[] = [
   factualClaimGate,
   casePromiseGate,
   internalVocabularyGate,
+  notaDoLucasGate,
   clinicalClaimGate,
   commercialRestrictionGate,
   agendaStallGate,
@@ -1669,6 +1730,11 @@ export interface RunBeforeSendArgs {
    * depois de N vetos no mesmo turno o envio sai, com registro.
    */
   enforceInternalVocabulary?: boolean;
+  /** Fork elllo (9005): ver `GateContext.trechosDoLucas`. Ausente = no-op. */
+  trechosDoLucas?: ReadonlySet<string>;
+  /** Fork elllo (voz2): ver `GateContext.vozDaHelo` e `GateContext.decisaoDoDono`. */
+  vozDaHelo?: boolean;
+  decisaoDoDono?: string;
   /**
    * Arma o `clinicalClaimGate` — ver `GateContext.clinicalClaimEnforced`. Ausente
    * (default) = no-op. O turno do agente passa a escolha da organização
@@ -2092,6 +2158,9 @@ export async function runBeforeSend(args: RunBeforeSendArgs): Promise<BeforeSend
         ? { humanPromiseExtraTargets: args.humanPromiseExtraTargets }
         : {}),
       internalVocabularyEnforced: args.enforceInternalVocabulary ?? false,
+      ...(args.trechosDoLucas !== undefined ? { trechosDoLucas: args.trechosDoLucas } : {}),
+      ...(args.vozDaHelo === true ? { vozDaHelo: true } : {}),
+      ...(args.decisaoDoDono !== undefined && args.decisaoDoDono !== '' ? { decisaoDoDono: args.decisaoDoDono } : {}),
       clinicalClaimEnforced: args.enforceClinicalClaim ?? false,
       commercialRestrictionEnforced: restricaoComercial,
       ...(args.agenda !== undefined ? { agenda: args.agenda } : {}),

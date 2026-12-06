@@ -328,6 +328,14 @@ export const AUDIT_ACTIONS = [
   "ai_agent.tested",
   "ai_agent.reconciled",
   "ai_reply.generated",
+  // Fork elllo (teste1): o modo teste do Hermes pelo CRM (`app/api/v1/hermes/teste`).
+  "teste_do_hermes.opened",
+  "teste_do_hermes.turn",
+  "teste_do_hermes.closed",
+  "teste_do_hermes.swept",
+  // Fork elllo (acervo1): o acervo de peças pelo mensageiro (`app/api/v1/acervo`).
+  "acervo.previewed",
+  "acervo.recorded",
   "ai_reply.approved",
   "ai_reply.rejected",
   "ai_agent.reverted",
@@ -1537,6 +1545,12 @@ export const AUDIT_ACTIONS = [
   // A marca foi removida: só limpa `ai_opt_out`; a conversa segue com a trava
   // de handoff de quem a pôs.
   "contacts.always_human_unmarked",
+  // Fork elllo (9005): o dono escreveu, corrigiu ou apagou uma linha do dossiê do
+  // contato (`lead_notes`) pela tela. `resource_id` = o contato; o TEXTO da nota
+  // nunca entra no metadata (é dado da pessoa), só a nota, a categoria e a fonte.
+  "contacts.dossie_nota_criada",
+  "contacts.dossie_nota_corrigida",
+  "contacts.dossie_nota_apagada",
   // B1 (spec 24): a prévia da abordagem de prospecção foi GRAVADA no candidato
   // (`data.previa`) para o tick reusar — deixou de ser somente leitura, logo
   // tem trilha. `resource_id` = o candidato; o TEXTO não entra no metadata.

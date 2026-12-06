@@ -67,6 +67,8 @@ import {
 import { portaDaAplicacao } from "@/lib/db";
 import { encerrarFollowupsDaProspeccao } from "@/lib/followup/encerrar-pela-recusa";
 import { ehContatoDoNumeroInterno } from "@/lib/escalacao/numero-interno-de-aviso";
+import { pausaComCaso } from "@/lib/escalacao/passagem-vira-caso";
+import { avisarDonoDaSaida } from "@/lib/escalacao/aviso-de-saida-ao-dono";
 import { acelerarFollowupDoInbound, drenarEventosDoInbound } from "@/lib/dev/kick-local-pipeline";
 import { origemDoNegocioPeloCanal } from "@/lib/channels/origem-do-negocio";
 import { autorizarContatoParaIA } from "@/lib/ai/elegibilidade/autorizacao";
@@ -933,6 +935,12 @@ export async function aplicarOptOutPendente(admin: Admin, pedido: PedidoDeSaida)
  */
 async function aplicarOptOut(admin: Admin, entrada: PedidoDeSaida): Promise<boolean> {
   if (!ehPedidoDeOptOut(entrada.texto)) return true;
+  // Fork elllo (pausa-com-caso): na organização em PAUSA_COM_CASO_ORGS, quem pede para sair
+  // AGORA (não estava bloqueado) vira uma nota ao dono, DEPOIS do bloqueio gravado. Fora da
+  // chave, nem a leitura acontece.
+  const avisarODono = pausaComCaso(entrada.organizationId)
+    ? (await estavaBloqueado(admin, entrada)) === false
+    : false;
 
   try {
     const agora = new Date().toISOString();
@@ -977,7 +985,36 @@ async function aplicarOptOut(admin: Admin, entrada: PedidoDeSaida): Promise<bool
 
   await fecharNegociosAbertosDeQuemPediuParar(admin, entrada);
   await encerrarDemandasAbertasDeQuemPediuParar(admin, entrada);
+  // Nada sai para a pessoa: a nota vai ao dono, pelo número de avisos. Nunca lança.
+  if (avisarODono) {
+    await avisarDonoDaSaida(admin as unknown as SupabaseClient, {
+      organizationId: entrada.organizationId,
+      contactId: entrada.contactId,
+      conversationId: entrada.conversationId,
+      texto: entrada.texto,
+    });
+  }
   return true;
+}
+
+/**
+ * O contato JÁ estava bloqueado antes deste pedido? `null` = não deu para saber (leitura
+ * falhou ou contato sumiu) — aí a nota não sai: repetir aviso de quem já tinha saído é
+ * ruído, e o bloqueio é o que importa. Nunca lança.
+ */
+async function estavaBloqueado(admin: Admin, entrada: PedidoDeSaida): Promise<boolean | null> {
+  try {
+    const { data, error } = await admin
+      .from("contacts")
+      .select("is_blocked")
+      .eq("organization_id", entrada.organizationId)
+      .eq("id", entrada.contactId)
+      .maybeSingle();
+    if (error || !data) return null;
+    return (data as { is_blocked?: boolean | null }).is_blocked === true;
+  } catch {
+    return null;
+  }
 }
 
 /**

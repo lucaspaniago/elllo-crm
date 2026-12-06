@@ -84,6 +84,13 @@ export type ActivityType =
    * pergunta sem resposta visível que `consent_declined` já documenta aqui.
    */
   | "followup_discarded"
+  /**
+   * Fork elllo (email1): o e-mail que a assistente mandou (`lib/email-da-helo/`) e o
+   * que chegou de volta pela caixa da empresa. O payload leva destinatário, assunto
+   * e corpo; quem lê o cartão vê o que saiu sem abrir outra caixa.
+   */
+  | "email_sent"
+  | "email_received"
   | "demand_closed"
   /**
    * O NEGÓCIO FOI (OU DEIXOU DE SER) CLASSIFICADO COMO NÃO COMERCIAL (#4191).
@@ -276,6 +283,8 @@ export type ActivityType =
   | "cold_call_result";
 
 export const ACTIVITY_LABELS: Record<ActivityType, string> = {
+  email_sent: "E-mail enviado",
+  email_received: "E-mail recebido",
   cold_call_result: "Ligação de cold call",
   lead_created: "Entrou no funil",
   stage_changed: "Mudou de estágio",
