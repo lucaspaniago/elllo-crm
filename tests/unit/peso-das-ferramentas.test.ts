@@ -345,8 +345,10 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
 // Fork elllo: +198 do `save_lead_note` com o dossiê do contato (9005) e +280 do
 // `aviso_ao_dono` em `open_human_case` (aviso natural): 47986 + 478 = 48464.
 // Rebase sobre a v1.133.0 (teto do autor 49408): 49408 + (48464 - 47986) = 49886.
-// Rebase sobre a v1.144.0 (teto do autor 49845): 49845 + (49886 - 49408) = 50323.
-const TETO_TOTAL = 50323;
+// Rebase sobre a v1.133.0 (teto do autor 49408): MEDIDO pelo próprio teste no candidato
+// elllo-v1.133.0 (06/12/2026), não somado à mão: 49878.
+// Rebase sobre a v1.144.0 (teto do autor 49845): 49845 + (49878 - 49408) = 50315.
+const TETO_TOTAL = 50315;
 
 const VARIANTE = "schedule_followup (com negócio)";
 
