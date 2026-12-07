@@ -234,9 +234,10 @@ describe("cadastro em lote: a prévia", () => {
     expect(r).toMatchObject({ ok: false, erro: "foto_grande", extra: { peca: 2 } });
   });
 
-  it("mais de 5 fotos numa peça, e foto para peça que não existe", async () => {
-    const seis = Array.from({ length: 6 }, () => png());
-    expect(await previaCadastroLote(db, armazem, ORG, { pecas: tamanhos(2) }, new Map([[1, seis]]), "tok")).toMatchObject({ ok: false, erro: "fotos_demais", extra: { peca: 1 } });
+  it("mais de 5 fotos numa peça passa (lote6); foto para peça que não existe, não", async () => {
+    const nove = Array.from({ length: 9 }, () => png());
+    expect(await previaCadastroLote(db, armazem, ORG, { pecas: tamanhos(2) }, new Map([[1, nove]]), "tok")).toMatchObject({ ok: true });
+    expect(subidas).toHaveLength(9);
     expect(await previaCadastroLote(db, armazem, ORG, { pecas: tamanhos(2) }, new Map([[2, [png()]]]), "tok")).toMatchObject({ ok: false, erro: "foto_sem_peca", extra: { peca: 2 } });
   });
 

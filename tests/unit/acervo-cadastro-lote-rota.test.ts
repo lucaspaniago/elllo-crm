@@ -47,7 +47,7 @@ vi.mock("@/lib/acervo/acervo", async () => {
 
 const { validateBearerToken } = await import("@/lib/mcp/auth");
 const { POST } = await import("@/app/api/v1/acervo/route");
-const { FOTO_BYTES_MAXIMO, FOTOS_POR_PECA } = await import("@/lib/acervo/fotos-do-acervo");
+const { FOTO_BYTES_MAXIMO, TETO_DO_CORPO_DO_ACERVO } = await import("@/lib/acervo/fotos-do-acervo");
 
 const ORG = "a1b2c3d4-0000-4000-8000-000000000001";
 const URL_DA_ROTA = "http://crm.local/api/v1/acervo";
@@ -123,15 +123,17 @@ describe("POST /api/v1/acervo — previa_cadastro_lote (rota)", () => {
     expect(previaCadastroLote).toHaveBeenCalledTimes(1);
   });
 
-  it("o teto grande é só do lote: 8 cores × 5 fotos passa; a mesma carga numa peça só não", async () => {
-    const quarenta = Array.from({ length: 8 * FOTOS_POR_PECA }, (_, k): [string, number] => [`fotos_${Math.floor(k / FOTOS_POR_PECA) * 3}`, FOTO_BYTES_MAXIMO - 1024]);
+  it("um teto só (lote6): 8 cores × 5 fotos no lote passa, e 12 fotos de 800 KB numa peça só também", async () => {
+    const quarenta = Array.from({ length: 40 }, (_, k): [string, number] => [`fotos_${Math.floor(k / 5) * 3}`, FOTO_BYTES_MAXIMO - 1024]);
     const r = await multipart(lote(24), quarenta);
     expect(r.status).toBe(200);
     expect((previaCadastroLote.mock.calls[0]![4] as Map<number, unknown[]>).size).toBe(8);
-    const textoGrande = "x".repeat(FOTOS_POR_PECA * FOTO_BYTES_MAXIMO + 300 * 1024);
-    const uma = await json({ acao: "previa_cadastro", ...peca(0), observacoes: textoGrande });
-    expect(uma.status).toBe(413);
-    expect(previaCadastro).not.toHaveBeenCalled();
+    previaFotos.mockReset().mockResolvedValue({ ok: true, id_previa: PREVIA, expira_em: "x", vai_gravar: { codigo: "AUR-1", fotos: 12 } });
+    const doze = Array.from({ length: 12 }, (): [string, number] => ["fotos", FOTO_BYTES_MAXIMO]);
+    const umaPeca = await multipart({ acao: "previa_fotos", codigo: "AUR-1", modo: "trocar" }, doze);
+    expect(umaPeca.status).toBe(200);
+    expect(previaFotos.mock.calls[0]![4] as unknown[]).toHaveLength(12);
+    expect(TETO_DO_CORPO_DO_ACERVO).toBe(48 * 1024 * 1024);
   });
 
   it("loga início e fim de cada ação com status e duração, sem dado de cliente", async () => {
@@ -180,10 +182,15 @@ describe("POST /api/v1/acervo — previa_cadastro_lote (rota)", () => {
     expect(await r.json()).toMatchObject({ ok: true, vai_gravar: { fotos: 0 } });
   });
 
-  it("acima do teto do lote: 413 sem chegar à regra", async () => {
-    const quarentaEUma = Array.from({ length: 8 * FOTOS_POR_PECA + 1 }, (_, k): [string, number] => [`fotos_${k % 8}`, FOTO_BYTES_MAXIMO]);
-    const r = await multipart(lote(8), quarentaEUma);
+  it("acima do teto (48 MiB), em qualquer ação: 413 sem chegar à regra", async () => {
+    const n = Math.floor(TETO_DO_CORPO_DO_ACERVO / FOTO_BYTES_MAXIMO) + 1;
+    const demais = Array.from({ length: n }, (_, k): [string, number] => [`fotos_${k % 8}`, FOTO_BYTES_MAXIMO]);
+    const r = await multipart(lote(8), demais);
     expect(r.status).toBe(413);
     expect(previaCadastroLote).not.toHaveBeenCalled();
+    previaFotos.mockReset();
+    const naPeca = await multipart({ acao: "previa_fotos", codigo: "AUR-1", modo: "trocar" }, demais.map((): [string, number] => ["fotos", FOTO_BYTES_MAXIMO]));
+    expect(naPeca.status).toBe(413);
+    expect(previaFotos).not.toHaveBeenCalled();
   });
 });

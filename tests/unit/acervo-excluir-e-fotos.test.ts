@@ -79,7 +79,6 @@ function query(sql: string, p: unknown[] = []): { rows: unknown[] } {
     if (v.gravada_em || v.acao !== "fotos") return { rows: [base] };
     const x = estado.pecas.find((q) => q.id === v.dados.peca_id);
     if (!x) return { rows: [{ ...base, pronta: true }] };
-    if (v.dados.modo !== "trocar" && x.fotos.length + v.fotos.length > 5) return { rows: [{ ...base, pronta: true, fotos_peca_existe: true }] };
     x.fotos = v.dados.modo === "trocar" ? [...v.fotos] : [...x.fotos, ...v.fotos];
     const novo = { peca: { id: x.id, codigo: x.codigo, fotos: x.fotos.length } };
     v.gravada_em = new Date();
@@ -185,7 +184,7 @@ describe("previa_fotos", () => {
     expect(estado.pecas[0]!.fotos).toEqual(["a", "b", ...subidas]);
   });
 
-  it("trocar: estas no lugar das de antes, até 5", async () => {
+  it("trocar: estas no lugar das de antes", async () => {
     const x = peca("M-0012-1", { fotos: ["a", "b", "c", "d"] });
     estado.pecas.push(x);
     const pv = await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "trocar" }, [png(), png(), png(), png(), png()], "tok");
@@ -208,9 +207,23 @@ describe("previa_fotos", () => {
     expect(await gravarPrevia(db, ORG, idDe(pv))).toMatchObject({ ok: true, repetido: true, peca: { fotos: 0 } });
   });
 
-  it("passaria de 5, sem foto, foto grande ou que não é imagem: recusa antes de subir", async () => {
+  it("mais de 5 fotos (lote6): acrescentar passa de 5 sem teto, e o gravar soma todas", async () => {
+    const x = peca("M-0012-1", { fotos: ["a", "b", "c", "d"] });
+    estado.pecas.push(x);
+    const sete = Array.from({ length: 7 }, () => png());
+    const pv = await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "acrescentar" }, sete, "tok");
+    expect(pv).toMatchObject({ ok: true, vai_gravar: { codigo: "M-0012-1", modo: "acrescentar" } });
+    expect(subidas).toHaveLength(7);
+    expect(await gravarPrevia(db, ORG, idDe(pv))).toMatchObject({ ok: true, acao: "fotos", peca: { fotos: 11 } });
+    expect(estado.pecas[0]!.fotos).toEqual(["a", "b", "c", "d", ...subidas]);
+    const doze = Array.from({ length: 12 }, () => png());
+    const troca = await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "trocar" }, doze, "tok");
+    expect(await gravarPrevia(db, ORG, idDe(troca))).toMatchObject({ ok: true, peca: { fotos: 12 } });
+    expect(estado.pecas[0]!.fotos).toHaveLength(12);
+  });
+
+  it("sem foto, foto grande ou que não é imagem: recusa antes de subir", async () => {
     estado.pecas.push(peca("M-0012-1", { fotos: ["a", "b", "c", "d"] }));
-    expect(await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "acrescentar" }, [png(), png()], "tok")).toMatchObject({ ok: false, erro: "fotos_demais", status: 422 });
     expect(await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "acrescentar" }, [], "tok")).toMatchObject({ ok: false, erro: "sem_fotos" });
     expect(await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "trocar" }, [png(FOTO_BYTES_MAXIMO + 1)], "tok")).toMatchObject({ ok: false, erro: "foto_grande", status: 413 });
     expect(await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "trocar" }, [new Uint8Array(64)], "tok")).toMatchObject({ ok: false, status: 415 });
@@ -227,13 +240,13 @@ describe("previa_fotos", () => {
     expect(previas.size).toBe(0);
   });
 
-  it("ganhou fotos depois da prévia e passaria de 5: mudou_desde_a_previa, nada muda", async () => {
+  it("ganhou fotos depois da prévia (lote6): acrescentar soma às de agora, sem teto", async () => {
     const x = peca("M-0012-1", { fotos: ["a", "b"] });
     estado.pecas.push(x);
     const pv = await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "acrescentar" }, [png(), png(), png()], "tok");
     estado.pecas[0]!.fotos = ["a", "b", "c"];
-    expect(await gravarPrevia(db, ORG, idDe(pv))).toMatchObject({ ok: false, erro: "mudou_desde_a_previa", status: 409 });
-    expect(estado.pecas[0]!.fotos).toEqual(["a", "b", "c"]);
+    expect(await gravarPrevia(db, ORG, idDe(pv))).toMatchObject({ ok: true, peca: { fotos: 6 } });
+    expect(estado.pecas[0]!.fotos).toEqual(["a", "b", "c", ...subidas]);
   });
 });
 
@@ -246,5 +259,22 @@ describe("CERCA: 9009", () => {
     const todas = "'cadastro', 'cadastro_lote', 'publicar', 'status', 'reserva', 'cancelar_reserva', 'datas_reserva', 'venda_com_entrega', 'excluir', 'fotos'";
     for (const fonte of [sql, baseline]) expect(fonte).toContain(todas);
     expect(baseline.match(/add constraint acervo_previas_acao_check/g)).toHaveLength(1);
+  });
+});
+
+describe("CERCA: 9010 (lote6, fotos sem teto)", () => {
+  const RAIZ = process.cwd();
+  const nome = readdirSync(path.join(RAIZ, "supabase/migrations")).find((x) => /_9010_acervo_fotos_sem_teto/.test(x));
+  const sql = readFileSync(path.join(RAIZ, "supabase/migrations", nome ?? "inexistente"), "utf8");
+  const baseline = readFileSync(path.join(RAIZ, "supabase/baseline.sql"), "utf8");
+  const acervo = readFileSync(path.join(RAIZ, "lib/acervo/acervo.ts"), "utf8");
+  it("a migration tira o CHECK de 5 e o baseline não o recria em lugar nenhum", () => {
+    expect(sql).toContain("drop constraint if exists catalog_products_fotos_no_maximo_5");
+    expect(baseline).toContain("drop constraint if exists catalog_products_fotos_no_maximo_5");
+    expect(baseline).not.toMatch(/add constraint catalog_products_fotos_no_maximo_5/);
+    expect(baseline).toContain("fork elllo: fotos sem teto por peça (migration 9010)");
+  });
+  it("o acervo não conta mais fotos por peça (nem na prévia, nem no gravar)", () => {
+    expect(acervo).not.toMatch(/FOTOS_POR_PECA|fotos_demais|cardinality\(cp\.fotos\), 0\) \+/);
   });
 });

@@ -44,7 +44,7 @@ import { ehFeriadoNacionalNoFuso } from "@/lib/agent-engine/agent/feriado-nacion
 import { fusoDaOrganizacao } from "@/lib/agent-engine/agent/fuso-da-org";
 import { extensaoDe } from "@/lib/branding/logo-arquivo";
 
-import { conferirFoto, FOTOS_POR_PECA } from "./fotos-do-acervo";
+import { conferirFoto } from "./fotos-do-acervo";
 
 type Db = Pick<pg.Pool, "query" | "connect">;
 type Consulta = Pick<pg.Pool, "query">;
@@ -324,7 +324,6 @@ function conferirCadastro(entrada: DadosDoCadastro, fotos: Uint8Array[]): { ok: 
   const locacao = entrada.uso === "venda" ? null : (entrada.preco_locacao_centavos ?? null);
   if (entrada.uso !== "locacao" && venda == null) return falha("falta_preco", 422, "Falta o preço de venda (em centavos).");
   if (entrada.uso !== "venda" && locacao == null) return falha("falta_preco", 422, "Falta o preço de locação (em centavos).");
-  if (fotos.length > FOTOS_POR_PECA) return falha("fotos_demais", 422, `Cada peça tem no máximo ${FOTOS_POR_PECA} fotos.`);
   const conferidas: FotoConferida[] = [];
   for (const [i, bytes] of fotos.entries()) {
     const c = conferirFoto(bytes);
@@ -537,7 +536,7 @@ export async function previaCadastroLote(
       // O espelho no catálogo e as fotos de cada peça já ficam prontos aqui: o gravar faz tudo numa ida só ao banco.
       pecas: doLote.map(({ sugerido: _s, n_fotos: _n, ...d }, i) => {
         const e = espelhoNoCatalogo(d);
-        const daPeca = planos[i]!.fotos.map((x) => x.caminho).slice(0, FOTOS_POR_PECA);
+        const daPeca = planos[i]!.fotos.map((x) => x.caminho);
         return { ...d, nome_no_catalogo: e.nome, descricao_no_catalogo: e.descricao || null, preco_cents: e.preco_cents, fotos: daPeca };
       }),
     },
@@ -600,7 +599,7 @@ export async function previaExcluir(db: Db, org: string, codigoBruto: string, to
 export type ModoDasFotos = "acrescentar" | "trocar";
 
 /**
- * Fotos depois do cadastro: `acrescentar` soma às da peça (no máximo FOTOS_POR_PECA no total); `trocar` põe estas no
+ * Fotos depois do cadastro: `acrescentar` soma às da peça (sem teto desde o lote6); `trocar` põe estas no
  * lugar. Confere cada foto como o cadastro, sobe todas ao mesmo tempo e guarda a prévia. O gravar troca a lista em
  * `catalog_products.fotos` num comando só. 2 idas ao banco.
  *
@@ -617,7 +616,6 @@ export async function previaFotos(
 ): Promise<Previa | Falha> {
   void limparPreviasVencidas(db, armazem, org).catch(() => 0);
   if (fotos.length < 1 && entrada.modo !== "trocar") return falha("sem_fotos", 422, "Mande pelo menos uma foto.");
-  if (fotos.length > FOTOS_POR_PECA) return falha("fotos_demais", 422, `Cada peça tem no máximo ${FOTOS_POR_PECA} fotos.`);
   const conferidas: FotoConferida[] = [];
   for (const [i, bytes] of fotos.entries()) {
     const c = conferirFoto(bytes);
@@ -627,10 +625,7 @@ export async function previaFotos(
   const codigo = normalizarCodigo(entrada.codigo);
   const l = codigo ? await pecaPorCodigo(db, org, codigo) : null;
   if (!l) return falha("peca_inexistente", 404, "Não achei peça com esse código.");
-  const antes = entrada.modo === "trocar" ? 0 : Number(l.n_fotos ?? 0);
-  if (antes + conferidas.length > FOTOS_POR_PECA) {
-    return falha("fotos_demais", 422, `Cada peça tem no máximo ${FOTOS_POR_PECA} fotos, e esta já tem ${antes}.`);
-  }
+  const antes = entrada.modo === "trocar" ? 0 : Number(l.n_fotos ?? 0); // só para dizer o total na prévia (sem teto)
   const planos = conferidas.map((x) => ({ x, caminho: `${org}/${l.id}/${randomUUID()}.${extensaoDe(x.tipo)}` }));
   const subiu = await Promise.all(planos.map((p) => armazem.subir(p.caminho, p.x.bytes, p.x.tipo).catch(() => false))); // [] quando tira todas
   if (subiu.some((ok) => !ok)) {
@@ -836,7 +831,7 @@ async function aplicarCadastro(c: pg.PoolClient, org: string, d: Record<string, 
     descricao: (d.descricao as string | null) ?? null,
   };
   const e = espelhoNoCatalogo(campos);
-  const fotosDaPeca = fotos.filter((f) => f.startsWith(`${org}/${pecaId}/`)).slice(0, FOTOS_POR_PECA);
+  const fotosDaPeca = fotos.filter((f) => f.startsWith(`${org}/${pecaId}/`));
   await c.query(
     `insert into public.catalog_products
        (id, organization_id, codigo, nome, descricao, categoria, preco_cents, moeda, controla_estoque, quantidade, ativo, origem, fotos)
@@ -892,7 +887,7 @@ async function aplicarCadastroLote(c: pg.PoolClient, org: string, d: Record<stri
       nome_no_catalogo: e.nome,
       descricao_no_catalogo: e.descricao || null,
       preco_cents: e.preco_cents,
-      fotos: fotos.filter((f) => f.startsWith(`${org}/${pecaId}/`)).slice(0, FOTOS_POR_PECA),
+      fotos: fotos.filter((f) => f.startsWith(`${org}/${pecaId}/`)),
     };
   });
   const lote = JSON.stringify(linhas);
@@ -954,14 +949,13 @@ async function aplicarFotos(c: pg.PoolClient, org: string, d: Record<string, unk
     `update public.catalog_products cp
         set fotos = case when $3::text = 'trocar' then $4::text[] else coalesce(cp.fotos, '{}'::text[]) || $4::text[] end
       where cp.organization_id = $1 and cp.id = $2
-        and ($3::text = 'trocar' or coalesce(cardinality(cp.fotos), 0) + cardinality($4::text[]) <= ${FOTOS_POR_PECA})
       returning cp.id, cp.codigo, cardinality(cp.fotos) as n`,
     [org, String(d.peca_id), String(d.modo), fotos],
   );
   const r = rows[0] as { id: string; codigo: string; n: number } | undefined;
   if (r) return { peca: { id: r.id, codigo: r.codigo, fotos: Number(r.n) } };
   if (!(await pecaPorId(c, org, String(d.peca_id)))) return falha("peca_inexistente", 404, "A peça não existe mais.");
-  return mudou(`A peça ganhou fotos depois da prévia e passaria de ${FOTOS_POR_PECA}. Faça a prévia de novo.`);
+  return mudou("A peça mudou depois da prévia. Faça a prévia de novo.");
 }
 
 async function aplicarPublicar(c: pg.PoolClient, org: string, d: Record<string, unknown>): Promise<Aplicado> {
@@ -1146,7 +1140,6 @@ const SQL_GRAVAR_NUMA_IDA = `with p as (
        set fotos = case when f.modo = 'trocar' then f.novas else coalesce(cp.fotos, '{}'::text[]) || f.novas end
       from fotos_pronta f
      where cp.organization_id = $1::uuid and cp.id = f.peca_id
-       and (f.modo = 'trocar' or coalesce(cardinality(cp.fotos), 0) + cardinality(f.novas) <= ${FOTOS_POR_PECA})
     returning cp.id, cp.codigo, cardinality(cp.fotos) as n
   ),
   novo_fotos as (
@@ -1197,7 +1190,7 @@ async function gravarNumaIda(db: Consulta, org: string, idPrevia: string): Promi
   if (r.acao === "fotos") {
     if (Number(r.marcadas) === 1 && r.novo) return { ok: true, acao: r.acao, repetido: false, ...r.novo };
     if (!r.fotos_peca_existe) return falha("peca_inexistente", 404, "A peça não existe mais.");
-    return mudou(`A peça ganhou fotos depois da prévia e passaria de ${FOTOS_POR_PECA}. Faça a prévia de novo.`);
+    return mudou("A peça mudou depois da prévia. Faça a prévia de novo.");
   }
   if (r.tomado != null) {
     const i = Number(r.tomado) - 1;
