@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { corpoDoEnvio } from "../edge/crm/send-message";
 import {
   enviarComFotos,
+  esquecerFaltaDaViewDasFotos,
   LIMITE_DA_LEGENDA,
   prepararFotosDoProduto,
   type FotoParaEnvio,
@@ -76,6 +77,88 @@ describe("prepararFotosDoProduto — a foto do catálogo vai para a pasta da con
 
     expect(r.ok && r.fotos.map((f) => f.mime)).toEqual(["image/png"]);
     expect(r.ok && r.tinha).toBe(2);
+  });
+});
+
+describe("prepararFotosDoProduto — peça sem foto própria manda as fotos da cor (lote5)", () => {
+  const GUARDIA = "bbbbbbbb-0000-4000-8000-000000000009";
+  const DA_COR_1 = `${ORG}/${GUARDIA}/11111111-2222-4333-8444-555555555555.jpg`;
+  const DA_COR_2 = `${ORG}/${GUARDIA}/66666666-7777-4888-8999-000000000000.png`;
+
+  /** Banco com a view `gestao.fotos_da_peca` (a loja) ou sem ela (`view` = erro que o Postgres daria). */
+  function bancoComView(
+    produto: { id: string; fotos: string[] | null } | null,
+    view: { de_peca_id: string; fotos: string[] } | null | { code: string },
+  ) {
+    const query = vi.fn(async (sql: string, _valores: unknown[]) => {
+      if (sql.includes("gestao.fotos_da_peca")) {
+        if (view && "code" in view) throw Object.assign(new Error("view"), view);
+        return { rows: view ? [view] : [] };
+      }
+      return { rows: produto ? [produto] : [] };
+    });
+    return { db: { query } as never, query };
+  }
+  const daView = (query: ReturnType<typeof vi.fn>) => query.mock.calls.filter(([sql]) => String(sql).includes("gestao.fotos_da_peca"));
+
+  beforeEach(() => esquecerFaltaDaViewDasFotos());
+
+  it("sem foto própria: copia as da guardiã da cor, na ordem, e pergunta à view pela peça na organização", async () => {
+    const { db, query } = bancoComView({ id: PRODUTO, fotos: [] }, { de_peca_id: GUARDIA, fotos: [DA_COR_1, DA_COR_2] });
+    const copiar = vi.fn(async () => true);
+    const r = await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "M-0012-2" });
+    expect(daView(query).map(([, v]) => v)).toEqual([[ORG, PRODUTO]]);
+    expect(copiar.mock.calls.map(([origem]) => origem)).toEqual([DA_COR_1, DA_COR_2]);
+    expect(r).toMatchObject({ ok: true, tinha: 2 });
+    expect(r.ok && r.fotos.map((f) => f.storagePath)).toEqual([
+      `${ORG}/${CONVERSA}/catalogo-11111111-2222-4333-8444-555555555555.jpg`,
+      `${ORG}/${CONVERSA}/catalogo-66666666-7777-4888-8999-000000000000.png`,
+    ]);
+  });
+
+  it("com foto própria: só as dela, sem ir à view", async () => {
+    const { db, query } = bancoComView({ id: PRODUTO, fotos: [CAPA] }, { de_peca_id: GUARDIA, fotos: [DA_COR_1] });
+    const copiar = vi.fn(async () => true);
+    const r = await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "M-0012-1" });
+    expect(daView(query)).toHaveLength(0);
+    expect(copiar.mock.calls.map(([origem]) => origem)).toEqual([CAPA]);
+    expect(r).toMatchObject({ ok: true, tinha: 1 });
+  });
+
+  it("foto da cor fora da pasta da guardiã (ou de outra organização) nunca é copiada", async () => {
+    const alheia = `${OUTRA_ORG}/${GUARDIA}/11111111-2222-4333-8444-555555555555.jpg`;
+    const deOutraPeca = `${ORG}/${PRODUTO}/66666666-7777-4888-8999-000000000000.png`;
+    const { db } = bancoComView({ id: PRODUTO, fotos: [] }, { de_peca_id: GUARDIA, fotos: [alheia, deOutraPeca, DA_COR_1] });
+    const copiar = vi.fn(async () => true);
+    const r = await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "M-0012-2" });
+    expect(copiar.mock.calls.map(([origem]) => origem)).toEqual([DA_COR_1]);
+    expect(r).toMatchObject({ ok: true, tinha: 1 });
+  });
+
+  it("a view diz que as fotos são da própria peça (sem guardiã): só texto, como hoje", async () => {
+    const { db } = bancoComView({ id: PRODUTO, fotos: [] }, { de_peca_id: PRODUTO, fotos: [] });
+    const copiar = vi.fn(async () => true);
+    expect(await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "X-1" })).toEqual({ ok: true, fotos: [], tinha: 0 });
+    expect(copiar).not.toHaveBeenCalled();
+  });
+
+  it.each(["42P01", "3F000"])("banco SEM a view (CRM do Lucas, erro %s): jeito de hoje, sem erro, e não pergunta de novo a cada envio", async (code) => {
+    const { db, query } = bancoComView({ id: PRODUTO, fotos: null }, { code });
+    const copiar = vi.fn(async () => true);
+    const entrada = { tenantId: ORG, conversationId: CONVERSA, codigo: "IP15" };
+    expect(await prepararFotosDoProduto(db, copiar, entrada)).toEqual({ ok: true, fotos: [], tinha: 0 });
+    expect(await prepararFotosDoProduto(db, copiar, entrada)).toEqual({ ok: true, fotos: [], tinha: 0 });
+    expect(daView(query)).toHaveLength(1);
+    expect(copiar).not.toHaveBeenCalled();
+  });
+
+  it("outro erro da view (passageiro): jeito de hoje, e tenta a view de novo no próximo envio", async () => {
+    const { db, query } = bancoComView({ id: PRODUTO, fotos: [] }, { code: "57014" });
+    const copiar = vi.fn(async () => true);
+    const entrada = { tenantId: ORG, conversationId: CONVERSA, codigo: "IP15" };
+    expect(await prepararFotosDoProduto(db, copiar, entrada)).toEqual({ ok: true, fotos: [], tinha: 0 });
+    expect(await prepararFotosDoProduto(db, copiar, entrada)).toEqual({ ok: true, fotos: [], tinha: 0 });
+    expect(daView(query)).toHaveLength(2);
   });
 });
 

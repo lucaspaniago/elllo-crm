@@ -603,6 +603,9 @@ export type ModoDasFotos = "acrescentar" | "trocar";
  * Fotos depois do cadastro: `acrescentar` soma às da peça (no máximo FOTOS_POR_PECA no total); `trocar` põe estas no
  * lugar. Confere cada foto como o cadastro, sobe todas ao mesmo tempo e guarda a prévia. O gravar troca a lista em
  * `catalog_products.fotos` num comando só. 2 idas ao banco.
+ *
+ * `trocar` sem foto nenhuma (lote5) tira todas: o gravar deixa `catalog_products.fotos = '{}'`. O site tira uma ou
+ * várias mandando de volta, com `trocar`, as que ficam. `acrescentar` continua pedindo pelo menos uma.
  */
 export async function previaFotos(
   db: Db,
@@ -613,7 +616,7 @@ export async function previaFotos(
   tokenId: string | null,
 ): Promise<Previa | Falha> {
   void limparPreviasVencidas(db, armazem, org).catch(() => 0);
-  if (fotos.length < 1) return falha("sem_fotos", 422, "Mande pelo menos uma foto.");
+  if (fotos.length < 1 && entrada.modo !== "trocar") return falha("sem_fotos", 422, "Mande pelo menos uma foto.");
   if (fotos.length > FOTOS_POR_PECA) return falha("fotos_demais", 422, `Cada peça tem no máximo ${FOTOS_POR_PECA} fotos.`);
   const conferidas: FotoConferida[] = [];
   for (const [i, bytes] of fotos.entries()) {
@@ -629,7 +632,7 @@ export async function previaFotos(
     return falha("fotos_demais", 422, `Cada peça tem no máximo ${FOTOS_POR_PECA} fotos, e esta já tem ${antes}.`);
   }
   const planos = conferidas.map((x) => ({ x, caminho: `${org}/${l.id}/${randomUUID()}.${extensaoDe(x.tipo)}` }));
-  const subiu = await Promise.all(planos.map((p) => armazem.subir(p.caminho, p.x.bytes, p.x.tipo).catch(() => false)));
+  const subiu = await Promise.all(planos.map((p) => armazem.subir(p.caminho, p.x.bytes, p.x.tipo).catch(() => false))); // [] quando tira todas
   if (subiu.some((ok) => !ok)) {
     const subiram = planos.filter((_, i) => subiu[i]).map((p) => p.caminho);
     if (subiram.length > 0) await armazem.apagar(subiram).catch(() => undefined);

@@ -194,10 +194,24 @@ describe("previa_fotos", () => {
     expect(estado.pecas[0]!.fotos).toEqual(subidas);
   });
 
+  it("trocar sem foto nenhuma (lote5): tira todas, sem subir nada; o gravar deixa a peça com 0", async () => {
+    const x = peca("M-0012-2", { fotos: ["a", "b", "c"] });
+    estado.pecas.push(x);
+    const pv = await previaFotos(db, armazem, ORG, { codigo: "M-0012-2", modo: "trocar" }, [], "tok");
+    expect(pv).toMatchObject({ ok: true, vai_gravar: { codigo: "M-0012-2", modo: "trocar", fotos: 0 } });
+    expect(subidas).toHaveLength(0);
+    expect(estado.pecas[0]!.fotos).toEqual(["a", "b", "c"]);
+    comandos = 0;
+    expect(await gravarPrevia(db, ORG, idDe(pv))).toEqual({ ok: true, acao: "fotos", repetido: false, peca: { id: x.id, codigo: "M-0012-2", fotos: 0 } });
+    expect(comandos).toBe(1);
+    expect(estado.pecas[0]!.fotos).toEqual([]);
+    expect(await gravarPrevia(db, ORG, idDe(pv))).toMatchObject({ ok: true, repetido: true, peca: { fotos: 0 } });
+  });
+
   it("passaria de 5, sem foto, foto grande ou que não é imagem: recusa antes de subir", async () => {
     estado.pecas.push(peca("M-0012-1", { fotos: ["a", "b", "c", "d"] }));
     expect(await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "acrescentar" }, [png(), png()], "tok")).toMatchObject({ ok: false, erro: "fotos_demais", status: 422 });
-    expect(await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "trocar" }, [], "tok")).toMatchObject({ ok: false, erro: "sem_fotos" });
+    expect(await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "acrescentar" }, [], "tok")).toMatchObject({ ok: false, erro: "sem_fotos" });
     expect(await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "trocar" }, [png(FOTO_BYTES_MAXIMO + 1)], "tok")).toMatchObject({ ok: false, erro: "foto_grande", status: 413 });
     expect(await previaFotos(db, armazem, ORG, { codigo: "M-0012-1", modo: "trocar" }, [new Uint8Array(64)], "tok")).toMatchObject({ ok: false, status: 415 });
     expect(await previaFotos(db, armazem, ORG, { codigo: "NADA-1", modo: "trocar" }, [png()], "tok")).toMatchObject({ ok: false, erro: "peca_inexistente", status: 404 });
