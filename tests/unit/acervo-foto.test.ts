@@ -139,9 +139,17 @@ describe("GET /api/v1/acervo/foto", () => {
     expect((await pedir("codigo=A-0007&n=0&so_publicada=1")).status).toBe(302);
   });
 
+  it("mais de 5 fotos (lote6): a 6ª em diante também sai; posição além da lista, 404", async () => {
+    token(["mcp:read"]);
+    peca({ fotos: Array.from({ length: 12 }, () => CAMINHO) });
+    expect((await pedir("codigo=A-0007&n=5")).status).toBe(302);
+    expect((await pedir("codigo=A-0007&n=11")).status).toBe(302);
+    expect((await pedir("codigo=A-0007&n=12")).status).toBe(404);
+  });
+
   it("parâmetro inválido: 400", async () => {
     token(["mcp:read"]);
-    for (const qs of ["n=0", "codigo=A-0007&n=5", "codigo=A-0007&n=x", "codigo=A-0007&so_publicada=sim"]) {
+    for (const qs of ["n=0", "codigo=A-0007&n=10000", "codigo=A-0007&n=x", "codigo=A-0007&n=-1", "codigo=A-0007&so_publicada=sim"]) {
       expect((await pedir(qs)).status, qs).toBe(400);
     }
   });

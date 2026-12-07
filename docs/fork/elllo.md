@@ -427,12 +427,20 @@ Hermes (D0–D3); aqui a ficha é `lead_notes`.
   uma vez só (repetir devolve `repetido: true`); se algo mudou, `mudou_desde_a_previa` e nada grava. Leituras sem
   prévia: `disponibilidade {data_evento}` e `consultar`.
 - **Peça:** código sugerido `A-0001…` (ou o informado), modelo, cor, tamanho, uso (venda/locacao/ambos), preços em
-  centavos, descrição, observações, até 5 fotos. Nasce `disponivel` e não publicada. Mesmo modelo+cor+tamanho = aviso.
+  centavos, descrição, observações, fotos (sem teto por peça desde o lote6, 07/12/2026; antes eram 5). Nasce `disponivel` e não publicada. Mesmo modelo+cor+tamanho = aviso.
   Espelho em `catalog_products` (mesmo id, `origem = 'acervo'`, o painel abre só leitura): `ativo` = publicada,
   `quantidade` = 1 só quando disponível; em "ambos" o preço do catálogo é o da locação.
 - **Fotos:** o contêiner não tem `sharp`, então o CRM NÃO reduz: confere JPG/PNG pela assinatura, até 1600 px no lado
   maior (cabeçalho IHDR/SOFn) e 800 KB (`lib/acervo/fotos-do-acervo.ts`). Sobem na prévia para
   `catalog-photos/<org>/<id da peça>/`; prévia vencida sem gravar tem as fotos apagadas na próxima prévia.
+- **Sem teto de fotos (lote6, migration 9010):** o acervo não conta fotos por peça; um envio tem até 48 MiB
+  (`TETO_DO_CORPO_DO_ACERVO`), e mais que isso vai em partes (`previa_fotos` com `acrescentar`). O CHECK
+  `catalog_products_fotos_no_maximo_5` da 0390 sai; a tela de produtos do autor continua pondo até 5 pela rota dela.
+- **Fotos pela view (lote5/lote6):** quando o banco tem `gestao.fotos_da_peca` (só o da loja), a Valentina manda o
+  que a view der para a peça (próprias, do tamanho ou da cor: a lista da guardiã guarda `[cor | tamanho | próprias]`);
+  sem a view, ou sem linha nela, só as próprias. O contrato é `organization_id`, `peca_id`, `fotos`; cada caminho tem de
+  ser `<org>/<uuid de uma peça>/<arquivo>` desta organização, então a view pode trocar de nível (cor, tamanho,
+  unidade) sem mudar o CRM.
 - **Status e reserva:** cada troca grava `acervo_status_historico`; entrar em `alugada` soma `vezes_alugada`;
   `vendida` despublica. Reserva: retirada = evento − 1 dia; devolução = primeiro dia útil depois (sem fim de semana
   nem feriado nacional, fuso da org); [retirada, devolução] fechado não pode encostar noutra reserva ativa.
@@ -494,6 +502,10 @@ Os seis blocos estão no `supabase/baseline.sql` **logo depois do bloco da 0687*
 
 1. `git fetch` e `git rebase <tag ou main do upstream>` no ramo `elllo`.
 2. Conflitos esperados e onde olhar:
+   - `supabase/baseline.sql`, bloco da **0390** (fotos no catálogo): o fork tira dali o `add constraint
+     catalog_products_fotos_no_maximo_5` (9010, lote6). Se o upstream mexer nesse bloco, mantenha o drop e NÃO
+     recrie o CHECK — recriá-lo falha em peça com mais de 5 fotos. A CERCA da 9010 em
+     `tests/unit/acervo-excluir-e-fotos.test.ts` reprova se ele voltar.
    - `supabase/baseline.sql`: os três blocos do fork ficam colados ao fim do bloco
      da 0687. Se o upstream acrescentar blocos depois dele, mantenha os do fork
      **antes da VARREDURA anon**.
