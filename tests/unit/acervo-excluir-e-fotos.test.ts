@@ -22,8 +22,27 @@ let previas: Map<string, { acao: string; dados: Record<string, unknown>; fotos: 
 let n = 0;
 const uuid = () => `00000000-0000-4000-9000-${String(++n).padStart(12, "0")}`;
 
-function query(sql: string, p: unknown[] = []): { rows: unknown[] } {
+function query(sql: string, p: unknown[] = []): { rows: unknown[] } | Array<{ rows: unknown[] }> {
   const s = sql.replace(/\s+/g, " ").trim();
+  if (s.startsWith("-- acervo lote7: gravar com trava")) {
+    // O gravar do excluir desde o lote7: as travas e a conferência num envio só (o SQL roda de verdade em
+    // tests/invariants/acervo-lote7-com-postgres.test.ts); aqui, a regra dele sobre o estado.
+    const v = previas.get(/and id = '([0-9a-f-]{36})'::uuid for update;/.exec(sql)![1]!);
+    const tres = (rows: unknown[]) => [{ rows: [] }, { rows: [] }, { rows }];
+    if (!v) return tres([]);
+    const base = { acao: v.acao, gravada_em: v.gravada_em, resultado: v.resultado, vencida: false, pronta: true, sumidas: [] as string[], barradas: [] as string[], novo: null as unknown, marcadas: "0" };
+    if (v.gravada_em) return tres([base]);
+    const x = estado.pecas.find((q) => q.id === v.dados.peca_id);
+    if (!x) return tres([{ ...base, sumidas: [String(v.dados.codigo)] }]);
+    if (x.status === "vendida" || x.vezes_alugada > 0 || x.vendida_com_entrega_em != null || estado.reservas.includes(x.id)) {
+      return tres([{ ...base, barradas: [x.codigo] }]);
+    }
+    estado.pecas = estado.pecas.filter((q) => q.id !== x.id);
+    const novo = { peca: { id: x.id, codigo: x.codigo, excluida: true } };
+    v.gravada_em = new Date();
+    v.resultado = novo;
+    return tres([{ ...base, novo, marcadas: "1" }]);
+  }
   if (s === "begin") {
     salvo = JSON.stringify(estado);
     return { rows: [] };
@@ -41,10 +60,6 @@ function query(sql: string, p: unknown[] = []): { rows: unknown[] } {
   if (s.startsWith("select ap.id, ap.codigo, ap.status, ap.vezes_alugada, ap.vendida_com_entrega_em, exists (")) {
     const x = estado.pecas.find((q) => q.codigo === p[1]);
     return { rows: x ? [{ ...x, tem_reserva: estado.reservas.includes(x.id) }] : [] };
-  }
-  if (s.startsWith("select ap.id, ap.codigo, ap.status, ap.vezes_alugada, ap.vendida_com_entrega_em from public.acervo_pecas ap") && s.endsWith("for update")) {
-    const x = estado.pecas.find((q) => q.id === p[1]);
-    return { rows: x ? [x] : [] };
   }
   if (s.startsWith("select ap.id, ap.codigo, ap.modelo")) {
     const x = estado.pecas.find((q) => (s.includes("ap.codigo = $2") ? q.codigo === p[1] : q.id === p[1]));
@@ -65,14 +80,8 @@ function query(sql: string, p: unknown[] = []): { rows: unknown[] } {
     v.resultado = JSON.parse(String(p[1]));
     return { rows: [] };
   }
-  if (s.startsWith("delete from public.catalog_products cp")) {
-    const id = String(p[1]);
-    if (estado.reservas.includes(id)) return { rows: [] };
-    estado.pecas = estado.pecas.filter((x) => x.id !== id);
-    return { rows: [{ id }] };
-  }
   if (s.startsWith("with p as (")) {
-    // O comando único do gravar: aqui, o ramo das fotos (o excluir vai pelo caminho de sempre).
+    // O comando único do gravar: aqui, o ramo das fotos (o excluir vai pelo gravar com trava, acima).
     const v = previas.get(String(p[1]));
     if (!v) return { rows: [] };
     const base = { acao: v.acao, gravada_em: v.gravada_em, resultado: v.resultado, vencida: false, pronta: false, tomado: null, tomado_codigo: null, gravadas: "0", novo: null as unknown, marcadas: "0", fotos_peca_existe: false };
@@ -134,7 +143,9 @@ describe("previa_excluir", () => {
     const pv = await previaExcluir(db, ORG, "m-0012-1", "tok");
     expect(pv).toMatchObject({ ok: true, vai_gravar: { codigo: "M-0012-1", excluida: true } });
     expect(estado.pecas).toHaveLength(2);
+    comandos = 0;
     const g = await gravarPrevia(db, ORG, idDe(pv));
+    expect(comandos).toBe(1); // lote7: era begin, prévia, trava, delete, marca e commit (6 idas, ~735 ms na loja)
     expect(g).toEqual({ ok: true, acao: "excluir", repetido: false, peca: { id: x.id, codigo: "M-0012-1", excluida: true } });
     expect(estado.pecas.map((q) => q.codigo)).toEqual(["M-0012-2"]);
     expect(await gravarPrevia(db, ORG, idDe(pv))).toMatchObject({ ok: true, acao: "excluir", repetido: true, peca: { excluida: true } });
