@@ -20,7 +20,8 @@
  *   - `previa_datas_reserva` {reserva_id, retirada, devolucao} (9007)
  *   - `previa_venda_com_entrega` {codigo, marcar?: true|false, motivo?} (9007: vendida, sai depois das locações já marcadas)
  *   - `previa_excluir` {codigo} (lote4, 9009): tira a peça que nunca teve reserva, venda nem locação
- *   - `previa_fotos` {codigo, modo: acrescentar|trocar} + `fotos` (1 a 5) no multipart (lote4, 9009)
+ *   - `previa_fotos` {codigo, modo: acrescentar|trocar} + `fotos` (1 a 5) no multipart (lote4, 9009); `trocar` sem
+ *     foto nenhuma (JSON, sem multipart) tira todas: o gravar deixa a peça com `fotos: 0` (lote5)
  *   - `previa_cadastro_lote` {pecas: [{codigo?, modelo, cor, tamanho, uso, preços?, descricao?, observacoes?}] (1 a 120),
  *                             publicar?: true|false} (lote1, 9008). No multipart, as fotos da peça i vão em `fotos_<i>`
  *     (até 5 por peça, as mesmas regras). Erro numa peça: `{"ok":false,…,"peca":i}` e nada guardado. O `gravar`

@@ -104,6 +104,46 @@ export function copiarFotoNoStorage(log: Log): CopiarFoto {
   };
 }
 
+/**
+ * Fotos da cor (lote5, pedido do site da Martinica, rodada 7). Na loja, as fotos da COR de um modelo moram numa peça
+ * dessa cor, a "guardiã"; as outras peças da cor podem não ter foto própria. A view `gestao.fotos_da_peca` (só no
+ * banco da loja) diz, para cada peça, de qual peça são as fotos que ela mostra: a própria, ou a guardiã da cor.
+ *
+ * Banco sem a view (o CRM do Lucas não tem o schema `gestao`): fica o jeito de sempre, só as fotos da peça. A falta
+ * é lembrada por um tempo, para não perguntar ao banco a cada envio.
+ */
+const VIEW_DAS_FOTOS_DA_COR = 'gestao.fotos_da_peca';
+const SEM_VIEW_POR_MS = 10 * 60_000;
+let semViewAte = 0;
+
+/** Só para os testes: esquece que o banco não tinha a view. */
+export function esquecerFaltaDaViewDasFotos(): void {
+  semViewAte = 0;
+}
+
+async function fotosDaCor(
+  db: Queryable,
+  tenantId: string,
+  pecaId: string,
+): Promise<{ dono: string; fotos: string[] } | null> {
+  if (Date.now() < semViewAte) return null;
+  try {
+    const { rows } = await db.query<{ de_peca_id: string | null; fotos: string[] | null }>(
+      `select de_peca_id, fotos from ${VIEW_DAS_FOTOS_DA_COR} where organization_id = $1 and peca_id = $2`,
+      [tenantId, pecaId],
+    );
+    const r = rows[0];
+    if (!r?.de_peca_id || r.de_peca_id === pecaId) return null;
+    return { dono: r.de_peca_id, fotos: r.fotos ?? [] };
+  } catch (e) {
+    // 42P01: a view (ou o schema) não existe neste banco; 3F000: schema não existe. Qualquer outro erro também
+    // degrada para o jeito de sempre, sem lembrar (pode ser passageiro).
+    const code = (e as { code?: string }).code;
+    if (code === '42P01' || code === '3F000') semViewAte = Date.now() + SEM_VIEW_POR_MS;
+    return null;
+  }
+}
+
 export type FotosPreparadas =
   | { ok: true; fotos: FotoParaEnvio[]; tinha: number }
   | { ok: false; code: 'produto_nao_encontrado'; message: string };
@@ -115,6 +155,9 @@ export type FotosPreparadas =
  * qualquer coisa: o modelo corrige o código e tenta de novo. Foto que não copia
  * NÃO derruba o envio — ela fica de fora e o texto sai (degradar para só texto);
  * `tinha` deixa quem chama dizer ao modelo que faltou foto.
+ *
+ * Produto sem foto própria (lote5): as fotos da cor, quando o banco tem a view
+ * `gestao.fotos_da_peca` (ver `fotosDaCor`). Só nesse caso há uma segunda ida ao banco.
  */
 export async function prepararFotosDoProduto(
   db: Queryable,
@@ -135,11 +178,16 @@ export async function prepararFotosDoProduto(
         '`codigo` que crm_search_products devolveu, ou envie sem produto_codigo.',
     };
   }
-  // Só caminho que é DESTE produto: a linha é gravável pelo PostgREST e a cópia
-  // é por service role — sem o filtro, sairia foto de outra organização.
-  const deste = (produto.fotos ?? []).filter((c) =>
-    fotoPertenceAoProduto(c, input.tenantId, produto.id),
-  );
+  let dono = produto.id;
+  let caminhos = produto.fotos ?? [];
+  if (caminhos.length === 0) {
+    const daCor = await fotosDaCor(db, input.tenantId, produto.id);
+    if (daCor) ({ dono, fotos: caminhos } = daCor);
+  }
+  // Só caminho que é do DONO das fotos (o produto, ou a guardiã da cor): a linha
+  // é gravável pelo PostgREST e a cópia é por service role — sem o filtro,
+  // sairia foto de outra organização.
+  const deste = caminhos.filter((c) => fotoPertenceAoProduto(c, input.tenantId, dono));
   const fotos: FotoParaEnvio[] = [];
   for (const origem of deste) {
     const destino = `${input.tenantId}/${input.conversationId}/catalogo-${origem.split('/').pop()}`;
