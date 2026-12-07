@@ -169,6 +169,17 @@ describe("POST /api/v1/acervo — previa_cadastro_lote (rota)", () => {
     expect((await multipart({ acao: "previa_publicar", codigo: "AUR-1" }, [["fotos", 1000]])).status).toBe(400);
   });
 
+  it("previa_fotos trocar sem foto (lote5): JSON puro chega à regra com a lista vazia", async () => {
+    previaFotos.mockReset().mockResolvedValue({ ok: true, id_previa: PREVIA, expira_em: "x", vai_gravar: { codigo: "AUR-1", modo: "trocar", fotos: 0 } });
+    const r = await json({ acao: "previa_fotos", codigo: "AUR-1", modo: "trocar" });
+    expect(r.status).toBe(200);
+    const [, , org, entrada, fotos] = previaFotos.mock.calls[0]!;
+    expect(org).toBe(ORG);
+    expect(entrada).toMatchObject({ codigo: "AUR-1", modo: "trocar" });
+    expect(fotos as unknown[]).toHaveLength(0);
+    expect(await r.json()).toMatchObject({ ok: true, vai_gravar: { fotos: 0 } });
+  });
+
   it("acima do teto do lote: 413 sem chegar à regra", async () => {
     const quarentaEUma = Array.from({ length: 8 * FOTOS_POR_PECA + 1 }, (_, k): [string, number] => [`fotos_${k % 8}`, FOTO_BYTES_MAXIMO]);
     const r = await multipart(lote(8), quarentaEUma);
