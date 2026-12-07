@@ -226,7 +226,10 @@ type AcaoDaPrevia =
   | "datas_reserva"
   | "venda_com_entrega"
   | "excluir"
-  | "fotos";
+  | "fotos"
+  | "excluir_lote"
+  | "editar"
+  | "editar_lote";
 export type Previa = { ok: true; id_previa: string; expira_em: string; vai_gravar: Record<string, unknown>; [k: string]: unknown };
 
 async function guardarPrevia(db: Consulta, org: string, acao: AcaoDaPrevia, dados: Record<string, unknown>, fotos: string[], tokenId: string | null) {
@@ -254,6 +257,8 @@ function lembrarAcao(id: string, acao: AcaoDaPrevia) {
   }
 }
 const ACOES_NUMA_IDA = new Set<AcaoDaPrevia>(["cadastro_lote", "fotos"]);
+/** O gravar destas vai numa ida só, com as travas antes da conferência (lote7): ver `gravarComTrava`. */
+const ACOES_COM_TRAVA = new Set<AcaoDaPrevia>(["excluir", "excluir_lote", "editar", "editar_lote"]);
 
 /** Apaga as prévias vencidas que nunca foram gravadas, e as fotos que elas subiram. */
 export async function limparPreviasVencidas(db: Consulta, armazem: Armazem, org: string): Promise<number> {
@@ -596,6 +601,182 @@ export async function previaExcluir(db: Db, org: string, codigoBruto: string, to
   return { ok: true, ...p, vai_gravar: { codigo: l.codigo, excluida: true } };
 }
 
+// excluir e editar em lote (lote7, 07/12/2026: 22 peças de um modelo saíam em 23 pares prévia + gravar, ~37 s)
+
+/** Normaliza a lista de códigos, sem repetir, na ordem dada. `null` = algum código fora da forma. */
+function codigosDoLote(brutos: string[]): { codigos: string[] } | { invalido: string } {
+  const codigos: string[] = [];
+  for (const b of brutos) {
+    const c = normalizarCodigo(b);
+    if (!c) return { invalido: b };
+    if (!codigos.includes(c)) codigos.push(c);
+  }
+  return { codigos };
+}
+
+const naOrdem = (codigos: string[], achados: Set<string>) => codigos.filter((c) => !achados.has(c));
+
+/**
+ * Tirar VÁRIAS peças de uma vez: a mesma regra da `previa_excluir`, para a lista toda. Tudo ou nada: se alguma não
+ * existe ou já teve reserva, venda ou locação, nada fica guardado e a resposta diz quais (`codigos`). 2 idas ao banco
+ * para o lote todo; o gravar é 1 (`gravarComTrava`).
+ */
+export async function previaExcluirLote(db: Db, org: string, codigosBrutos: string[], tokenId: string | null): Promise<Previa | Falha> {
+  if (codigosBrutos.length < 1 || codigosBrutos.length > LOTE_MAXIMO) return falha("lote_invalido", 422, `O lote tem de 1 a ${LOTE_MAXIMO} peças.`);
+  const lista = codigosDoLote(codigosBrutos);
+  if ("invalido" in lista) return falha("codigo_invalido", 422, `Código fora da forma: ${lista.invalido.slice(0, 40)}.`);
+  const { codigos } = lista;
+  const { rows } = await db.query(
+    `select ap.id, ap.codigo,
+            (ap.status = 'vendida' or ap.vezes_alugada > 0 or ap.vendida_com_entrega_em is not null
+             or exists (select 1 from public.acervo_reservas r where r.organization_id = ap.organization_id and r.peca_id = ap.id)) as com_historico
+       from public.acervo_pecas ap where ap.organization_id = $1 and ap.codigo = any($2::text[])`,
+    [org, codigos],
+  );
+  const achadas = new Map((rows as Array<{ id: string; codigo: string; com_historico: boolean }>).map((r) => [r.codigo, r]));
+  const faltam = naOrdem(codigos, new Set(achadas.keys()));
+  if (faltam.length > 0) return falha("peca_inexistente", 404, `Não achei: ${faltam.join(", ")}.`, { codigos: faltam });
+  const presas = codigos.filter((c) => achadas.get(c)!.com_historico);
+  if (presas.length > 0) {
+    return falha("peca_com_historico", 409, `Já tiveram reserva ou venda: ${presas.join(", ")}. Nenhuma peça saiu.`, { codigos: presas });
+  }
+  const pecas = codigos.map((c) => ({ peca_id: achadas.get(c)!.id, codigo: c }));
+  const p = await guardarPrevia(db, org, "excluir_lote", { pecas }, [], tokenId);
+  return { ok: true, ...p, vai_gravar: { quantidade: codigos.length, codigos, excluidas: true } };
+}
+
+/** Os campos que o `previa_editar` muda (os nomes da rota). Ausente = não muda; `null` apaga onde a coluna aceita. */
+export const CAMPOS_EDITAVEIS = [
+  "modelo",
+  "cor",
+  "tamanho",
+  "uso",
+  "preco_venda_centavos",
+  "preco_locacao_centavos",
+  "descricao",
+  "observacoes",
+] as const;
+type CampoEditavel = (typeof CAMPOS_EDITAVEIS)[number];
+export type DadosDaEdicao = { codigo: string } & Partial<{
+  modelo: string;
+  cor: string;
+  tamanho: string;
+  uso: Uso;
+  preco_venda_centavos: number | null;
+  preco_locacao_centavos: number | null;
+  descricao: string | null;
+  observacoes: string | null;
+}>;
+type ValoresDaPeca = Pick<Peca, CampoEditavel>;
+
+const valoresDe = (p: Peca): ValoresDaPeca => ({
+  modelo: p.modelo,
+  cor: p.cor,
+  tamanho: p.tamanho,
+  uso: p.uso,
+  preco_venda_centavos: p.preco_venda_centavos,
+  preco_locacao_centavos: p.preco_locacao_centavos,
+  descricao: p.descricao,
+  observacoes: p.observacoes,
+});
+
+/** Os valores depois da edição, com as regras do cadastro (o uso decide quais preços existem e quais faltam). */
+function aplicarEdicao(antes: ValoresDaPeca, e: DadosDaEdicao): { ok: true; depois: ValoresDaPeca } | Falha {
+  const veio = (k: CampoEditavel) => Object.prototype.hasOwnProperty.call(e, k) && e[k] !== undefined;
+  const d: ValoresDaPeca = { ...antes };
+  for (const [k, max] of [["modelo", 120], ["cor", 60], ["tamanho", 30]] as const) {
+    if (!veio(k)) continue;
+    const t = limparTexto(e[k] ?? null);
+    if (!t) return falha("faltam_dados", 422, "Modelo, cor e tamanho não ficam vazios.");
+    d[k] = t.slice(0, max);
+  }
+  if (veio("uso")) {
+    if (!USOS.includes(e.uso as Uso)) return falha("uso_invalido", 422, "Uso é venda, locacao ou ambos.");
+    d.uso = e.uso as Uso;
+  }
+  for (const k of ["preco_venda_centavos", "preco_locacao_centavos"] as const) {
+    if (!veio(k)) continue;
+    const v = e[k] ?? null;
+    if (v !== null && (!Number.isInteger(v) || v < 0 || v > 100_000_000)) return falha("preco_invalido", 422, "Preço em centavos, inteiro e sem sinal.");
+    d[k] = v;
+  }
+  if (veio("descricao")) d.descricao = limparTexto(e.descricao ?? null)?.slice(0, 1000) ?? null;
+  if (veio("observacoes")) d.observacoes = limparTexto(e.observacoes ?? null)?.slice(0, 2000) ?? null;
+  if (d.uso === "locacao") d.preco_venda_centavos = null;
+  if (d.uso === "venda") d.preco_locacao_centavos = null;
+  if (d.uso !== "locacao" && d.preco_venda_centavos == null) return falha("falta_preco", 422, "Falta o preço de venda (em centavos).");
+  if (d.uso !== "venda" && d.preco_locacao_centavos == null) return falha("falta_preco", 422, "Falta o preço de locação (em centavos).");
+  return { ok: true, depois: d };
+}
+
+/**
+ * Editar VÁRIAS peças de uma vez (preço, modelo, cor, tamanho, uso, descrição, observações), cada uma com os seus
+ * campos. Tudo ou nada na prévia e no gravar. Peça em que nada muda fica fora (`sem_mudanca`); se nenhuma muda,
+ * `nada_muda`. Peça vendida não é editada. 2 idas ao banco para o lote todo; o gravar é 1 (`gravarComTrava`), e
+ * confere que nenhuma peça mudou desde a prévia (os 8 campos), senão `mudou_desde_a_previa` e nada grava.
+ */
+export async function previaEditarLote(db: Db, org: string, entrada: { pecas: DadosDaEdicao[] }, tokenId: string | null): Promise<Previa | Falha> {
+  return editarPecas(db, org, entrada.pecas ?? [], tokenId, false);
+}
+
+/** Editar UMA peça: o mesmo do lote, com a resposta de uma peça (o contrato que o site pediu em 30/11). */
+export async function previaEditar(db: Db, org: string, entrada: DadosDaEdicao, tokenId: string | null): Promise<Previa | Falha> {
+  return editarPecas(db, org, [entrada], tokenId, true);
+}
+
+async function editarPecas(db: Db, org: string, entradas: DadosDaEdicao[], tokenId: string | null, uma: boolean): Promise<Previa | Falha> {
+  if (entradas.length < 1 || entradas.length > LOTE_MAXIMO) return falha("lote_invalido", 422, `O lote tem de 1 a ${LOTE_MAXIMO} peças.`);
+  const naPeca = (i: number, f: Falha): Falha => (uma ? f : { ...f, detalhe: `[peça ${i}] ${f.detalhe ?? f.erro}`, extra: { ...(f.extra ?? {}), peca: i } });
+  const codigos: string[] = [];
+  for (const [i, e] of entradas.entries()) {
+    const c = normalizarCodigo(e.codigo ?? "");
+    if (!c) return naPeca(i, falha("codigo_invalido", 422, "O código usa letras, números, ponto, hífen ou sublinhado (até 40)."));
+    const antes = codigos.indexOf(c);
+    if (antes >= 0) return naPeca(i, falha("codigo_repetido_no_lote", 422, `Código repetido no lote: ${c} (já na peça ${antes}).`));
+    codigos.push(c);
+  }
+  const { rows } = await db.query(`${SELECT_PECA} where ap.organization_id = $1 and ap.codigo = any($2::text[])`, [org, codigos]);
+  const porCodigo = new Map((rows as LinhaDaPeca[]).map((l) => [String(l.codigo), l]));
+  const faltam = naOrdem(codigos, new Set(porCodigo.keys()));
+  if (faltam.length > 0) {
+    return uma ? falha("peca_inexistente", 404, "Não achei peça com esse código.") : falha("peca_inexistente", 404, `Não achei: ${faltam.join(", ")}.`, { codigos: faltam });
+  }
+  const vendidas = codigos.filter((c) => porCodigo.get(c)!.status === "vendida");
+  if (vendidas.length > 0) {
+    return uma ? falha("peca_vendida", 409, "Peça vendida não é editada.") : falha("peca_vendida", 409, `Peça vendida não é editada: ${vendidas.join(", ")}.`, { codigos: vendidas });
+  }
+  const pecas: Array<Record<string, unknown>> = [];
+  const mostrar: Array<{ codigo: string; muda: Record<string, { de: unknown; para: unknown }> }> = [];
+  const semMudanca: string[] = [];
+  for (const [i, e] of entradas.entries()) {
+    const l = porCodigo.get(codigos[i]!)!;
+    const antes = valoresDe(pecaDaLinha(l));
+    const r = aplicarEdicao(antes, e);
+    if (!r.ok) return naPeca(i, r);
+    const muda = CAMPOS_EDITAVEIS.filter((k) => antes[k] !== r.depois[k]);
+    if (muda.length === 0) {
+      semMudanca.push(codigos[i]!);
+      continue;
+    }
+    const espelho = espelhoNoCatalogo(r.depois);
+    pecas.push({
+      peca_id: l.id,
+      codigo: codigos[i],
+      antes,
+      depois: r.depois,
+      muda,
+      nome_no_catalogo: espelho.nome,
+      descricao_no_catalogo: espelho.descricao || null,
+      preco_cents: espelho.preco_cents,
+    });
+    mostrar.push({ codigo: codigos[i]!, muda: Object.fromEntries(muda.map((k) => [k, { de: antes[k], para: r.depois[k] }])) });
+  }
+  if (pecas.length === 0) return falha("nada_muda", 422, uma ? "Nada diferente do que a peça já tem." : "Nada diferente do que as peças já têm.");
+  const p = await guardarPrevia(db, org, uma ? "editar" : "editar_lote", { pecas }, [], tokenId);
+  if (uma) return { ok: true, ...p, vai_gravar: mostrar[0]!, peca: pecaDaLinha(porCodigo.get(codigos[0]!)!) };
+  return { ok: true, ...p, vai_gravar: { quantidade: pecas.length, pecas: mostrar, sem_mudanca: semMudanca } };
+}
+
 export type ModoDasFotos = "acrescentar" | "trocar";
 
 /**
@@ -917,32 +1098,6 @@ async function aplicarCadastroLote(c: pg.PoolClient, org: string, d: Record<stri
   return { publicadas: publicar, pecas: linhas.map((l) => ({ id: l.id, codigo: l.codigo })) };
 }
 
-/**
- * Excluir (lote4): trava a peça e só então apaga, com a conferência de reserva no MESMO comando do delete (foto nova
- * do banco, depois da trava): uma reserva gravada no meio não some no cascade. O catálogo leva junto, pelo
- * `on delete cascade`, a peça, o histórico de status e as apresentações. As fotos guardadas ficam para a limpeza.
- */
-async function aplicarExcluir(c: pg.PoolClient, org: string, d: Record<string, unknown>): Promise<Aplicado> {
-  const { rows } = await c.query(
-    `select ap.id, ap.codigo, ap.status, ap.vezes_alugada, ap.vendida_com_entrega_em
-       from public.acervo_pecas ap where ap.organization_id = $1 and ap.id = $2 for update`,
-    [org, String(d.peca_id)],
-  );
-  const l = rows[0] as { id: string; codigo: string; status: string; vezes_alugada: number; vendida_com_entrega_em: unknown } | undefined;
-  if (!l) return falha("peca_inexistente", 404, "A peça não existe mais.");
-  const comHistorico = () => mudou("A peça ganhou reserva ou venda depois da prévia.");
-  if (l.status === "vendida" || Number(l.vezes_alugada) > 0 || l.vendida_com_entrega_em != null) return comHistorico();
-  const { rows: apagadas } = await c.query(
-    `delete from public.catalog_products cp
-      where cp.organization_id = $1 and cp.id = $2
-        and not exists (select 1 from public.acervo_reservas r where r.organization_id = $1 and r.peca_id = $2)
-      returning cp.id`,
-    [org, l.id],
-  );
-  if (apagadas.length === 0) return comHistorico();
-  return { peca: { id: l.id, codigo: l.codigo, excluida: true } };
-}
-
 /** Fotos (lote4), caminho de sempre: o comando único faz o mesmo; este fica para a prévia que ele não reconhecer. */
 async function aplicarFotos(c: pg.PoolClient, org: string, d: Record<string, unknown>, fotos: string[]): Promise<Aplicado> {
   const { rows } = await c.query(
@@ -1174,8 +1329,8 @@ type LidoNumaIda = {
   fotos_peca_existe: boolean;
 };
 
-/** `null` = prévia pendente de outra ação, ou lote do formato antigo: segue o caminho de sempre. */
-async function gravarNumaIda(db: Consulta, org: string, idPrevia: string): Promise<Gravado | Falha | null> {
+/** Só a ação (texto) = prévia pendente de outra ação, ou lote do formato antigo: segue pelo caminho da ação. */
+async function gravarNumaIda(db: Consulta, org: string, idPrevia: string): Promise<Gravado | Falha | AcaoDaPrevia> {
   let r: LidoNumaIda | undefined;
   try {
     r = (await db.query(SQL_GRAVAR_NUMA_IDA, [org, idPrevia])).rows[0] as LidoNumaIda | undefined;
@@ -1186,7 +1341,7 @@ async function gravarNumaIda(db: Consulta, org: string, idPrevia: string): Promi
   if (!r) return falha("previa_inexistente", 404, "Não achei essa prévia.");
   if (r.gravada_em) return { ok: true, acao: r.acao, repetido: true, ...(r.resultado ?? {}) };
   if (r.vencida) return falha("previa_vencida", 410, `A prévia vale ${VALIDADE_DA_PREVIA_MINUTOS} minutos. Faça de novo.`);
-  if (!r.pronta) return null;
+  if (!r.pronta) return r.acao;
   if (r.acao === "fotos") {
     if (Number(r.marcadas) === 1 && r.novo) return { ok: true, acao: r.acao, repetido: false, ...r.novo };
     if (!r.fotos_peca_existe) return falha("peca_inexistente", 404, "A peça não existe mais.");
@@ -1200,11 +1355,198 @@ async function gravarNumaIda(db: Consulta, org: string, idPrevia: string): Promi
   return { ok: true, acao: r.acao, repetido: false, ...r.novo };
 }
 
+/**
+ * O gravar do excluir e do editar (lote7), de uma peça ou de um lote, numa ida só ao banco.
+ *
+ * Por que não um comando só, como o do cadastro em lote: a conferência de reserva tem de ver o banco DEPOIS da trava
+ * na peça. Num comando só, o Postgres lê tudo com a foto do começo do comando; uma reserva gravada enquanto o comando
+ * esperava a trava não apareceria, e o `on delete cascade` a levaria junto. Por isso vão TRÊS comandos num envio só
+ * (consulta simples, sem parâmetros; o Postgres roda os três numa transação implícita e cada um com foto nova):
+ *   1. trava a prévia;  2. trava as peças dela (por id, sempre na mesma ordem);  3. confere tudo e grava.
+ * Erro em qualquer um desfaz os três. A reserva nova trava a peça antes de gravar (`aplicarReserva`), então depois do
+ * passo 2 nenhuma entra. Sem parâmetros, a organização e o id da prévia entram no texto: os dois só passam se forem
+ * uuid (`UUID`), e o resto sai da própria prévia, dentro do banco.
+ *
+ * O caminho de antes do excluir era begin, prévia, trava da peça, delete, marca e commit: 6 idas de ~120 ms (o banco
+ * fica fora da VPS), os ~735 ms medidos no log da loja em 07/12.
+ */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LOTE_DA_PREVIA = `case when p.acao in ('excluir') then jsonb_build_array(p.dados) else coalesce(p.dados->'pecas', '[]'::jsonb) end`;
+
+function travas(org: string, id: string): string {
+  return `-- acervo lote7: gravar com trava
+select 1 from public.acervo_previas where organization_id = '${org}'::uuid and id = '${id}'::uuid for update;
+select ap.id from public.acervo_pecas ap
+ where ap.organization_id = '${org}'::uuid
+   and ap.id in (select (e.v->>'peca_id')::uuid
+                   from public.acervo_previas p, jsonb_array_elements(${LOTE_DA_PREVIA}) as e(v)
+                  where p.organization_id = '${org}'::uuid and p.id = '${id}'::uuid and p.gravada_em is null
+                    and p.acao in ('excluir', 'excluir_lote', 'editar', 'editar_lote'))
+ order by ap.id
+   for update of ap;`;
+}
+
+/** As partes comuns do passo 3: a prévia, o lote dela e a marca de gravada (só quando o `novo` existe). */
+function passo3(org: string, id: string, acoes: string, meio: string, fim: string): string {
+  return `
+with p as (
+    select id, acao, dados, gravada_em, resultado, (expira_em <= now()) as vencida
+      from public.acervo_previas where organization_id = '${org}'::uuid and id = '${id}'::uuid
+  ),
+  pronta as (select p.* from p where p.acao in (${acoes}) and p.gravada_em is null and not p.vencida),
+  lote as (
+    select e.n, e.v, (e.v->>'peca_id')::uuid as id, e.v->>'codigo' as codigo
+      from pronta p, jsonb_array_elements(${LOTE_DA_PREVIA}) with ordinality as e(v, n)
+  ),${meio},
+  marca as (
+    update public.acervo_previas a set gravada_em = now(), resultado = novo.r
+      from novo where a.organization_id = '${org}'::uuid and a.id = '${id}'::uuid
+    returning 1
+  )
+select p.acao, p.gravada_em, p.resultado, p.vencida, exists (select 1 from pronta) as pronta,
+       (select coalesce(jsonb_agg(codigo order by n), '[]'::jsonb) from estado where not existe) as sumidas,
+       (select coalesce(jsonb_agg(codigo order by n), '[]'::jsonb) from estado where existe and barrada) as barradas,
+       (select r from novo) as novo, (select count(*) from marca) as marcadas,
+       ${fim}
+  from p;`;
+}
+
+/** Excluir: some quem não existe; barra quem teve reserva (até cancelada), venda, locação ou entrega depois. */
+function sqlDoExcluir(org: string, id: string): string {
+  return passo3(
+    org,
+    id,
+    "'excluir', 'excluir_lote'",
+    `
+  estado as (
+    select l.n, l.id, l.codigo, ap.id is not null as existe,
+           coalesce(ap.status = 'vendida' or ap.vezes_alugada > 0 or ap.vendida_com_entrega_em is not null
+                    or exists (select 1 from public.acervo_reservas r where r.organization_id = '${org}'::uuid and r.peca_id = l.id), false) as barrada
+      from lote l left join public.acervo_pecas ap on ap.organization_id = '${org}'::uuid and ap.id = l.id
+  ),
+  pode as (select exists (select 1 from lote) and not exists (select 1 from estado where not existe or barrada) as ok),
+  -- O catálogo leva junto, pelo on delete cascade, a peça, o histórico de status e as apresentações. As fotos
+  -- guardadas ficam (como no excluir de uma peça do lote4).
+  apagadas as (
+    delete from public.catalog_products cp using lote l, pode
+     where pode.ok and cp.organization_id = '${org}'::uuid and cp.id = l.id
+    returning cp.id
+  ),
+  novo as (
+    select case when pr.acao = 'excluir'
+                then jsonb_build_object('peca', (select jsonb_build_object('id', l.id, 'codigo', l.codigo, 'excluida', true) from lote l order by l.n limit 1))
+                else jsonb_build_object('excluidas', (select count(*) from lote),
+                                        'pecas', (select jsonb_agg(jsonb_build_object('id', l.id, 'codigo', l.codigo) order by l.n) from lote l))
+           end as r
+      from pronta pr, pode where pode.ok
+  )`,
+    // Defesa: com as travas, o delete leva todas; se não levou, o erro desfaz o envio inteiro.
+    `case when (select ok from pode) and (select count(*) from apagadas) <> (select count(*) from lote)
+            then ('acervo: o excluir apagou ' || (select count(*) from apagadas) || ' de ' || (select count(*) from lote))::int end as conferencia`,
+  );
+}
+
+/** Editar: some quem não existe; barra a vendida e a que mudou desde a prévia (qualquer um dos 8 campos). */
+function sqlDoEditar(org: string, id: string): string {
+  const igual = (coluna: string, campo: string, tipo = "") =>
+    `ap.${coluna} is not distinct from (l.v->'antes'->>'${campo}')${tipo}`;
+  return passo3(
+    org,
+    id,
+    "'editar', 'editar_lote'",
+    `
+  estado as (
+    select l.n, l.id, l.codigo, ap.id is not null as existe, coalesce(ap.status = 'vendida', false) as vendida,
+           coalesce(not (${igual("modelo", "modelo")} and ${igual("cor", "cor")} and ${igual("tamanho", "tamanho")}
+                         and ${igual("uso", "uso")} and ${igual("preco_venda_cents", "preco_venda_centavos", "::bigint")}
+                         and ${igual("preco_locacao_cents", "preco_locacao_centavos", "::bigint")}
+                         and ${igual("descricao", "descricao")} and ${igual("observacoes", "observacoes")}), false)
+             or coalesce(ap.status = 'vendida', false) as barrada
+      from lote l left join public.acervo_pecas ap on ap.organization_id = '${org}'::uuid and ap.id = l.id
+  ),
+  pode as (select exists (select 1 from lote) and not exists (select 1 from estado where not existe or barrada) as ok),
+  pecas_upd as (
+    update public.acervo_pecas ap
+       set modelo = l.v->'depois'->>'modelo', cor = l.v->'depois'->>'cor', tamanho = l.v->'depois'->>'tamanho',
+           uso = l.v->'depois'->>'uso',
+           preco_venda_cents = (l.v->'depois'->>'preco_venda_centavos')::bigint,
+           preco_locacao_cents = (l.v->'depois'->>'preco_locacao_centavos')::bigint,
+           descricao = l.v->'depois'->>'descricao', observacoes = l.v->'depois'->>'observacoes', updated_at = now()
+      from lote l, pode
+     where pode.ok and ap.organization_id = '${org}'::uuid and ap.id = l.id
+    returning ap.id
+  ),
+  -- O espelho no catálogo (nome, descrição e preço), já calculado na prévia por espelhoNoCatalogo.
+  catalogo_upd as (
+    update public.catalog_products cp
+       set nome = l.v->>'nome_no_catalogo', descricao = l.v->>'descricao_no_catalogo', preco_cents = (l.v->>'preco_cents')::bigint
+      from lote l, pode
+     where pode.ok and cp.organization_id = '${org}'::uuid and cp.id = l.id
+    returning cp.id
+  ),
+  novo as (
+    select case when pr.acao = 'editar'
+                then jsonb_build_object('peca', (select jsonb_build_object('id', l.id, 'codigo', l.codigo, 'muda', l.v->'muda') from lote l order by l.n limit 1))
+                else jsonb_build_object('editadas', (select count(*) from lote),
+                                        'pecas', (select jsonb_agg(jsonb_build_object('id', l.id, 'codigo', l.codigo, 'muda', l.v->'muda') order by l.n) from lote l))
+           end as r
+      from pronta pr, pode where pode.ok
+  )`,
+    `(select coalesce(jsonb_agg(codigo order by n), '[]'::jsonb) from estado where existe and vendida) as vendidas,
+       case when (select ok from pode) and ((select count(*) from pecas_upd) <> (select count(*) from lote)
+                                             or (select count(*) from catalogo_upd) <> (select count(*) from lote))
+            then ('acervo: o editar mudou ' || (select count(*) from pecas_upd) || ' de ' || (select count(*) from lote))::int end as conferencia`,
+  );
+}
+
+type LidoComTrava = {
+  acao: AcaoDaPrevia;
+  gravada_em: Date | null;
+  resultado: Record<string, unknown> | null;
+  vencida: boolean;
+  pronta: boolean;
+  sumidas: string[];
+  barradas: string[];
+  vendidas?: string[];
+  novo: Record<string, unknown> | null;
+  marcadas: string | number;
+};
+
+async function gravarComTrava(db: Consulta, org: string, idPrevia: string, acao: AcaoDaPrevia): Promise<Gravado | Falha> {
+  if (!UUID.test(org) || !UUID.test(idPrevia)) return falha("previa_inexistente", 404, "Não achei essa prévia.");
+  const excluir = acao === "excluir" || acao === "excluir_lote";
+  const texto = travas(org, idPrevia) + (excluir ? sqlDoExcluir(org, idPrevia) : sqlDoEditar(org, idPrevia));
+  const resultado = (await db.query(texto)) as unknown as { rows: unknown[] } | Array<{ rows: unknown[] }>;
+  const ultimo = Array.isArray(resultado) ? resultado[resultado.length - 1] : resultado;
+  const r = ultimo?.rows[0] as LidoComTrava | undefined;
+  if (!r) return falha("previa_inexistente", 404, "Não achei essa prévia.");
+  if (r.gravada_em) return { ok: true, acao: r.acao, repetido: true, ...(r.resultado ?? {}) };
+  if (r.vencida) return falha("previa_vencida", 410, `A prévia vale ${VALIDADE_DA_PREVIA_MINUTOS} minutos. Faça de novo.`);
+  if (!r.pronta) throw new Error(`acervo: prévia ${r.acao} no gravar de ${acao}`);
+  if (Number(r.marcadas) === 1 && r.novo) return { ok: true, acao: r.acao, repetido: false, ...r.novo };
+  const uma = r.acao === "excluir" || r.acao === "editar";
+  if (r.sumidas.length > 0) {
+    return uma ? falha("peca_inexistente", 404, "A peça não existe mais.") : falha("peca_inexistente", 404, `Não existem mais: ${r.sumidas.join(", ")}.`, { codigos: r.sumidas });
+  }
+  if (excluir) {
+    return mudou(uma ? "A peça ganhou reserva ou venda depois da prévia." : `Ganharam reserva ou venda depois da prévia: ${r.barradas.join(", ")}. Nenhuma peça saiu.`, uma ? undefined : { codigos: r.barradas });
+  }
+  const vendidas = r.vendidas ?? [];
+  if (vendidas.length > 0 && uma) return mudou("A peça foi vendida depois da prévia.");
+  return mudou(
+    uma ? "A peça mudou depois da prévia. Faça a prévia de novo." : `Mudaram depois da prévia: ${r.barradas.join(", ")}. Nada foi gravado; faça a prévia de novo.`,
+    uma ? undefined : { codigos: r.barradas },
+  );
+}
+
 export async function gravarPrevia(db: Db, org: string, idPrevia: string): Promise<Gravado | Falha> {
   const lembrada = ACAO_DA_PREVIA.get(idPrevia);
+  if (lembrada !== undefined && ACOES_COM_TRAVA.has(lembrada)) return gravarComTrava(db, org, idPrevia, lembrada);
   if (lembrada === undefined || ACOES_NUMA_IDA.has(lembrada)) {
     const numaIda = await gravarNumaIda(db, org, idPrevia);
-    if (numaIda) return numaIda;
+    if (typeof numaIda !== "string") return numaIda;
+    // Prévia deste tipo que outro processo guardou (ou de antes de reiniciar): mais uma ida, a do tipo dela.
+    if (ACOES_COM_TRAVA.has(numaIda)) return gravarComTrava(db, org, idPrevia, numaIda);
   }
   const c = await db.connect();
   try {
@@ -1235,9 +1577,9 @@ export async function gravarPrevia(db: Db, org: string, idPrevia: string): Promi
       : p.acao === "reserva" ? await aplicarReserva(c, org, p.dados)
       : p.acao === "datas_reserva" ? await aplicarDatasReserva(c, org, p.dados)
       : p.acao === "venda_com_entrega" ? await aplicarVendaComEntrega(c, org, p.dados)
-      : p.acao === "excluir" ? await aplicarExcluir(c, org, p.dados)
       : p.acao === "fotos" ? await aplicarFotos(c, org, p.dados, p.fotos ?? [])
-      : await aplicarCancelarReserva(c, org, p.dados);
+      : p.acao === "cancelar_reserva" ? await aplicarCancelarReserva(c, org, p.dados)
+      : falha("acao_desconhecida", 500, `Prévia de ação que este caminho não grava: ${p.acao}.`);
     if (ehFalha(r)) {
       await c.query("rollback");
       return r;

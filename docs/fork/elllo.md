@@ -444,6 +444,11 @@ Hermes (D0–D3); aqui a ficha é `lead_notes`.
 - **Status e reserva:** cada troca grava `acervo_status_historico`; entrar em `alugada` soma `vezes_alugada`;
   `vendida` despublica. Reserva: retirada = evento − 1 dia; devolução = primeiro dia útil depois (sem fim de semana
   nem feriado nacional, fuso da org); [retirada, devolução] fechado não pode encostar noutra reserva ativa.
+- **Excluir e editar em lote (lote7, 07/12/2026, migration 9011):** `previa_excluir_lote {codigos}`,
+  `previa_editar {codigo, campos?}` e `previa_editar_lote {pecas}`, até 120 peças, tudo ou nada; o gravar do excluir
+  (de uma peça também) e do editar é UMA ida ao banco (`gravarComTrava`: travas e conferência num envio só, com foto
+  nova depois da trava, para a reserva que chega no meio não sumir no cascade). Contrato e tempos:
+  [`acervo-lote7.md`](acervo-lote7.md).
 - **Migration 9006** e o bloco no baseline (depois do da 9005). Teste: `tests/unit/acervo.test.ts`.
 - **No rebase:** a pasta `lib/acervo/`, a rota, a porta em `operacao.ts`, `e("acervo")` em `areas.ts`, as ações
   `acervo.previewed`/`acervo.recorded` em `lib/audit/actions.ts`, a variável em `env.ts`/`.env.example`.
