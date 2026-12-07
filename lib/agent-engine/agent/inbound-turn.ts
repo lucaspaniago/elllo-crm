@@ -104,7 +104,6 @@ import { buildNativeMediaParts } from './media-parts';
 import {
   copiarFotoNoStorage,
   enviarComFotos,
-  intervaloEntreFotos,
   prepararFotosDoProduto,
   PASTA_DE_TESTE_DE_MIDIA,
   type FotoParaEnvio,
@@ -4333,10 +4332,6 @@ async function executarTurnoDoAgente(
 
   // Estado do RUN — vive só neste closure (isolamento por construção, acc 3).
   let seq = input.apresentacaoVetada ? input.apresentacaoVetada.proximaSeq - 1 : 0;
-  // Fork elllo (lote6): as fotos da peça pedida (as sem legenda) saem fora do teto de mensagens do turno. `seq`
-  // continua numerando TODA mensagem física (canal, ledger); o teto conta `enviadasNoTeto()`.
-  let fotosForaDoTeto = 0;
-  const enviadasNoTeto = () => seq - fotosForaDoTeto;
   // O que o modelo de fato mandou neste turno (depois da cadeia). A trava "a
   // pergunta saiu?" do roteiro de atendimento lê daqui.
   const corposEnviados: string[] = [];
@@ -4891,13 +4886,13 @@ async function executarTurnoDoAgente(
       execute: async ({ template_name, language, values }) => {
         tentativasDeEnvio += 1;
         if (falhaPermanenteNoTurno) return { ok: false, error: ERRO_DA_FALHA_PERMANENTE };
-        if (enviadasNoTeto() >= maxSendsPerTurn) {
+        if (seq >= maxSendsPerTurn) {
           return {
             ok: false,
             error: {
               code: 'max_sends_per_turn',
               message:
-                `você já enviou ${enviadasNoTeto()} mensagens neste turno (teto: ${maxSendsPerTurn}). ` +
+                `você já enviou ${seq} mensagens neste turno (teto: ${maxSendsPerTurn}). ` +
                 'NÃO envie mais nada agora — encerre o turno e espere a resposta do lead.',
             },
           };
@@ -5218,13 +5213,13 @@ async function executarTurnoDoAgente(
             vetos: falseEmptyInboundVetoCount,
           });
         }
-        if (enviadasNoTeto() >= maxSendsPerTurn) {
+        if (seq >= maxSendsPerTurn) {
           return {
             ok: false,
             error: {
               code: 'max_sends_per_turn',
               message:
-                `você já enviou ${enviadasNoTeto()} mensagens neste turno (teto: ${maxSendsPerTurn}). ` +
+                `você já enviou ${seq} mensagens neste turno (teto: ${maxSendsPerTurn}). ` +
                 'NÃO envie mais nada agora — encerre o turno e espere a resposta do lead.',
             },
           };
@@ -5296,15 +5291,6 @@ async function executarTurnoDoAgente(
         // O código que resolveu um produto ATIVO do catálogo — só com ele a
         // mensagem, se sair, etiqueta o negócio (ver o bloco depois do envio).
         let produtoApresentado: string | null = null;
-        // Fork elllo (lote6): por padrão toda foto fica no teto do turno; depois do preparo, as da peça pedida saem dele
-        // (ver "deixar isso livre" abaixo). `contarFotoDaPeca` conta a que sai SEM legenda e devolve a legenda.
-        let fotosDaPecaSemTeto = false;
-        let jitterDasFotos: (() => number) | undefined;
-        let restantesDoTurno: (() => number) | undefined = () => maxSendsPerTurn - enviadasNoTeto();
-        const contarFotoDaPeca = (legenda: string): string => {
-          if (fotosDaPecaSemTeto && legenda === '') fotosForaDoTeto += 1;
-          return legenda;
-        };
         try {
           dupTrava.reservar(body);
           // RESPOSTA OBSOLETA: o cliente escreveu de novo enquanto este turno pensava.
@@ -5406,14 +5392,6 @@ async function executarTurnoDoAgente(
             fotosDoProduto = preparadas.fotos;
             fotosQueFaltaram = preparadas.tinha - preparadas.fotos.length;
             produtoApresentado = produto_codigo.trim();
-          }
-          // Fork elllo (lote6, Lucas: "vamos deixar isso livre"): as fotos da peça pedida saem TODAS (até
-          // FOTOS_DA_PECA_POR_ENVIO), fora do teto de mensagens do turno, com o intervalo de foto. Foto por URL e
-          // material da empresa seguem no teto.
-          fotosDaPecaSemTeto = produtoApresentado !== null;
-          if (fotosDaPecaSemTeto) {
-            jitterDasFotos = () => intervaloEntreFotos(pacingDoTurno?.knobs.throttleMs);
-            restantesDoTurno = undefined;
           }
           // O material da empresa (#4129): MESMO preparo do caminho de mídia e
           // fora do lock do número — a cópia no Storage é rede. Todo freio
@@ -5748,9 +5726,9 @@ async function executarTurnoDoAgente(
                     anexoDoMaterial !== null ? [anexoDoMaterial] : fotosDoProduto,
                     {
                       sleep,
-                      jitter: jitterDasFotos ?? jitter,
-                      restantes: restantesDoTurno,
-                      enviarFoto: (foto, legenda) => enviar(contarFotoDaPeca(legenda), foto).then(marcarFoto),
+                      jitter,
+                      restantes: () => maxSendsPerTurn - seq,
+                      enviarFoto: (foto, legenda) => enviar(legenda, foto).then(marcarFoto),
                       enviarTexto: (texto) =>
                         enviarVoz(texto, seqDoEnvio) ??
                         sendInBubbles(texto, {
@@ -6875,7 +6853,7 @@ async function executarTurnoDoAgente(
             jobId: current.id,
             agentOperation,
             claim,
-            sendsAlreadyCounted: enviadasNoTeto(),
+            sendsAlreadyCounted: seq,
             maxSendsPerTurn,
             orderedProductCodes: product_codes,
           });
@@ -7886,7 +7864,7 @@ async function executarTurnoDoAgente(
             // sai (segue pendente para o turno seguinte). Também vigia o teto
             // de mensagens físicas do turno (F2-15b).
             if (falhaPermanenteNoTurno) return false; // o canal já recusou neste turno
-            if (!perguntaDoRoteiroPodeSair({ turnoDescartado, seq: enviadasNoTeto(), maxSendsPerTurn })) return false;
+            if (!perguntaDoRoteiroPodeSair({ turnoDescartado, seq, maxSendsPerTurn })) return false;
             const chain = await runBeforeSend({
               pool,
               log: runLog,

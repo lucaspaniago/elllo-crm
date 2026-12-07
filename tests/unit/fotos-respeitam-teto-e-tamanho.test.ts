@@ -6,9 +6,7 @@ import { describe, expect, it } from "vitest";
 const ler = (p: string) => readFileSync(join(process.cwd(), p), "utf8");
 
 describe("fotos do catálogo", () => {
-  // Fork elllo (lote6): as fotos da PEÇA PEDIDA saem todas, fora do teto (pedido do Lucas); foto por URL e material
-  // da empresa continuam no teto. O comportamento: lib/agent-engine/agent/fotos-do-produto.test.ts.
-  it("o send_message só manda as fotos que cabem no teto de mensagens do turno (menos as da peça pedida)", () => {
+  it("o send_message só manda as fotos que cabem no teto de mensagens do turno", () => {
     const turno = ler("lib/agent-engine/agent/inbound-turn.ts");
     const chamada = turno.slice(0, turno.indexOf("return enviarComFotos("));
     const recorte = chamada.slice(chamada.lastIndexOf("send: (finalBody"));
@@ -16,14 +14,7 @@ describe("fotos do catálogo", () => {
     // acima do teto de legenda, sai à parte e também gasta o teto. O
     // comportamento é provado em lib/agent-engine/agent/fotos-do-produto.test.ts.
     const envio = turno.slice(turno.indexOf("return enviarComFotos("));
-    expect(envio.slice(0, envio.indexOf("});"))).toMatch(/restantes:\s*restantesDoTurno,/);
-    expect(turno).toContain("let restantesDoTurno: (() => number) | undefined = () => maxSendsPerTurn - enviadasNoTeto();");
-    expect(turno).toMatch(/fotosDaPecaSemTeto = produtoApresentado !== null;\s*if \(fotosDaPecaSemTeto\) \{\s*jitterDasFotos = \(\) => intervaloEntreFotos\(pacingDoTurno\?\.knobs\.throttleMs\);\s*restantesDoTurno = undefined;/);
-    expect(envio).toContain("enviarFoto: (foto, legenda) => enviar(contarFotoDaPeca(legenda), foto).then(marcarFoto),");
-    expect(turno).toContain("if (fotosDaPecaSemTeto && legenda === '') fotosForaDoTeto += 1;");
-    // O teto que barra o próximo envio conta só o que está no teto.
-    expect(turno.match(/if \(enviadasNoTeto\(\) >= maxSendsPerTurn\)/g)?.length).toBe(2);
-    expect(turno).not.toMatch(/if \(seq >= maxSendsPerTurn\)/);
+    expect(envio.slice(0, envio.indexOf("});"))).toMatch(/restantes:\s*\(\)\s*=>\s*maxSendsPerTurn\s*-\s*seq/);
     expect(recorte).not.toMatch(/fotosDoProduto\.slice\(0,/);
   });
 

@@ -4,8 +4,6 @@ import { corpoDoEnvio } from "../edge/crm/send-message";
 import {
   enviarComFotos,
   esquecerFaltaDaViewDasFotos,
-  FOTOS_DA_PECA_POR_ENVIO,
-  intervaloEntreFotos,
   LIMITE_DA_LEGENDA,
   prepararFotosDoProduto,
   type FotoParaEnvio,
@@ -327,66 +325,5 @@ describe("corpoDoEnvio — a foto chega ao handler como imagem da conversa", () 
 
   it("texto comum segue texto", () => {
     expect(corpoDoEnvio({ ...base, body: "oi" }, "k")).toMatchObject({ type: "text", body: "oi" });
-  });
-});
-
-describe("fotos da peça pedida, todas e com intervalo (lote6)", () => {
-  const DONA = "bbbbbbbb-0000-4000-8000-000000000009";
-  const doze = Array.from({ length: 12 }, (_, i) => `${ORG}/${DONA}/${String(i).padStart(8, "0")}-2222-4333-8444-555555555555.jpg`);
-  const banco12 = (fotos: string[]) => {
-    const query = vi.fn(async (sql: string, _valores: unknown[]) =>
-      sql.includes("gestao.fotos_da_peca") ? { rows: [{ fotos }] } : { rows: [{ id: PRODUTO, fotos: [] }] },
-    );
-    return { db: { query } as never, query };
-  };
-
-  beforeEach(() => esquecerFaltaDaViewDasFotos());
-
-  it("peça de 12 fotos: copia as 12 e manda as 12 (sem teto), a 1ª com o texto, e espera o intervalo entre elas", async () => {
-    const { db } = banco12(doze);
-    const copiar = vi.fn(async (_origem: string, _destino: string) => true);
-    const r = await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "M-0012-2" });
-    expect(copiar).toHaveBeenCalledTimes(12);
-    expect(r).toMatchObject({ ok: true, tinha: 12 });
-    const fotos = r.ok ? r.fotos : [];
-    const enviadas: Array<{ legenda: string; caminho: string }> = [];
-    const esperas: number[] = [];
-    const sorteios = [0, 0.5, 0.999];
-    let k = 0;
-    const ultimo = await enviarComFotos("Olha as fotos do vestido!", fotos, {
-      enviarTexto: async () => ({ kind: "sent" as const }),
-      enviarFoto: async (foto, legenda) => {
-        enviadas.push({ legenda, caminho: foto.storagePath });
-        return { kind: "sent" as const };
-      },
-      sleep: async (ms) => void esperas.push(ms),
-      jitter: () => intervaloEntreFotos(1200, () => sorteios[k++ % 3]!),
-    });
-    expect(ultimo.kind).toBe("sent");
-    expect(enviadas).toHaveLength(12);
-    expect(enviadas[0]!.legenda).toBe("Olha as fotos do vestido!");
-    expect(enviadas.slice(1).every((e) => e.legenda === "")).toBe(true);
-    expect(enviadas.map((e) => e.caminho)).toEqual(fotos.map((f) => f.storagePath));
-    expect(esperas).toHaveLength(11);
-    expect(Math.min(...esperas)).toBeGreaterThanOrEqual(2000);
-    expect(Math.max(...esperas)).toBeLessThan(3500);
-  });
-
-  it("o intervalo: 2 a 3,5 s; o throttle do número, se maior, vira o piso", () => {
-    expect(intervaloEntreFotos(1200, () => 0)).toBe(2000);
-    expect(intervaloEntreFotos(1200, () => 0.9999)).toBe(3499);
-    expect(intervaloEntreFotos(2500, () => 0)).toBe(2500);
-    expect(intervaloEntreFotos(undefined, () => 0.5)).toBe(2750);
-  });
-
-  it("mais que FOTOS_DA_PECA_POR_ENVIO: copia só as que vão sair, e `tinha` conta todas", async () => {
-    const setenta = Array.from({ length: 70 }, (_, i) => `${ORG}/${DONA}/${String(i).padStart(8, "0")}-2222-4333-8444-555555555555.jpg`);
-    const { db } = banco12(setenta);
-    const copiar = vi.fn(async (_origem: string, _destino: string) => true);
-    const r = await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "M-0012-2" });
-    expect(FOTOS_DA_PECA_POR_ENVIO).toBe(60);
-    expect(copiar).toHaveBeenCalledTimes(60);
-    expect(copiar.mock.calls.map(([o]) => o)).toEqual(setenta.slice(0, 60));
-    expect(r).toMatchObject({ ok: true, tinha: 70 });
   });
 });

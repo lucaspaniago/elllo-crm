@@ -441,13 +441,6 @@ Hermes (D0–D3); aqui a ficha é `lead_notes`.
   sem a view, ou sem linha nela, só as próprias. O contrato é `organization_id`, `peca_id`, `fotos`; cada caminho tem de
   ser `<org>/<uuid de uma peça>/<arquivo>` desta organização, então a view pode trocar de nível (cor, tamanho,
   unidade) sem mudar o CRM.
-- **Fotos da peça sem o teto do turno (lote6, "vamos deixar isso livre" do Lucas):** com `produto_codigo`, saem
-  todas as fotos da peça (até `FOTOS_DA_PECA_POR_ENVIO` = 60, proteção do job contra o visibility timeout de 10 min),
-  com 2 a 3,5 s entre elas (`intervaloEntreFotos`). A 1ª leva o texto e conta no teto; as sem legenda contam em
-  `fotosForaDoTeto`, e o teto do turno (`enviadasNoTeto()`) segue para texto, foto por URL, material e o resto. Só as
-  que vão sair são copiadas. No rebase: as cercas `fotos-respeitam-teto-e-tamanho` e `send-message-manda-imagem-por-url`
-  prendem a fiação; a janela de 3600 de `atraso-humano-nao-afrouxa-o-anti-ban` está a 1 caractere — a lógica mora fora
-  do callback `send`.
 - **Status e reserva:** cada troca grava `acervo_status_historico`; entrar em `alugada` soma `vezes_alugada`;
   `vendida` despublica. Reserva: retirada = evento − 1 dia; devolução = primeiro dia útil depois (sem fim de semana
   nem feriado nacional, fuso da org); [retirada, devolução] fechado não pode encostar noutra reserva ativa.

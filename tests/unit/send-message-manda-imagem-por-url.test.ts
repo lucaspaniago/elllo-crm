@@ -111,9 +111,7 @@ describe("entrega — o canal recebe só storagePath, de DENTRO do send do guard
     // escolhido continua saindo de dentro do `send`, nunca fora dele.
     expect(send).toContain("enviarComFotos(");
     expect(send).toContain("anexoDoMaterial !== null ? [anexoDoMaterial] : fotosDoProduto,");
-    // Fork elllo (lote6): a foto por URL continua no teto; só as da peça pedida saem fora dele.
-    expect(send).toContain("restantes: restantesDoTurno,");
-    expect(corpoDoSend).toContain("let restantesDoTurno: (() => number) | undefined = () => maxSendsPerTurn - enviadasNoTeto();");
+    expect(send).toContain("restantes: () => maxSendsPerTurn - seq,");
   });
 
   it("registra se a foto saiu (OK_KINDS), não só que foi tentada", () => {
