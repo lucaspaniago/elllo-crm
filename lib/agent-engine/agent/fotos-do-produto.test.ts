@@ -105,7 +105,7 @@ describe("prepararFotosDoProduto — peça sem foto própria manda as fotos da c
 
   it("sem foto própria: copia as da guardiã da cor, na ordem, e pergunta à view pela peça na organização", async () => {
     const { db, query } = bancoComView({ id: PRODUTO, fotos: [] }, { de_peca_id: GUARDIA, fotos: [DA_COR_1, DA_COR_2] });
-    const copiar = vi.fn(async () => true);
+    const copiar = vi.fn(async (_origem: string, _destino: string) => true);
     const r = await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "M-0012-2" });
     expect(daView(query).map(([, v]) => v)).toEqual([[ORG, PRODUTO]]);
     expect(copiar.mock.calls.map(([origem]) => origem)).toEqual([DA_COR_1, DA_COR_2]);
@@ -118,7 +118,7 @@ describe("prepararFotosDoProduto — peça sem foto própria manda as fotos da c
 
   it("com foto própria: só as dela, sem ir à view", async () => {
     const { db, query } = bancoComView({ id: PRODUTO, fotos: [CAPA] }, { de_peca_id: GUARDIA, fotos: [DA_COR_1] });
-    const copiar = vi.fn(async () => true);
+    const copiar = vi.fn(async (_origem: string, _destino: string) => true);
     const r = await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "M-0012-1" });
     expect(daView(query)).toHaveLength(0);
     expect(copiar.mock.calls.map(([origem]) => origem)).toEqual([CAPA]);
@@ -129,7 +129,7 @@ describe("prepararFotosDoProduto — peça sem foto própria manda as fotos da c
     const alheia = `${OUTRA_ORG}/${GUARDIA}/11111111-2222-4333-8444-555555555555.jpg`;
     const deOutraPeca = `${ORG}/${PRODUTO}/66666666-7777-4888-8999-000000000000.png`;
     const { db } = bancoComView({ id: PRODUTO, fotos: [] }, { de_peca_id: GUARDIA, fotos: [alheia, deOutraPeca, DA_COR_1] });
-    const copiar = vi.fn(async () => true);
+    const copiar = vi.fn(async (_origem: string, _destino: string) => true);
     const r = await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "M-0012-2" });
     expect(copiar.mock.calls.map(([origem]) => origem)).toEqual([DA_COR_1]);
     expect(r).toMatchObject({ ok: true, tinha: 1 });
@@ -137,14 +137,14 @@ describe("prepararFotosDoProduto — peça sem foto própria manda as fotos da c
 
   it("a view diz que as fotos são da própria peça (sem guardiã): só texto, como hoje", async () => {
     const { db } = bancoComView({ id: PRODUTO, fotos: [] }, { de_peca_id: PRODUTO, fotos: [] });
-    const copiar = vi.fn(async () => true);
+    const copiar = vi.fn(async (_origem: string, _destino: string) => true);
     expect(await prepararFotosDoProduto(db, copiar, { tenantId: ORG, conversationId: CONVERSA, codigo: "X-1" })).toEqual({ ok: true, fotos: [], tinha: 0 });
     expect(copiar).not.toHaveBeenCalled();
   });
 
   it.each(["42P01", "3F000"])("banco SEM a view (CRM do Lucas, erro %s): jeito de hoje, sem erro, e não pergunta de novo a cada envio", async (code) => {
     const { db, query } = bancoComView({ id: PRODUTO, fotos: null }, { code });
-    const copiar = vi.fn(async () => true);
+    const copiar = vi.fn(async (_origem: string, _destino: string) => true);
     const entrada = { tenantId: ORG, conversationId: CONVERSA, codigo: "IP15" };
     expect(await prepararFotosDoProduto(db, copiar, entrada)).toEqual({ ok: true, fotos: [], tinha: 0 });
     expect(await prepararFotosDoProduto(db, copiar, entrada)).toEqual({ ok: true, fotos: [], tinha: 0 });
@@ -154,7 +154,7 @@ describe("prepararFotosDoProduto — peça sem foto própria manda as fotos da c
 
   it("outro erro da view (passageiro): jeito de hoje, e tenta a view de novo no próximo envio", async () => {
     const { db, query } = bancoComView({ id: PRODUTO, fotos: [] }, { code: "57014" });
-    const copiar = vi.fn(async () => true);
+    const copiar = vi.fn(async (_origem: string, _destino: string) => true);
     const entrada = { tenantId: ORG, conversationId: CONVERSA, codigo: "IP15" };
     expect(await prepararFotosDoProduto(db, copiar, entrada)).toEqual({ ok: true, fotos: [], tinha: 0 });
     expect(await prepararFotosDoProduto(db, copiar, entrada)).toEqual({ ok: true, fotos: [], tinha: 0 });
