@@ -57612,6 +57612,10 @@ comment on column public.acervo_pecas.vendida_com_entrega_em is
 -- ---- fork elllo: tirar peça do acervo e fotos depois do cadastro (migration 9009) ----
 -- acervo_previas_acao_check ganha 'excluir' e 'fotos'; o vocabulário final está no bloco da 9006.
 
+-- ---- fork elllo: fotos sem teto por peça (migration 9010) ----
+-- Sai o CHECK catalog_products_fotos_no_maximo_5: o drop e o "não recriar" estão no bloco da 0390 (mais abaixo),
+-- que é quem o recriava a cada reaplicação.
+
 -- ---- #3042: desmarcar o exemplo tira do RAG os trechos já aprendidos da conversa (migration 0688) ----
 -- Desmarcar `usable_for_rag` só impedia ingestões futuras; os `ai_chunks` já gravados da conversa
 -- seguiam alcançáveis por `retrieve_top_k_chunks`. A função remove os trechos cujo
@@ -85171,8 +85175,8 @@ alter table public.catalog_products
   add column if not exists fotos text[] not null default '{}';
 alter table public.catalog_products
   drop constraint if exists catalog_products_fotos_no_maximo_5;
-alter table public.catalog_products
-  add constraint catalog_products_fotos_no_maximo_5 check (cardinality(fotos) <= 5);
+-- fork elllo (lote6, migration 9010): o CHECK `cardinality(fotos) <= 5` NÃO é recriado aqui. A loja tem peça com
+-- mais de 5 fotos; recriá-lo a cada reaplicação falharia nela. O drop acima fica (tira de quem ainda o tem).
 comment on column public.catalog_products.fotos is
   'Caminhos em storage/catalog-photos, sempre <organization_id>/<id>/<uuid>.<jpg|png>. A ordem é a da tela e a primeira é a capa. Escrito só por app/api/v1/products/[id]/fotos.';
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)

@@ -36,8 +36,10 @@ describe("catalog-photos — o bucket que o produto supõe", () => {
   });
 });
 
-describe("catalog_products.fotos — no máximo o que a tela deixa pôr", () => {
-  it(`aceita ${MAXIMO_DE_FOTOS} e recusa ${MAXIMO_DE_FOTOS + 1}`, () => {
+// Fork elllo (lote6, migration 9010): o banco NÃO limita mais a quantidade (a loja põe mais de 5 fotos por peça
+// pelo acervo). A tela de produtos continua pondo até MAXIMO_DE_FOTOS pela rota dela; o banco aceita a lista inteira.
+describe("catalog_products.fotos — sem teto no banco (fork elllo, 9010)", () => {
+  it(`aceita ${MAXIMO_DE_FOTOS} e também ${MAXIMO_DE_FOTOS + 7} (sem o CHECK da 0390)`, () => {
     const caminhos = (n: number) =>
       `array[${Array.from({ length: n }, (_, i) => `'${ORG}/x/${i}.jpg'`).join(",")}]::text[]`;
     const resultado = lastLine(
@@ -49,13 +51,18 @@ describe("catalog_products.fotos — no máximo o que a tela deixa pôr", () => 
           values ('${ORG}', 'CINCO', 'Cinco fotos', 100, ${caminhos(MAXIMO_DE_FOTOS)});
         do $$ begin
           insert into public.catalog_products (organization_id, codigo, nome, preco_cents, fotos)
-            values ('${ORG}', 'SEIS', 'Seis fotos', 100, ${caminhos(MAXIMO_DE_FOTOS + 1)});
+            values ('${ORG}', 'DOZE', 'Doze fotos', 100, ${caminhos(MAXIMO_DE_FOTOS + 7)});
         exception when check_violation then null;
         end $$;
         select string_agg(codigo, ',' order by codigo) from public.catalog_products
          where organization_id = '${ORG}';`),
     );
-    expect(resultado).toBe("CINCO");
+    expect(resultado).toBe("CINCO,DOZE");
+  });
+
+  it("o CHECK catalog_products_fotos_no_maximo_5 não existe (nem depois de reaplicar o baseline)", () => {
+    const n = lastLine(sql(`select count(*) from pg_constraint where conname = 'catalog_products_fotos_no_maximo_5';`));
+    expect(n).toBe("0");
   });
 
   it("produto que já existia nasce com a lista vazia, não nula", () => {

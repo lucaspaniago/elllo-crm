@@ -59,7 +59,7 @@ import {
   type Armazem,
   type Falha,
 } from "@/lib/acervo/acervo";
-import { FOTO_BYTES_MAXIMO, FOTOS_POR_PECA } from "@/lib/acervo/fotos-do-acervo";
+import { FOTO_BYTES_MAXIMO, TETO_DO_CORPO_DO_ACERVO } from "@/lib/acervo/fotos-do-acervo";
 import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
 import { lerCorpoComTeto } from "@/lib/api/corpo-com-teto";
 import { audit } from "@/lib/audit";
@@ -152,12 +152,12 @@ function armazemDoStorage(requestId: string): Armazem {
 }
 
 /**
- * O teto do corpo. Uma peça: 5 fotos de 800 KB + folga. O lote (lote1): na prática só a 1ª peça
- * de cada cor leva fotos, até 8 cores — 8 × 5 × 800 KB + 256 KB (≈ 31,5 MiB). O proxy do Next
- * (`proxyClientMaxBodySize`, 51 MiB) fica acima; a loja chama o app pela rede interna, sem Traefik.
+ * O teto do corpo (lote6): um só para toda ação, 48 MiB (`TETO_DO_CORPO_DO_ACERVO`). Sem teto de fotos por
+ * peça, o que segura o servidor é o tamanho de cada envio: abaixo do proxy do Next (`proxyClientMaxBodySize`,
+ * 51 MiB) e da memória do app, que lê o corpo inteiro. Mais fotos que isso vão em partes (`previa_fotos`
+ * com `acrescentar`). A loja chama o app pela rede interna, sem Traefik.
  */
-const TETO_DO_CORPO = FOTOS_POR_PECA * FOTO_BYTES_MAXIMO + 256 * 1024;
-const TETO_DO_CORPO_DO_LOTE = 8 * FOTOS_POR_PECA * FOTO_BYTES_MAXIMO + 256 * 1024;
+const TETO_DO_CORPO = TETO_DO_CORPO_DO_ACERVO;
 const CAMPO_DE_FOTO_DO_LOTE = /^fotos_(\d{1,3})$/;
 
 type CorpoLido = { ok: true; corpo: Corpo; fotos: Uint8Array[]; fotosDoLote: Map<number, Uint8Array[]> } | { ok: false; resposta: Response };
@@ -165,7 +165,7 @@ type CorpoLido = { ok: true; corpo: Corpo; fotos: Uint8Array[]; fotosDoLote: Map
 async function lerCorpo(req: NextRequest, requestId: string): Promise<CorpoLido> {
   const ruim = (detalhe?: string) => ({ ok: false as const, resposta: erro("corpo_invalido", 400, requestId, detalhe) });
   const grande = () => ({ ok: false as const, resposta: erro("corpo_grande", 413, requestId, "O envio passa do tamanho máximo aceito.") });
-  const lido = await lerCorpoComTeto(req, TETO_DO_CORPO_DO_LOTE, { requestId });
+  const lido = await lerCorpoComTeto(req, TETO_DO_CORPO, { requestId });
   if (!lido.ok) return grande();
   const tipo = (req.headers.get("content-type") ?? "").toLowerCase();
   let bruto: unknown;
@@ -207,8 +207,7 @@ async function lerCorpo(req: NextRequest, requestId: string): Promise<CorpoLido>
       bruto = undefined;
     }
   }
-  // Só o lote usa o teto grande; o resto continua no teto de uma peça (antes de conferir o resto).
-  if ((bruto as { acao?: unknown } | undefined)?.acao !== "previa_cadastro_lote" && bytesDoCorpo > TETO_DO_CORPO) return grande();
+  if (bytesDoCorpo > TETO_DO_CORPO) return grande();
   const p = corpoSchema.safeParse(bruto);
   if (!p.success) return ruim(p.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "acao"}: ${i.message}`).join("; "));
   if (fotos.length > 0 && p.data.acao !== "previa_cadastro" && p.data.acao !== "previa_fotos") {

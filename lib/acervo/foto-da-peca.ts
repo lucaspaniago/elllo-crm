@@ -17,8 +17,11 @@ import { normalizarCodigo, type Falha } from "./acervo";
 
 type Consulta = Pick<pg.Pool, "query">;
 
-/** Posições aceitas em `catalog_products.fotos` (0 é a capa). */
-export const POSICAO_MAXIMA_DA_FOTO = 4;
+/**
+ * Posições aceitas em `catalog_products.fotos` (0 é a capa). Sem teto de fotos por peça (lote6): o número só
+ * protege a leitura do parâmetro (até 4 dígitos); a posição que não existe na lista dá `foto_inexistente`.
+ */
+export const POSICAO_MAXIMA_DA_FOTO = 9999;
 /** Validade do link assinado, em segundos (o pedido fala em até 10 minutos). */
 export const VALIDADE_DO_LINK_SEGUNDOS = 600;
 /** Quanto o navegador guarda o redirecionamento, em segundos. */
@@ -32,7 +35,7 @@ export type PedidoDeFoto = { codigo: string; n: number; soPublicada: boolean };
 export function lerPedidoDeFoto(params: URLSearchParams): PedidoDeFoto | null {
   const codigo = normalizarCodigo(params.get("codigo") ?? "");
   const nBruto = params.get("n") ?? "0";
-  if (!codigo || !/^\d$/.test(nBruto)) return null;
+  if (!codigo || !/^\d{1,4}$/.test(nBruto)) return null;
   const n = Number(nBruto);
   if (n > POSICAO_MAXIMA_DA_FOTO) return null;
   const so = params.get("so_publicada");
