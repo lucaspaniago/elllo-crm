@@ -57586,7 +57586,7 @@ create table if not exists public.acervo_previas (
 
 alter table public.acervo_previas drop constraint if exists acervo_previas_acao_check;
 alter table public.acervo_previas add constraint acervo_previas_acao_check
-  check (acao in ('cadastro', 'cadastro_lote', 'publicar', 'status', 'reserva', 'cancelar_reserva', 'datas_reserva', 'venda_com_entrega', 'excluir', 'fotos'));
+  check (acao in ('cadastro', 'cadastro_lote', 'publicar', 'status', 'reserva', 'cancelar_reserva', 'datas_reserva', 'venda_com_entrega', 'excluir', 'fotos', 'excluir_lote', 'editar', 'editar_lote'));
 
 create index if not exists acervo_previas_expira_idx
   on public.acervo_previas (expira_em) where gravada_em is null;
@@ -57611,6 +57611,9 @@ comment on column public.acervo_pecas.vendida_com_entrega_em is
 
 -- ---- fork elllo: tirar peça do acervo e fotos depois do cadastro (migration 9009) ----
 -- acervo_previas_acao_check ganha 'excluir' e 'fotos'; o vocabulário final está no bloco da 9006.
+
+-- ---- fork elllo: excluir e editar em lote no acervo (migration 9011) ----
+-- acervo_previas_acao_check ganha 'excluir_lote', 'editar' e 'editar_lote'; o vocabulário final está no bloco da 9006.
 
 -- ---- fork elllo: fotos sem teto por peça (migration 9010) ----
 -- Sai o CHECK catalog_products_fotos_no_maximo_5: o drop e o "não recriar" estão no bloco da 0390 (mais abaixo),

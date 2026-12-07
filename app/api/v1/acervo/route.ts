@@ -27,6 +27,13 @@
  *     (até 5 por peça, as mesmas regras). Erro numa peça: `{"ok":false,…,"peca":i}` e nada guardado. O `gravar`
  *     cria todas numa transação só (todas ou nenhuma) e devolve `pecas: [{id, codigo}]` na ordem do lote.
  *     São 2 chamadas (2 escritas no teto do token) para o lote todo.
+ *   - `previa_excluir_lote` {codigos: ["M-0001-1", …] (1 a 120)} (lote7): tira várias peças, tudo ou nada; alguma que
+ *     não existe ou já teve reserva, venda ou locação devolve o erro com `codigos` (quais) e nada fica guardado.
+ *   - `previa_editar` {codigo, modelo?, cor?, tamanho?, uso?, preco_venda_centavos?, preco_locacao_centavos?,
+ *                      descricao?, observacoes?} (lote7, 9011): ausente = não muda; `null` apaga descrição e
+ *     observações. As regras de preço do cadastro valem para o resultado. `vai_gravar` = {codigo, muda: {campo: {de, para}}}.
+ *   - `previa_editar_lote` {pecas: [{codigo, …os mesmos campos}] (1 a 120)} (lote7): cada peça com os seus campos;
+ *     peça sem mudança fica de fora (`sem_mudanca`). Tudo ou nada. O gravar de todas estas é 1 ida ao banco.
  *     → `{"ok":true,"id_previa","expira_em","vai_gravar":{…},…}` (nada gravado no acervo)
  *   - `gravar` {id_previa} → `{"ok":true,"acao","repetido",…}` (exatamente o que a prévia mostrou)
  * Leitura (sem prévia):
@@ -46,7 +53,10 @@ import {
   LOTE_MAXIMO,
   previaCadastro,
   previaCadastroLote,
+  previaEditar,
+  previaEditarLote,
   previaExcluir,
+  previaExcluirLote,
   previaFotos,
   previaCancelarReserva,
   previaDatasReserva,
@@ -92,6 +102,17 @@ const camposDaPeca = {
   descricao: texto(1000),
   observacoes: texto(2000),
 };
+/** O que o editar muda (lote7): tudo opcional; ausente = não muda. */
+const camposDaEdicao = {
+  modelo: z.string().min(1).max(120).optional(),
+  cor: z.string().min(1).max(60).optional(),
+  tamanho: z.string().min(1).max(30).optional(),
+  uso: z.enum(USOS).optional(),
+  preco_venda_centavos: centavos,
+  preco_locacao_centavos: centavos,
+  descricao: texto(1000),
+  observacoes: texto(2000),
+};
 const corpoSchema = z.discriminatedUnion("acao", [
   z.object({ acao: z.literal("previa_cadastro"), ...camposDaPeca }),
   z.object({
@@ -101,6 +122,9 @@ const corpoSchema = z.discriminatedUnion("acao", [
   }),
   z.object({ acao: z.literal("previa_publicar"), codigo, publicar: z.boolean().optional() }),
   z.object({ acao: z.literal("previa_excluir"), codigo }),
+  z.object({ acao: z.literal("previa_excluir_lote"), codigos: z.array(codigo).min(1).max(LOTE_MAXIMO) }),
+  z.object({ acao: z.literal("previa_editar"), codigo, ...camposDaEdicao }),
+  z.object({ acao: z.literal("previa_editar_lote"), pecas: z.array(z.object({ codigo, ...camposDaEdicao })).min(1).max(LOTE_MAXIMO) }),
   z.object({ acao: z.literal("previa_fotos"), codigo, modo: z.enum(["acrescentar", "trocar"]) }),
   z.object({ acao: z.literal("previa_status"), codigo, status: z.enum(STATUS), motivo: texto(500) }),
   z.object({
@@ -127,6 +151,12 @@ const corpoSchema = z.discriminatedUnion("acao", [
   }),
 ]);
 type Corpo = z.infer<typeof corpoSchema>;
+
+/** O corpo do editar sem o campo `acao` (os outros vão como vieram: ausente continua ausente). */
+function semAcao<T extends { acao: string }>(corpo: T): Omit<T, "acao"> {
+  const { acao: _acao, ...resto } = corpo;
+  return resto;
+}
 
 function responder(corpo: Record<string, unknown>, status: number, requestId: string) {
   return NextResponse.json(corpo, { status, headers: { "X-Request-Id": requestId } });
@@ -245,7 +275,10 @@ export async function POST(req: NextRequest) {
 
   // Início, fim, status e duração de cada ação (lote2): só a ação, o tamanho do lote e o tempo, nada da cliente.
   const inicio = performance.now();
-  const pecasDoLote = corpo.acao === "previa_cadastro_lote" ? { pecas: corpo.pecas.length } : {};
+  const pecasDoLote =
+    corpo.acao === "previa_cadastro_lote" || corpo.acao === "previa_editar_lote" ? { pecas: corpo.pecas.length }
+    : corpo.acao === "previa_excluir_lote" ? { pecas: corpo.codigos.length }
+    : {};
   logger.info("[acervo] início", { requestId, organizationId, acao: corpo.acao, ...pecasDoLote });
   const executar = async (): Promise<Response> => {
     try {
@@ -267,6 +300,9 @@ export async function POST(req: NextRequest) {
             corpo.acao === "previa_cadastro" ? await previaCadastro(pool, armazemDoStorage(requestId), organizationId, corpo, fotos, tokenId)
             : corpo.acao === "previa_cadastro_lote" ? await previaCadastroLote(pool, armazemDoStorage(requestId), organizationId, corpo, fotosDoLote, tokenId)
             : corpo.acao === "previa_excluir" ? await previaExcluir(pool, organizationId, corpo.codigo, tokenId)
+            : corpo.acao === "previa_excluir_lote" ? await previaExcluirLote(pool, organizationId, corpo.codigos, tokenId)
+            : corpo.acao === "previa_editar" ? await previaEditar(pool, organizationId, semAcao(corpo), tokenId)
+            : corpo.acao === "previa_editar_lote" ? await previaEditarLote(pool, organizationId, corpo, tokenId)
             : corpo.acao === "previa_fotos" ? await previaFotos(pool, armazemDoStorage(requestId), organizationId, corpo, fotos, tokenId)
             : corpo.acao === "previa_publicar" ? await previaPublicar(pool, organizationId, corpo.codigo, corpo.publicar ?? true, tokenId)
             : corpo.acao === "previa_status" ? await previaStatus(pool, organizationId, corpo.codigo, corpo.status, corpo.motivo ?? null, tokenId)
