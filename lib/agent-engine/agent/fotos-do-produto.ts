@@ -24,6 +24,23 @@ import { OK_KINDS, type BubbleOutcome } from './split-message';
 /** Teto de legenda de imagem do WhatsApp. Texto maior sai como texto, antes das fotos. */
 export const LIMITE_DA_LEGENDA = 1024;
 
+/**
+ * Fotos da peça pedida num envio (fork elllo, lote6). Não é o teto de mensagens do turno (esse continua para texto
+ * e o resto): é a proteção do job. A fila devolve o job depois de `QUEUE_VISIBILITY_TIMEOUT_MS` (10 min) sem
+ * renovar a posse; com o intervalo de foto (média ~2,75 s), 60 fotos levam ~3 min e sobra folga para o modelo e
+ * a rede. Acima disso, o envio repetiria fotos. Só as que vão sair são copiadas.
+ */
+export const FOTOS_DA_PECA_POR_ENVIO = 60;
+
+/**
+ * Intervalo entre as fotos da peça (lote6): 2 a 3,5 s, ao acaso. Mais largo que o das bolhas de texto (1,2 a 2 s):
+ * foto é envio de arquivo, e uma pessoa mandando foto a foto pela galeria leva uns 2 a 4 s entre elas. O acaso
+ * tira a cadência fixa, que é o que o WhatsApp lê como robô. O throttle do número, se for maior, vira o piso.
+ */
+export function intervaloEntreFotos(throttleMs: number = 1200, aleatorio: () => number = Math.random): number {
+  return Math.max(throttleMs, 2000) + Math.floor(aleatorio() * 1500);
+}
+
 const BUCKET_DA_CONVERSA = 'whatsapp-media';
 
 /**
@@ -195,7 +212,8 @@ export async function prepararFotosDoProduto(
       ? daView.filter((c) => fotoDaOrganizacao(c, input.tenantId))
       : (produto.fotos ?? []).filter((c) => fotoPertenceAoProduto(c, input.tenantId, produto.id));
   const fotos: FotoParaEnvio[] = [];
-  for (const origem of deste) {
+  // Só copia o que vai sair (lote6): a cópia é o que a conversa guarda.
+  for (const origem of deste.slice(0, FOTOS_DA_PECA_POR_ENVIO)) {
     const destino = `${input.tenantId}/${input.conversationId}/catalogo-${origem.split('/').pop()}`;
     if (await copiar(origem, destino))
       fotos.push({ kind: 'image', storagePath: destino, mime: mimeDaFoto(origem) });
