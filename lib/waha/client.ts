@@ -1012,7 +1012,8 @@ export class WahaClient {
     text: string,
     replyTo?: string | null,
   ): Promise<unknown> {
-    barrarSaidaDaSessao(session, "waha.sendMessage");
+    // saidalib1: o ÚNICO método que leva a exceção (texto para número liberado da organização).
+    barrarSaidaDaSessao(session, "waha.sendMessage", process.env, { textoPara: chatId });
     const res = await this.fetchComTeto(`${this.baseUrl}/api/sendText`, {
       method: "POST",
       headers: {
