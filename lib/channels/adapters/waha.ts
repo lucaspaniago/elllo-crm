@@ -94,13 +94,14 @@ function lidasNesteChat(ids: readonly string[] | undefined, to: string): string[
 }
 
 /**
- * saidalib1 (08/12/2026): a exceção da trava de saída só vale para TEXTO — sem cartão e sem
- * mídia. O cliente confere de novo com o endereço resolvido, e o visto que vem depois continua
- * barrado. Ver `lib/channels/saida-bloqueada.ts`.
+ * saidalib1 (08/12/2026): a exceção da trava de saída só vale para TEXTO (sem cartão e sem
+ * mídia) e para IMAGEM. O cliente confere de novo com o endereço resolvido, e o visto que vem
+ * depois continua barrado. Ver `lib/channels/saida-bloqueada.ts`.
  */
-function liberacaoDeTexto(envelope: OutboundEnvelope): { textoPara: string } | undefined {
-  const soTexto = envelope.kind !== "contact" && !envelope.contact && !envelope.media;
-  return soTexto ? { textoPara: envelope.to } : undefined;
+function liberacaoDeTexto(envelope: OutboundEnvelope): { para: string } | undefined {
+  if (envelope.kind === "contact" || envelope.contact) return undefined;
+  if (!envelope.media) return { para: envelope.to };
+  return envelope.kind === "image" ? { para: envelope.to } : undefined;
 }
 
 export const wahaAdapter: ChannelAdapter = {
