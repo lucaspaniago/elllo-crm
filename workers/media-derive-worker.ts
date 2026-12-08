@@ -49,6 +49,7 @@ import { IDIOMA_PADRAO, type Idioma } from "@/lib/i18n/idiomas";
 import { validarParProvedorModelo } from "@/lib/ai/par-provedor-modelo";
 import { reagirAConclusaoDeDerivacao } from "@/lib/escalacao/handoff-tecnico";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { lerLeituraDoPreGoLive } from "@/lib/ai/elegibilidade/leitura-pre-go-live";
 import { motivoDaRecusaDeDestino } from "@/lib/automation/destinos-internos-autorizados";
 import { DETALHE_TECNICO } from "@/lib/event-log/aviso-de-evento-morto";
 import { MENSAGEM_REDIGIDA } from "@/lib/lgpd/cascata";
@@ -194,6 +195,23 @@ export async function deriveMessageMedia(row: EventRow): Promise<HandlerResult> 
     return { consumer_key, status: "error", detail: "personal_check_failed" };
   }
   if (donoDaMidia.pessoal) return markSkipped("contato pessoal");
+
+  // saidalib1 (08/12/2026): canal em PRÉ-GO-LIVE → só o contato da lista de testadores do
+  // canal é lido. Vale para transcrição, foto, vídeo e documento, e para a reabertura do cron
+  // de leitura adiada (que passa por aqui). Falha de leitura FECHA o gasto, como a de cima.
+  const preGoLive = await lerLeituraDoPreGoLive(admin, {
+    organizationId: msg.organization_id,
+    conversationId: msg.conversation_id,
+  });
+  if (preGoLive.erro) {
+    logger.warn("[media-derive] leitura do pré-go-live falhou; a mídia não vai ao provedor", {
+      organization_id: msg.organization_id,
+      conversation_id: msg.conversation_id,
+      detail: preGoLive.erro,
+    });
+    return { consumer_key, status: "error", detail: "pre_go_live_check_failed" };
+  }
+  if (!preGoLive.permite) return markSkipped("fora da lista de teste do canal");
 
   if (!TIPOS_DERIVAVEIS.has(msg.type)) return { consumer_key, status: "skipped", detail: `type ${msg.type}` };
   // Vídeo é opt-in (custo: ffmpeg + N chamadas de visão): só deriva se algum agente

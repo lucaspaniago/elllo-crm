@@ -375,6 +375,8 @@ const envSchema = z.object({
   TESTE_DO_HERMES_ORGS: z.string().optional().default(''),
   // Fork elllo (saida1): orgs com a saída bloqueada (lib/channels/saida-bloqueada.ts). Vazio = o de sempre.
   SAIDA_BLOQUEADA_ORGS: z.string().optional().default(''),
+  // saidalib1: exceção da trava acima — "org:numero,..." — só TEXTO para esses números.
+  SAIDA_LIBERADA_PARA: z.string().optional().default(''),
   // Fork elllo (acervo1): orgs em que POST /api/v1/acervo responde (lib/acervo/acervo.ts). Vazio = desligado.
   ACERVO_ORGS: z.string().optional().default(''),
   // Contenção de egress — hosts EXTRA além do Supabase/WAHA (CSV). Fail-closed.

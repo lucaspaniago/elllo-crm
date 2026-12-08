@@ -1012,7 +1012,8 @@ export class WahaClient {
     text: string,
     replyTo?: string | null,
   ): Promise<unknown> {
-    barrarSaidaDaSessao(session, "waha.sendMessage");
+    // saidalib1: leva a exceção (texto para número liberado da organização).
+    barrarSaidaDaSessao(session, "waha.sendMessage", process.env, { para: chatId });
     const res = await this.fetchComTeto(`${this.baseUrl}/api/sendText`, {
       method: "POST",
       headers: {
@@ -1292,7 +1293,8 @@ export class WahaClient {
     chatId: string,
     plan: { endpoint: string; payload: Record<string, unknown> },
   ): Promise<unknown> {
-    barrarSaidaDaSessao(session, "waha.sendMedia");
+    // saidalib1: só IMAGEM leva a exceção; áudio, vídeo, documento e o resto continuam barrados.
+    barrarSaidaDaSessao(session, "waha.sendMedia", process.env, plan.endpoint === "sendImage" ? { para: chatId } : undefined);
     // Teto MAIOR aqui: `media-send.ts` manda `convert: true` em vídeo e áudio, e
     // o WAHA roda ffmpeg e baixa a URL do Storage antes de responder. Com o teto
     // de texto, o envio de áudio legítimo seria cortado — o conserto do timeout
