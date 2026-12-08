@@ -38,7 +38,11 @@
  * no cliente; os mesmos dois caminhos no adaptador do WAHA) para um número da lista
  * DAQUELA organização passa. Todo o resto continua barrado, inclusive para esse número:
  * visto, presença ("digitando"), status, áudio, vídeo, documento, figurinha, reação,
- * editar, apagar, cartão de contato, os outros adaptadores e o redrive do watchdog. O número casa só pelos dígitos de um chatId `<número>@c.us` /
+ * editar, apagar, cartão de contato, os outros adaptadores e o redrive do watchdog.
+ * saidalib2 (08/12/2026): o item também pode ser `org:<dígitos>@lid`, o @lid EXATO do
+ * contato da lista. O WhatsApp guarda muitos contatos só pelo @lid, e o adaptador manda
+ * para ele sem converter (`resolveCanonicalCusChatId` só mexe em @c.us): sem isto nenhuma
+ * resposta ao número liberado passava. Só esse @lid casa; qualquer outro continua barrado. O número casa só pelos dígitos de um chatId `<número>@c.us` /
  * `@s.whatsapp.net` (ou E.164), com e sem o nono dígito; `@lid`, grupo e canal nunca
  * casam. Item malformado é ignorado (o lado seguro). Vazia (o padrão) = nada muda.
  */
@@ -98,6 +102,12 @@ function formasDoNumero(digitos: string): string[] {
   return [d];
 }
 
+/** Chave de um @lid na lista (`lid:<dígitos>`): nunca colide com a forma de número. */
+function chaveDoLid(destino: string | null | undefined): string | null {
+  const m = /^(\d{6,20})@lid$/.exec(String(destino ?? "").trim());
+  return m ? `lid:${m[1]!}` : null;
+}
+
 /** Os dígitos do destino, só de chatId de pessoa (`@c.us`, `@s.whatsapp.net`) ou E.164. `@lid`, grupo e canal: null. */
 export function numeroDoDestino(destino: string | null | undefined): string | null {
   const s = String(destino ?? "").trim();
@@ -114,6 +124,13 @@ export function numerosLiberadosDaOrg(orgId: string | null | undefined, fonte: N
     const i = item.indexOf(":");
     if (i <= 0) continue;
     const org = item.slice(0, i).trim().toLowerCase();
+    if (org !== alvo) continue;
+    const lid = chaveDoLid(item.slice(i + 1));
+    if (lid) {
+      saida.add(lid);
+      continue;
+    }
+    if (/@/.test(item.slice(i + 1))) continue;
     const digitos = item.slice(i + 1).replace(/\D/g, "");
     if (org !== alvo || !/^55\d{10,11}$/.test(digitos)) continue;
     for (const f of formasDoNumero(digitos)) saida.add(f);
@@ -123,7 +140,7 @@ export function numerosLiberadosDaOrg(orgId: string | null | undefined, fonte: N
 
 /** O texto para este destino está liberado na organização (a exceção da trava). */
 export function textoLiberadoPara(orgId: string | null | undefined, destino: string | null | undefined, fonte: NodeJS.ProcessEnv = process.env): boolean {
-  const n = numeroDoDestino(destino);
+  const n = chaveDoLid(destino) ?? numeroDoDestino(destino);
   return n !== null && numerosLiberadosDaOrg(orgId, fonte).has(n);
 }
 
