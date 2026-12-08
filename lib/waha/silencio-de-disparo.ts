@@ -151,6 +151,25 @@ export interface PortaDoSilencio {
 }
 
 /**
+ * saidalib1 (08/12/2026): a chave PRÓPRIA do Jev de propaganda para ler fora da lista de
+ * teste do canal em pré-go-live — `settings.crm.jev_do_fork.propaganda_fora_da_lista_de_teste`.
+ * DESLIGADA por padrão: só o booleano `true` liga (pedido do dono, para a loja ter mais
+ * adiante o apanhado de propagandas como o CRM dele, sem imagem nova). É separada da
+ * derivação de mídia (transcrição, foto, vídeo), que continua presa à lista sem exceção.
+ */
+export function jevDePropagandaLeForaDaLista(settings: unknown): boolean {
+  const crm =
+    settings && typeof settings === "object" && !Array.isArray(settings)
+      ? (settings as Record<string, unknown>).crm
+      : undefined;
+  const jev =
+    crm && typeof crm === "object" && !Array.isArray(crm) ? (crm as Record<string, unknown>).jev_do_fork : undefined;
+  return (
+    !!jev && typeof jev === "object" && (jev as Record<string, unknown>).propaganda_fora_da_lista_de_teste === true
+  );
+}
+
+/**
  * Decide e, se for o caso, silencia. Devolve `true` quando a mensagem foi
  * silenciada — e então quem chama NÃO roda os efeitos pós-entrada.
  */
@@ -186,7 +205,11 @@ export async function silenciarDisparoAutomatico(
       // Sem a forma de disparo: as MESMAS condições, e então o Jev. Fora delas,
       // nada sai para a rede.
       if (!ligado || jaEscrevemos || contatoPessoal || !porta.propagandaPeloJev) return false;
-      if (porta.leituraPermitida && !(await porta.leituraPermitida(entrada.organizationId, entrada.conversationId))) {
+      if (
+        porta.leituraPermitida &&
+        !jevDePropagandaLeForaDaLista(settings) &&
+        !(await porta.leituraPermitida(entrada.organizationId, entrada.conversationId))
+      ) {
         return false;
       }
       peloJev = await porta.propagandaPeloJev(entrada.organizationId, entrada.contactId, texto, settings);
