@@ -93,6 +93,16 @@ function lidasNesteChat(ids: readonly string[] | undefined, to: string): string[
   return ficam.length > 0 ? ficam : undefined;
 }
 
+/**
+ * saidalib1 (08/12/2026): a exceção da trava de saída só vale para TEXTO — sem cartão e sem
+ * mídia. O cliente confere de novo com o endereço resolvido, e o visto que vem depois continua
+ * barrado. Ver `lib/channels/saida-bloqueada.ts`.
+ */
+function liberacaoDeTexto(envelope: OutboundEnvelope): { textoPara: string } | undefined {
+  const soTexto = envelope.kind !== "contact" && !envelope.contact && !envelope.media;
+  return soTexto ? { textoPara: envelope.to } : undefined;
+}
+
 export const wahaAdapter: ChannelAdapter = {
   provider: "waha",
 
@@ -393,8 +403,8 @@ export const wahaAdapter: ChannelAdapter = {
   },
 
   async send(envelope: OutboundEnvelope): Promise<{ externalId: string | null }> {
-    barrarSaidaDaOrg(envelope.organizationId, "waha.adapter.send");
-    barrarSaidaDaSessao(envelope.sessionRef, "waha.adapter.send");
+    barrarSaidaDaOrg(envelope.organizationId, "waha.adapter.send", process.env, liberacaoDeTexto(envelope));
+    barrarSaidaDaSessao(envelope.sessionRef, "waha.adapter.send", process.env, liberacaoDeTexto(envelope));
     const client = getWahaClient();
     // Sem env de WAHA o comportamento atual é NOOP, não erro: a UI mostra o
     // banner de "container não está no ar". Transformar em exceção mudaria o
