@@ -1,9 +1,9 @@
 /**
  * Fork elllo (saidalib1, 08/12/2026): a EXCEÇÃO da trava de saída. Com a organização em
- * SAIDA_BLOQUEADA_ORGS, só TEXTO para um número de SAIDA_LIBERADA_PARA daquela organização
- * chega à rede. Qualquer outro número, qualquer outra ação (visto, digitando, mídia, reação,
- * editar, apagar, cartão, status) e o número liberado de OUTRA organização continuam
- * `saida_bloqueada`. Números fictícios.
+ * SAIDA_BLOQUEADA_ORGS, só TEXTO e IMAGEM para um número de SAIDA_LIBERADA_PARA daquela
+ * organização chegam à rede. Qualquer outro número, qualquer outra ação (visto, digitando,
+ * áudio, vídeo, documento, reação, editar, apagar, cartão, status) e o número liberado de
+ * OUTRA organização continuam `saida_bloqueada`. Números fictícios.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -55,14 +55,14 @@ describe("exceção da trava: a lista", () => {
     const e = env(ORG, `${ORG}:${LIBERADO}`);
     expect(() => barrarSaidaDaOrg(ORG, "x", e)).toThrow(SaidaBloqueadaError);
     expect(() => barrarSaidaDaSessao(SESSAO, "x", e)).toThrow(SaidaBloqueadaError);
-    expect(() => barrarSaidaDaOrg(ORG, "x", e, { textoPara: `${LIBERADO}@c.us` })).not.toThrow();
-    expect(() => barrarSaidaDaSessao(SESSAO, "x", e, { textoPara: `${LIBERADO}@c.us` })).not.toThrow();
-    expect(() => barrarSaidaDaSessao(SESSAO, "x", e, { textoPara: `${OUTRO}@c.us` })).toThrow(SaidaBloqueadaError);
+    expect(() => barrarSaidaDaOrg(ORG, "x", e, { para: `${LIBERADO}@c.us` })).not.toThrow();
+    expect(() => barrarSaidaDaSessao(SESSAO, "x", e, { para: `${LIBERADO}@c.us` })).not.toThrow();
+    expect(() => barrarSaidaDaSessao(SESSAO, "x", e, { para: `${OUTRO}@c.us` })).toThrow(SaidaBloqueadaError);
   });
   it("o número liberado de OUTRA organização não abre a trava desta", () => {
     const e = env(ORG, `${OUTRA}:${LIBERADO}`);
-    expect(() => barrarSaidaDaSessao(SESSAO, "x", e, { textoPara: `${LIBERADO}@c.us` })).toThrow(SaidaBloqueadaError);
-    expect(() => barrarSaidaDaOrg(ORG, "x", e, { textoPara: `${LIBERADO}@c.us` })).toThrow(SaidaBloqueadaError);
+    expect(() => barrarSaidaDaSessao(SESSAO, "x", e, { para: `${LIBERADO}@c.us` })).toThrow(SaidaBloqueadaError);
+    expect(() => barrarSaidaDaOrg(ORG, "x", e, { para: `${LIBERADO}@c.us` })).toThrow(SaidaBloqueadaError);
   });
   it("organização sem trava: a lista não muda nada", () => {
     expect(() => barrarSaidaDaOrg(OUTRA, "x", env(ORG, ""))).not.toThrow();
@@ -94,13 +94,29 @@ describe("exceção da trava: o cliente do WAHA", () => {
     expect(rede).not.toHaveBeenCalled();
   });
 
-  it("para o número liberado, todo o resto continua barrado: visto, digitando, mídia, reação, editar, apagar, cartão, status", async () => {
+  it("IMAGEM para o número liberado chega à rede; para qualquer outro, saida_bloqueada sem rede", async () => {
+    const { rede, c } = ligar();
+    await c.sendMedia(SESSAO, `${LIBERADO_12}@c.us`, { endpoint: "sendImage", payload: { file: {} } });
+    expect(rede).toHaveBeenCalledTimes(1);
+    expect(String((rede.mock.calls[0] as unknown[])[0])).toMatch(/\/api\/sendImage$/);
+    for (const destino of [`${OUTRO}@c.us`, "123456789012345@lid", "120363000000000000@g.us"]) {
+      await expect(c.sendMedia(SESSAO, destino, { endpoint: "sendImage", payload: {} })).rejects.toBeInstanceOf(
+        SaidaBloqueadaError,
+      );
+    }
+    expect(rede).toHaveBeenCalledTimes(1);
+  });
+
+  it("para o número liberado, todo o resto continua barrado: visto, digitando, áudio, vídeo, documento, figurinha, reação, editar, apagar, cartão, status", async () => {
     const { rede, c } = ligar();
     const chat = `${LIBERADO}@c.us`;
     const outras = [
       () => c.sendSeen(SESSAO, chat),
       () => c.setPresence(SESSAO, chat, "typing"),
-      () => c.sendMedia(SESSAO, chat, { endpoint: "/api/sendImage", payload: {} } as never),
+      () => c.sendMedia(SESSAO, chat, { endpoint: "sendVoice", payload: {} }),
+      () => c.sendMedia(SESSAO, chat, { endpoint: "sendVideo", payload: {} }),
+      () => c.sendMedia(SESSAO, chat, { endpoint: "sendFile", payload: {} }),
+      () => c.sendMedia(SESSAO, chat, { endpoint: "sendImage/../sendFile", payload: {} }),
       () => c.sendReaction(SESSAO, "m1", "👍"),
       () => c.editMessage(SESSAO, chat, "m1", "x"),
       () => c.deleteMessage(SESSAO, chat, "m1"),
@@ -119,13 +135,18 @@ describe("exceção da trava: o adaptador do WAHA", () => {
   const base = { organizationId: ORG, sessionRef: SESSAO } as const;
   const enviar = (extra: Record<string, unknown>) => wahaAdapter.send({ ...base, ...extra } as never);
 
-  it("mídia e cartão para o número liberado continuam barrados, antes de qualquer rede", async () => {
+  it("áudio, vídeo, documento e cartão para o número liberado continuam barrados, antes de qualquer rede", async () => {
     vi.stubEnv("SAIDA_BLOQUEADA_ORGS", ORG);
     vi.stubEnv("SAIDA_LIBERADA_PARA", `${ORG}:${LIBERADO}`);
     const rede = vi.fn(async () => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", rede);
+    for (const kind of ["audio", "video", "document", "sticker"]) {
+      await expect(
+        enviar({ to: `${LIBERADO}@c.us`, kind, media: { url: "https://x.invalid/a", mimeType: "application/octet-stream" } }),
+      ).rejects.toBeInstanceOf(SaidaBloqueadaError);
+    }
     await expect(
-      enviar({ to: `${LIBERADO}@c.us`, kind: "image", media: { url: "https://x.invalid/a.jpg", mimeType: "image/jpeg" } }),
+      enviar({ to: `${OUTRO}@c.us`, kind: "image", media: { url: "https://x.invalid/a.jpg", mimeType: "image/jpeg" } }),
     ).rejects.toBeInstanceOf(SaidaBloqueadaError);
     await expect(
       enviar({ to: `${LIBERADO}@c.us`, kind: "contact", contact: { fullName: "X", phoneNumber: OUTRO } }),

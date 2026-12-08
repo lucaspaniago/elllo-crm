@@ -70,6 +70,8 @@ import type { createAdminClient } from "@/lib/supabase/admin";
 import { decidirSilencio, type DisparoAutomatico } from "@/lib/waha/disparo-automatico";
 import type { ItemNovoDoApanhado } from "@/lib/escalacao/itens-do-apanhado";
 import { textoParaPerguntar } from "@/lib/escalacao/propaganda-pelo-jev";
+import { lerLeituraDoPreGoLive } from "@/lib/ai/elegibilidade/leitura-pre-go-live";
+
 
 type Admin = ReturnType<typeof createAdminClient>;
 
@@ -140,6 +142,12 @@ export interface PortaDoSilencio {
   propagandaPeloJev?(org: string, contato: string, texto: string, settings: unknown): Promise<PropagandaPeloJev | null>;
   /** Fork elllo (9004): a mensagem silenciada entra no apanhado. Ausente = não entra. */
   registrarNoApanhado?(item: ItemNovoDoApanhado): Promise<void>;
+  /**
+   * saidalib1 (08/12/2026): o Jev pode LER esta conversa? Com o canal em pré-go-live, só o
+   * contato da lista de teste. Lança na dúvida (a decisão vira "segue como hoje", sem Jev).
+   * Ausente = sem esta régua (os testes antigos).
+   */
+  leituraPermitida?(org: string, conversa: string): Promise<boolean>;
 }
 
 /**
@@ -178,6 +186,9 @@ export async function silenciarDisparoAutomatico(
       // Sem a forma de disparo: as MESMAS condições, e então o Jev. Fora delas,
       // nada sai para a rede.
       if (!ligado || jaEscrevemos || contatoPessoal || !porta.propagandaPeloJev) return false;
+      if (porta.leituraPermitida && !(await porta.leituraPermitida(entrada.organizationId, entrada.conversationId))) {
+        return false;
+      }
       peloJev = await porta.propagandaPeloJev(entrada.organizationId, entrada.contactId, texto, settings);
       if (!peloJev?.propaganda) return false;
       decisao = { silenciar: true, motivo: "silenciar" };
@@ -243,6 +254,12 @@ const ESTADOS_ENCERRADOS = new Set(["closed", "resolved", "archived"]);
 export function portaDoSupabase(admin: Admin, requestId?: string): PortaDoSilencio {
   const pedido = requestId ?? null;
   return {
+    async leituraPermitida(org, conversa) {
+      const r = await lerLeituraDoPreGoLive(admin, { organizationId: org, conversationId: conversa });
+      if (r.erro) throw new Error(r.erro);
+      return r.permite;
+    },
+
     async settingsDaOrganizacao(org) {
       const { data, error } = await admin.from("organizations").select("settings").eq("id", org).maybeSingle();
       if (error) throw new Error(error.message);

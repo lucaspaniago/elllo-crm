@@ -34,11 +34,11 @@
  * ## A exceção (saidalib1, 08/12/2026 — pedido do dono: "Exceção na trava")
  *
  * `SAIDA_LIBERADA_PARA` — itens `org:numero`, separados por vírgula. Com a organização
- * bloqueada, SÓ o envio de TEXTO (`sendMessage` do cliente e o caminho de texto do
- * adaptador do WAHA) para um número da lista DAQUELA organização passa. Todo o resto
- * continua barrado, inclusive para esse número: visto, presença ("digitando"), status,
- * mídia, reação, editar, apagar, cartão de contato, os outros adaptadores e o redrive do
- * watchdog. O número casa só pelos dígitos de um chatId `<número>@c.us` /
+ * bloqueada, SÓ o envio de TEXTO e de IMAGEM (`sendMessage` e `sendMedia` com `sendImage`
+ * no cliente; os mesmos dois caminhos no adaptador do WAHA) para um número da lista
+ * DAQUELA organização passa. Todo o resto continua barrado, inclusive para esse número:
+ * visto, presença ("digitando"), status, áudio, vídeo, documento, figurinha, reação,
+ * editar, apagar, cartão de contato, os outros adaptadores e o redrive do watchdog. O número casa só pelos dígitos de um chatId `<número>@c.us` /
  * `@s.whatsapp.net` (ou E.164), com e sem o nono dígito; `@lid`, grupo e canal nunca
  * casam. Item malformado é ignorado (o lado seguro). Vazia (o padrão) = nada muda.
  */
@@ -85,9 +85,9 @@ export function sessaoDeOrgBloqueada(sessao: string | null | undefined, fonte: N
   });
 }
 
-/** Só para envio de TEXTO: o destino (chatId ou E.164) que a exceção pode liberar. */
+/** Só para envio de TEXTO ou IMAGEM: o destino (chatId ou E.164) que a exceção pode liberar. */
 export interface LiberacaoDeTexto {
-  textoPara: string | null | undefined;
+  para: string | null | undefined;
 }
 
 /** As formas do número (com e sem o nono dígito do Brasil). */
@@ -140,7 +140,7 @@ function orgBloqueadaDaSessao(sessao: string, fonte: NodeJS.ProcessEnv): string 
 
 /**
  * Lança `SaidaBloqueadaError` se a organização está com a saída bloqueada. `liberacao` só
- * vem do envio de TEXTO: com o destino na lista da organização, passa (a exceção).
+ * vem do envio de TEXTO ou IMAGEM: com o destino na lista da organização, passa (a exceção).
  */
 export function barrarSaidaDaOrg(
   orgId: string | null | undefined,
@@ -149,13 +149,13 @@ export function barrarSaidaDaOrg(
   liberacao?: LiberacaoDeTexto,
 ): void {
   if (!saidaBloqueadaDaOrg(orgId, fonte)) return;
-  if (liberacao && textoLiberadoPara(orgId, liberacao.textoPara, fonte)) return;
+  if (liberacao && textoLiberadoPara(orgId, liberacao.para, fonte)) return;
   throw new SaidaBloqueadaError(onde);
 }
 
 /**
  * Lança `SaidaBloqueadaError` se a sessão do WAHA é de organização com a saída bloqueada.
- * `liberacao` só vem do envio de TEXTO (ver `barrarSaidaDaOrg`).
+ * `liberacao` só vem do envio de TEXTO ou IMAGEM (ver `barrarSaidaDaOrg`).
  */
 export function barrarSaidaDaSessao(
   sessao: string | null | undefined,
@@ -165,6 +165,6 @@ export function barrarSaidaDaSessao(
 ): void {
   if (!sessaoDeOrgBloqueada(sessao, fonte)) return;
   const org = orgBloqueadaDaSessao(String(sessao), fonte);
-  if (liberacao && org && textoLiberadoPara(org, liberacao.textoPara, fonte)) return;
+  if (liberacao && org && textoLiberadoPara(org, liberacao.para, fonte)) return;
   throw new SaidaBloqueadaError(onde);
 }
