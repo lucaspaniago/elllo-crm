@@ -12,7 +12,11 @@ import {
   decidirLeituraDoPreGoLive,
   lerLeituraDoPreGoLive,
 } from "@/lib/ai/elegibilidade/leitura-pre-go-live";
-import { silenciarDisparoAutomatico, type PortaDoSilencio } from "@/lib/waha/silencio-de-disparo";
+import {
+  jevDePropagandaLeForaDaLista,
+  silenciarDisparoAutomatico,
+  type PortaDoSilencio,
+} from "@/lib/waha/silencio-de-disparo";
 
 const LISTA = ["+5567991231111"];
 const PRE = { ai_gate: "allowlist", ai_gate_mode: "pre_go_live", ai_test_phone_numbers: LISTA };
@@ -94,6 +98,18 @@ describe("o Jev de propaganda respeita a lista do pré-go-live", () => {
     await expect(silenciarDisparoAutomatico({} as never, ENTRADA, p)).resolves.toBe(false);
     expect(p.propagandaPeloJev).not.toHaveBeenCalled();
   });
+  it("a chave própria do Jev (desligada por padrão): só o booleano true o deixa ler fora da lista", async () => {
+    expect(jevDePropagandaLeForaDaLista(null)).toBe(false);
+    expect(jevDePropagandaLeForaDaLista({ crm: { jev_do_fork: { propaganda: true } } })).toBe(false);
+    expect(jevDePropagandaLeForaDaLista({ crm: { jev_do_fork: { propaganda_fora_da_lista_de_teste: "true" } } })).toBe(false);
+    expect(jevDePropagandaLeForaDaLista({ crm: { jev_do_fork: { propaganda_fora_da_lista_de_teste: true } } })).toBe(true);
+    const ligada = { crm: { jev_do_fork: { propaganda: true, propaganda_fora_da_lista_de_teste: true } } };
+    const p = { ...porta(vi.fn(async () => false)), settingsDaOrganizacao: vi.fn(async () => ligada) };
+    await expect(silenciarDisparoAutomatico({} as never, ENTRADA, p)).resolves.toBe(true);
+    expect(p.propagandaPeloJev).toHaveBeenCalledTimes(1);
+    expect(p.leituraPermitida).not.toHaveBeenCalled();
+  });
+
   it("na lista (ou canal aberto): o Jev segue como antes", async () => {
     const p = porta(vi.fn(async () => true));
     await expect(silenciarDisparoAutomatico({} as never, ENTRADA, p)).resolves.toBe(true);
