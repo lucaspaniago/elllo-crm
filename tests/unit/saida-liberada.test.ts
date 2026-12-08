@@ -163,3 +163,59 @@ describe("exceção da trava: o adaptador do WAHA", () => {
     expect(rede).not.toHaveBeenCalled();
   });
 });
+
+describe("saidalib2: o @lid EXATO listado também é liberado (só texto e imagem)", () => {
+  const LID = "123456789012345";
+  const OUTRO_LID = "987654321098765";
+  const lista = `${ORG}:${LIBERADO},${ORG}:${LID}@lid,${OUTRA}:${OUTRO_LID}@lid,${ORG}:abc@lid,${ORG}:12@lid`;
+
+  it("a lista guarda o @lid à parte do número; @lid malformado ou de outra org não entra", () => {
+    expect([...numerosLiberadosDaOrg(ORG, env(ORG, lista))].sort()).toEqual([LIBERADO_12, LIBERADO, `lid:${LID}`].sort());
+    expect(textoLiberadoPara(ORG, `${LID}@lid`, env(ORG, lista))).toBe(true);
+    expect(textoLiberadoPara(ORG, `${OUTRO_LID}@lid`, env(ORG, lista))).toBe(false);
+    expect(textoLiberadoPara(ORG, `${LID}@c.us`, env(ORG, lista))).toBe(false);
+    expect(textoLiberadoPara(ORG, `${LID}@g.us`, env(ORG, lista))).toBe(false);
+    expect(textoLiberadoPara(OUTRA, `${LID}@lid`, env(OUTRA, lista))).toBe(false);
+  });
+
+  it("cliente: texto e imagem ao @lid listado chegam à rede; o resto ao mesmo @lid e outro @lid continuam barrados", async () => {
+    vi.stubEnv("SAIDA_BLOQUEADA_ORGS", ORG);
+    vi.stubEnv("SAIDA_LIBERADA_PARA", lista);
+    const rede = vi.fn(async () => new Response(JSON.stringify({ id: "true_x@lid_ABC" }), { status: 200 }));
+    vi.stubGlobal("fetch", rede);
+    const c = new WahaClient("http://waha.invalido", "chave");
+    const chat = `${LID}@lid`;
+    await c.sendMessage(SESSAO, chat, "oi");
+    await c.sendMedia(SESSAO, chat, { endpoint: "sendImage", payload: { file: {} } });
+    expect(rede).toHaveBeenCalledTimes(2);
+    const barradas = [
+      () => c.sendMessage(SESSAO, `${OUTRO_LID}@lid`, "oi"),
+      () => c.sendSeen(SESSAO, chat),
+      () => c.setPresence(SESSAO, chat, "typing"),
+      () => c.sendMedia(SESSAO, chat, { endpoint: "sendVoice", payload: {} }),
+      () => c.sendMedia(SESSAO, chat, { endpoint: "sendFile", payload: {} }),
+      () => c.sendContactVcard(SESSAO, chat, [] as never),
+    ];
+    for (const chamar of barradas) {
+      await expect(chamar()).rejects.toBeInstanceOf(SaidaBloqueadaError);
+    }
+    expect(rede).toHaveBeenCalledTimes(2);
+  });
+
+  it("adaptador: áudio e cartão ao @lid listado e texto a outro @lid barram antes da rede", async () => {
+    vi.stubEnv("SAIDA_BLOQUEADA_ORGS", ORG);
+    vi.stubEnv("SAIDA_LIBERADA_PARA", lista);
+    const rede = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", rede);
+    const enviar = (extra: Record<string, unknown>) =>
+      wahaAdapter.send({ organizationId: ORG, sessionRef: SESSAO, ...extra } as never);
+    await expect(
+      enviar({ to: `${LID}@lid`, kind: "audio", media: { url: "https://x.invalid/a", mimeType: "audio/ogg" } }),
+    ).rejects.toBeInstanceOf(SaidaBloqueadaError);
+    await expect(
+      enviar({ to: `${LID}@lid`, kind: "contact", contact: { fullName: "X", phoneNumber: OUTRO } }),
+    ).rejects.toBeInstanceOf(SaidaBloqueadaError);
+    await expect(enviar({ to: `${OUTRO_LID}@lid`, kind: "text", body: "oi" })).rejects.toBeInstanceOf(SaidaBloqueadaError);
+    expect(rede).not.toHaveBeenCalled();
+  });
+});
