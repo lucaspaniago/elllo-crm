@@ -14,8 +14,17 @@ import { farejarTipo, type TipoDeLogo } from "@/lib/branding/logo-arquivo";
 export const FOTO_LADO_MAXIMO = 1600;
 /** 800 KB: folga sobre os 150–250 KB de uma foto de 1600 px bem comprimida. */
 export const FOTO_BYTES_MAXIMO = 800 * 1024;
-/** O mesmo `cardinality(fotos) <= 5` de `catalog_products`. */
-export const FOTOS_POR_PECA = 5;
+/**
+ * Fotos por peça: SEM teto (lote6, pedido do Lucas em 07/12/2026: "não quero essa limitação de 5"). O CHECK
+ * `cardinality(fotos) <= 5` da 0390 sai na migration 9010. Cada foto continua conferida (JPEG/PNG, até
+ * `FOTO_BYTES_MAXIMO`, lado até `FOTO_LADO_MAXIMO`).
+ *
+ * O que limita UM envio é o corpo do pedido: 48 MiB para toda ação do acervo. Fica abaixo do
+ * `proxyClientMaxBodySize` do Next (51 MiB) e segura a memória do app, que lê o corpo inteiro antes de
+ * conferir: dá ~60 fotos no tamanho máximo, ~200 fotos de 1600 px bem comprimidas (150–250 KB). Mais que isso
+ * vai em partes: o cadastro (ou o lote) com as primeiras, e depois `previa_fotos` com `acrescentar` para o resto.
+ */
+export const TETO_DO_CORPO_DO_ACERVO = 48 * 1024 * 1024;
 
 export type ConferenciaDaFoto =
   | { ok: true; tipo: TipoDeLogo; largura: number; altura: number }

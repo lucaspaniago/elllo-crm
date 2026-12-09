@@ -57346,7 +57346,7 @@ create table if not exists public.acervo_previas (
 
 alter table public.acervo_previas drop constraint if exists acervo_previas_acao_check;
 alter table public.acervo_previas add constraint acervo_previas_acao_check
-  check (acao in ('cadastro', 'publicar', 'status', 'reserva', 'cancelar_reserva'));
+  check (acao in ('cadastro', 'cadastro_lote', 'publicar', 'status', 'reserva', 'cancelar_reserva', 'datas_reserva', 'venda_com_entrega', 'excluir', 'fotos', 'excluir_lote', 'editar', 'editar_lote'));
 
 create index if not exists acervo_previas_expira_idx
   on public.acervo_previas (expira_em) where gravada_em is null;
@@ -57357,6 +57357,27 @@ grant  all on public.acervo_previas to service_role;
 
 comment on table public.acervo_previas is
   'Fork elllo (9006): a prévia de uma escrita no acervo (vale 30 minutos). Gravar aplica exatamente o que a prévia mostrou, uma vez só. Só o servidor lê e grava.';
+
+-- ---- fork elllo: reserva com datas combinadas e peça vendida com entrega (migration 9007) ----
+alter table public.acervo_pecas add column if not exists vendida_com_entrega_em timestamptz;
+
+comment on column public.acervo_pecas.vendida_com_entrega_em is
+  'Fork elllo (9007): a peça foi vendida e só sai para a compradora depois das locações já marcadas. Preenchida = nenhuma reserva nova; nula = sem a marca.';
+
+-- acervo_previas_acao_check: o vocabulário final (com 'datas_reserva' e 'venda_com_entrega') está no bloco da 9006.
+
+-- ---- fork elllo: cadastro em lote no acervo (migration 9008) ----
+-- acervo_previas_acao_check ganha 'cadastro_lote'; o vocabulário final está no bloco da 9006.
+
+-- ---- fork elllo: tirar peça do acervo e fotos depois do cadastro (migration 9009) ----
+-- acervo_previas_acao_check ganha 'excluir' e 'fotos'; o vocabulário final está no bloco da 9006.
+
+-- ---- fork elllo: excluir e editar em lote no acervo (migration 9011) ----
+-- acervo_previas_acao_check ganha 'excluir_lote', 'editar' e 'editar_lote'; o vocabulário final está no bloco da 9006.
+
+-- ---- fork elllo: fotos sem teto por peça (migration 9010) ----
+-- Sai o CHECK catalog_products_fotos_no_maximo_5: o drop e o "não recriar" estão no bloco da 0390 (mais abaixo),
+-- que é quem o recriava a cada reaplicação.
 
 -- ---- #3042: desmarcar o exemplo tira do RAG os trechos já aprendidos da conversa (migration 0688) ----
 -- Desmarcar `usable_for_rag` só impedia ingestões futuras; os `ai_chunks` já gravados da conversa
@@ -88884,8 +88905,8 @@ alter table public.catalog_products
   add column if not exists fotos text[] not null default '{}';
 alter table public.catalog_products
   drop constraint if exists catalog_products_fotos_no_maximo_5;
-alter table public.catalog_products
-  add constraint catalog_products_fotos_no_maximo_5 check (cardinality(fotos) <= 5);
+-- fork elllo (lote6, migration 9010): o CHECK `cardinality(fotos) <= 5` NÃO é recriado aqui. A loja tem peça com
+-- mais de 5 fotos; recriá-lo a cada reaplicação falharia nela. O drop acima fica (tira de quem ainda o tem).
 comment on column public.catalog_products.fotos is
   'Caminhos em storage/catalog-photos, sempre <organization_id>/<id>/<uuid>.<jpg|png>. A ordem é a da tela e a primeira é a capa. Escrito só por app/api/v1/products/[id]/fotos.';
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)

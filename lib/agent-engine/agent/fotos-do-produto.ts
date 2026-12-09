@@ -104,6 +104,52 @@ export function copiarFotoNoStorage(log: Log): CopiarFoto {
   };
 }
 
+/**
+ * Fotos da cor (lote5, pedido do site da Martinica, rodada 7). Na loja, as fotos da COR de um modelo moram numa peça
+ * dessa cor, a "guardiã"; as outras peças da cor podem não ter foto própria. A view `gestao.fotos_da_peca` (só no
+ * banco da loja) diz, para cada peça, de qual peça são as fotos que ela mostra: a própria, ou a guardiã da cor.
+ *
+ * Banco sem a view (o CRM do Lucas não tem o schema `gestao`): fica o jeito de sempre, só as fotos da peça. A falta
+ * é lembrada por um tempo, para não perguntar ao banco a cada envio.
+ */
+const VIEW_DAS_FOTOS_DA_COR = 'gestao.fotos_da_peca';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Caminho de foto de QUALQUER peça desta organização: `<org>/<uuid da peça>/<arquivo>`, na forma do catálogo. */
+function fotoDaOrganizacao(caminho: string, tenantId: string): boolean {
+  const dono = caminho.split('/')[1] ?? '';
+  return UUID.test(dono) && fotoPertenceAoProduto(caminho, tenantId, dono);
+}
+const SEM_VIEW_POR_MS = 10 * 60_000;
+let semViewAte = 0;
+
+/** Só para os testes: esquece que o banco não tinha a view. */
+export function esquecerFaltaDaViewDasFotos(): void {
+  semViewAte = 0;
+}
+
+/**
+ * As fotos que a view dá para a peça. O contrato é só `organization_id`, `peca_id` e `fotos` (na ordem, a
+ * primeira é a capa): a view decide de qual nível elas vêm — hoje a cor (lote5); depois unidade > tamanho > cor,
+ * sem mudar nada aqui. Cada caminho já diz de qual peça é (`<org>/<peça>/<arquivo>`), e quem chama confere.
+ */
+async function fotosPelaView(db: Queryable, tenantId: string, pecaId: string): Promise<string[] | null> {
+  if (Date.now() < semViewAte) return null;
+  try {
+    const { rows } = await db.query<{ fotos: string[] | null }>(
+      `select fotos from ${VIEW_DAS_FOTOS_DA_COR} where organization_id = $1 and peca_id = $2`,
+      [tenantId, pecaId],
+    );
+    return rows[0]?.fotos ?? null;
+  } catch (e) {
+    // 42P01: a view (ou o schema) não existe neste banco; 3F000: schema não existe. Qualquer outro erro também
+    // degrada para o jeito de sempre, sem lembrar (pode ser passageiro).
+    const code = (e as { code?: string }).code;
+    if (code === '42P01' || code === '3F000') semViewAte = Date.now() + SEM_VIEW_POR_MS;
+    return null;
+  }
+}
+
 export type FotosPreparadas =
   | { ok: true; fotos: FotoParaEnvio[]; tinha: number }
   | { ok: false; code: 'produto_nao_encontrado'; message: string };
@@ -115,6 +161,11 @@ export type FotosPreparadas =
  * qualquer coisa: o modelo corrige o código e tenta de novo. Foto que não copia
  * NÃO derruba o envio — ela fica de fora e o texto sai (degradar para só texto);
  * `tinha` deixa quem chama dizer ao modelo que faltou foto.
+ *
+ * Fotos da peça do acervo (lote5/lote6): quando o banco tem a view `gestao.fotos_da_peca` (só o da loja), ela
+ * decide o que a peça mostra — as próprias, as do tamanho ou as da cor —, porque a lista da peça guardiã guarda
+ * `[cor | tamanho | próprias]` e mandá-la inteira mandaria fotos de outro nível. Sem a view (o CRM do Lucas) ou
+ * sem linha nela (produto fora do acervo), as próprias, como sempre. Uma ida a mais ao banco por envio.
  */
 export async function prepararFotosDoProduto(
   db: Queryable,
@@ -135,11 +186,14 @@ export async function prepararFotosDoProduto(
         '`codigo` que crm_search_products devolveu, ou envie sem produto_codigo.',
     };
   }
-  // Só caminho que é DESTE produto: a linha é gravável pelo PostgREST e a cópia
-  // é por service role — sem o filtro, sairia foto de outra organização.
-  const deste = (produto.fotos ?? []).filter((c) =>
-    fotoPertenceAoProduto(c, input.tenantId, produto.id),
-  );
+  // Só caminho desta organização: a linha é gravável pelo PostgREST e a cópia é por service role — sem o
+  // filtro, sairia foto de outra organização. As da view têm de ser da pasta de alguma peça da organização
+  // (a própria, a guardiã do tamanho ou a da cor); as próprias, da pasta do produto.
+  const daView = await fotosPelaView(db, input.tenantId, produto.id);
+  const deste =
+    daView !== null
+      ? daView.filter((c) => fotoDaOrganizacao(c, input.tenantId))
+      : (produto.fotos ?? []).filter((c) => fotoPertenceAoProduto(c, input.tenantId, produto.id));
   const fotos: FotoParaEnvio[] = [];
   for (const origem of deste) {
     const destino = `${input.tenantId}/${input.conversationId}/catalogo-${origem.split('/').pop()}`;
