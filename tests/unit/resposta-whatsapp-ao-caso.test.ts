@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   consumirComResultado,
@@ -391,6 +391,29 @@ describe("resposta citando o aviso de caso (#5257)", () => {
     expect(result).toEqual({ consumed: true, result: null });
     expect(chamouRespostaDoCaso(rpc)).toBe(false);
     expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  describe("com a citação a cargo do Hermes (CITACAO_COM_O_HERMES_ORGS)", () => {
+    beforeEach(() => vi.stubEnv("CITACAO_COM_O_HERMES_ORGS", `outra, ${ORG}`));
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("a citação não responde o caso nem manda confirmação, e continua sem virar conversa", async () => {
+      const { db: client, rpc } = dbComAviso();
+      expect(await consumirComResultado(client, citado("Pode vir amanhã às 15h"))).toEqual({ consumed: true, result: null });
+      expect(chamouRespostaDoCaso(rpc)).toBe(false);
+      expect(mocks.send).not.toHaveBeenCalled();
+    });
+    it("o RESPONDER <id> digitado continua valendo", async () => {
+      const { db: client, rpc } = dbComAviso();
+      expect(await consumirComResultado(client, citado(`RESPONDER ${CASE} Autorizado`))).toEqual({ consumed: true, result: "accepted" });
+      expect(parametrosDaRpc(rpc)).toMatchObject({ p_case: CASE, p_body: "Autorizado" });
+    });
+    it("outra organização na lista não muda esta", async () => {
+      vi.stubEnv("CITACAO_COM_O_HERMES_ORGS", "outra");
+      const { db: client, rpc } = dbComAviso();
+      await consumirComResultado(client, citado("Pode vir amanhã às 15h"));
+      expect(chamouRespostaDoCaso(rpc)).toBe(true);
+    });
   });
 
   it("citação com texto vazio não vira resposta", async () => {
