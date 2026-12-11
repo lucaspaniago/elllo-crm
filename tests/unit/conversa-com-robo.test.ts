@@ -8,6 +8,8 @@ import { describe, expect, it } from "vitest";
 import {
   AVISO_DE_ROBO,
   decidirGuarda,
+  guardaContraRobo,
+  pareceRobo,
   respostasDaIa,
   sinaisDeRobo,
   type MensagemDaConversa,
@@ -108,5 +110,110 @@ describe("retomada depois do freio (Lucas: \"se ela não volta automaticamente .
     const msgs = conversaAnimada(12);
     const d = decidirGuarda(msgs, em(12 * 50 + 30), null, undefined, undefined, "in-ultima");
     expect(d).toMatchObject({ pular: true, motivo: "limite", retomarEm: null });
+  });
+});
+
+describe("robo4: gente não é tomada por robô (Lucas, 11/12)", () => {
+  const FALSOS = [
+    "você é assistente virtual?",
+    "vc é um robô?",
+    "voce e um robo",
+    "isso é atendimento automático?",
+    "isso é atendimento automático",
+    "tô falando com um chatbot?",
+    "to falando com um robô",
+    "será que é mensagem automática",
+    "sou uma assistente administrativa, preciso de algo discreto",
+    "meu nome é Bia, sou uma assistente social",
+    "Oi! Aqui é a Paula, sou assistente da academia",
+    "38 busto\n40 quadril",
+    "90 busto\n70 cintura\n98 quadril",
+    "2 vestidos longos\n1 curto",
+    "escolha um dos 2 pra mim",
+    "pode ser o 12 ou o 13, escolha 1 pra mim",
+  ];
+  it.each(FALSOS)("responde normal, na 1ª vez e com a marca: %s", (fala) => {
+    const msgs = [dela(0, "oi"), nossa(40, "Oi! Como posso ajudar?"), dela(100, fala)];
+    expect(decidirGuarda(msgs, em(110), null)).toMatchObject({ pular: false, instrucao: null, marcar: false });
+    expect(decidirGuarda(msgs, em(110), em(60))).toMatchObject({ pular: false, instrucao: null });
+  });
+  it("repetir a mesma frase, sozinho, não é robô", () => {
+    const f = "queria alugar um vestido pra um casamento";
+    const msgs = [dela(0, f), nossa(40, "Para qual dia?"), dela(400, f)];
+    expect(sinaisDeRobo(msgs[2]!, em(40), [msgs[0]!])).toEqual(["mensagem_repetida"]);
+    expect(decidirGuarda(msgs, em(410), em(60))).toMatchObject({ pular: false, instrucao: null });
+  });
+  it("texto longo que chega logo depois da nossa bolha, no meio da conversa, sozinho, não é robô (já vinha digitando)", () => {
+    const msgs = [dela(0, "oi"), nossa(40, "Me conta como é a grade de vocês."), dela(44, "Aqui a gente monta no papel. ".repeat(8))];
+    expect(sinaisDeRobo(msgs[2]!, em(40), [msgs[0]!])).toEqual(["texto_longo_instantaneo"]);
+    expect(decidirGuarda(msgs, em(60), em(20))).toMatchObject({ pular: false, instrucao: null });
+  });
+  it("dois sinais fracos juntos continuam valendo", () => {
+    expect(pareceRobo(["mensagem_repetida"])).toBe(false);
+    expect(pareceRobo(["mensagem_repetida", "pede_digito"])).toBe(true);
+  });
+});
+
+describe("robo4: robô de verdade continua reconhecido", () => {
+  const ROBOS = [
+    "Olá! Sou a assistente virtual da academia.",
+    "Olá! Sou a assistente virtual da loja, como posso ajudar?",
+    "Este é um atendimento automático. Aguarde.",
+    "Você está falando com o nosso atendimento virtual.",
+    "Essa é uma mensagem automática, em breve retornaremos.",
+    "Sou um robô de atendimento.",
+    "Escolha:\n1 - Planos\n2 - Horários\n3 - Falar com atendente",
+    "1️⃣ Planos\n2️⃣ Horários",
+  ];
+  it.each(ROBOS)("1ª vez avisa, 2ª vez cala: %s", (fala) => {
+    const msgs = [dela(0, "oi"), nossa(40), dela(100, fala)];
+    expect(decidirGuarda(msgs, em(110), null)).toMatchObject({ pular: false, instrucao: AVISO_DE_ROBO, marcar: true });
+    expect(decidirGuarda(msgs, em(110), em(60))).toMatchObject({ pular: true, motivo: "robo" });
+  });
+  // A conversa real de 03/12: horários e tamanhos reais, texto trocado (sem dado da academia).
+  const REAL: Array<[string, "nossa" | "dela", number]> = [
+    ["20:03:21", "nossa", 26], ["20:03:27", "dela", 649], ["20:03:28", "nossa", 138], ["20:03:36", "dela", 55],
+    ["20:03:46", "dela", 95], ["20:04:41", "nossa", 44], ["20:04:48", "nossa", 253], ["20:04:55", "nossa", 282],
+  ];
+  const real = (ate: string) =>
+    REAL.filter(([h]) => h <= ate).map(([h, quem, n], k) => {
+      const s = (Date.parse(`2026-12-03T${h}Z`) - T0) / 1000;
+      const texto = `fala ${k} `.padEnd(n, "palavra qualquer ");
+      return quem === "nossa" ? nossa(s, texto) : dela(s, texto);
+    });
+  it("caso real (03/12): as boas-vindas de 649 letras em 6 s, 1ª mensagem da pessoa, são reconhecidas", () => {
+    const d = decidirGuarda(real("20:03:27"), em(27.5), null);
+    expect(d).toMatchObject({ pular: false, instrucao: AVISO_DE_ROBO, marcar: true });
+    expect((d as { sinais: string[] }).sinais).toContain("boas_vindas_instantaneas");
+  });
+  it("limite conhecido, igual ao de antes: depois da nossa 2ª bolha as falas curtas dela não têm sinal", () => {
+    expect(decidirGuarda(real("20:03:46"), em(60), null)).toMatchObject({ pular: false, instrucao: null });
+  });
+});
+
+describe("robo4: cliente antigo que volta e cola um texto longo", () => {
+  const colado = "Segue o que combinamos por telefone, com os dias e os horários de cada professor. ".repeat(4);
+  /** Banco falso: a janela de 60 min, a marca e se há mensagem dela antes da janela. */
+  const banco = (msgs: MensagemDaConversa[], haAntigas: boolean) => {
+    const escritas: string[] = [];
+    return {
+      escritas,
+      query: async (sql: string) => {
+        if (/^\s*update/i.test(sql)) { escritas.push(sql); return { rows: [] }; }
+        if (/select exists/i.test(sql)) return { rows: [{ ha: haAntigas }] };
+        if (/robo_respondido_em/.test(sql)) return { rows: [{ marca: null }] };
+        return { rows: msgs };
+      },
+    };
+  };
+  it("já escreveu há mais de 60 min: não dispara nem marca", async () => {
+    const b = banco([nossa(0, "Oi! Conseguiu ver?"), dela(5, colado)], true);
+    expect(await guardaContraRobo(b as never, "org", "conv", em(8))).toMatchObject({ pular: false, instrucao: null });
+    expect(b.escritas).toEqual([]);
+  });
+  it("nunca escreveu: é a 1ª mensagem, e dispara", async () => {
+    const b = banco([nossa(0, "Oi! Conseguiu ver?"), dela(5, colado)], false);
+    expect(await guardaContraRobo(b as never, "org", "conv", em(8))).toMatchObject({ pular: false, instrucao: AVISO_DE_ROBO });
+    expect(b.escritas).toHaveLength(1);
   });
 });

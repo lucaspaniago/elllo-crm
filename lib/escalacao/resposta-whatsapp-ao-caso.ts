@@ -10,6 +10,7 @@ import {
   registrarMensagemIgnorada,
   type ChatIdentidade,
 } from "./numero-interno-de-aviso";
+import { avisoNaturalLigado } from "./texto-do-aviso";
 import { logger } from "@/lib/logger";
 import { traduzir } from "@/lib/i18n/dicionario";
 import { normalizarIdioma } from "@/lib/i18n/idiomas";
@@ -273,6 +274,25 @@ export async function consumirComResultado(
   return { consumed: true, result: resultado === "duplicate" ? "duplicate" : null };
 }
 
+/**
+ * O que o CRM responde ao dono depois que ele responde a um caso. Com o aviso em linguagem natural
+ * (`AVISO_DE_CASO_NATURAL_ORGS`, fork elllo), a frase é de uma pessoa só, na 1ª pessoa: sem "IA",
+ * "caso", comando ou id (Lucas, 11/12: "ok, vou continuar o atendimento").
+ */
+export function frasesDaConfirmacao(natural: boolean): Record<"accepted" | "unavailable" | "malformed", string> {
+  return natural
+    ? {
+        accepted: "Ok, vou continuar o atendimento.",
+        unavailable: "Não achei mais esse assunto em aberto. Acho que ele já foi resolvido.",
+        malformed: "Não entendi. Responda citando a minha mensagem e me diga o que eu faço.",
+      }
+    : {
+        accepted: "Recebido. A IA vai seguir com o cliente.",
+        unavailable: "Não consegui: esse caso já foi respondido ou não existe.",
+        malformed: "Formato: RESPONDER <id> <orientação> ou PERGUNTAR <id> <pergunta>.",
+      };
+}
+
 async function enviarConfirmacao(
   admin: SupabaseClient,
   entrada: {
@@ -308,11 +328,7 @@ async function enviarConfirmacao(
     const pacing = await criarPacingDoCanal(admin);
     const decisao = await pacing.decide(entrada.organizationId, entrada.channelSessionId, agora);
     if (!decisao.liberado) return;
-    const frases = {
-      accepted: "Recebido. A IA vai seguir com o cliente.",
-      unavailable: "Não consegui: esse caso já foi respondido ou não existe.",
-      malformed: "Formato: RESPONDER <id> <orientação> ou PERGUNTAR <id> <pergunta>.",
-    };
+    const frases = frasesDaConfirmacao(avisoNaturalLigado(entrada.organizationId));
     const { data: idiomaData } = await admin
       .from("organizations")
       .select("locale")
