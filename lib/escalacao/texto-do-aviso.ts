@@ -112,6 +112,14 @@ export function orgsDoAvisoNatural(lista: string | null | undefined): Set<string
   );
 }
 
+/** O aviso natural está ligado nesta organização? Lê o ambiente do processo (app e worker). */
+export function avisoNaturalLigado(
+  orgId: string,
+  fonte: Record<string, string | undefined> = process.env,
+): boolean {
+  return orgsDoAvisoNatural(fonte.AVISO_DE_CASO_NATURAL_ORGS).has(orgId.toLowerCase());
+}
+
 /**
  * O primeiro token do nome — exceto no rótulo de anonimizado, que sai inteiro.
  *

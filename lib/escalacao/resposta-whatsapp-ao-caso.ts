@@ -10,10 +10,16 @@ import {
   registrarMensagemIgnorada,
   type ChatIdentidade,
 } from "./numero-interno-de-aviso";
+import { avisoNaturalLigado } from "./texto-do-aviso";
 import { logger } from "@/lib/logger";
-import { normalizarIdioma } from "@/lib/i18n/idiomas";
+import { normalizarIdioma, type Idioma } from "@/lib/i18n/idiomas";
 import { audit } from "@/lib/audit";
-import { fraseDaConfirmacao, lerContextoDoCaso } from "./confirmacao-do-comando";
+import {
+  fraseDaConfirmacao,
+  lerContextoDoCaso,
+  type ContextoDaConfirmacao,
+  type TipoDeConfirmacao,
+} from "./confirmacao-do-comando";
 
 const RESPOSTA = /^(RESPONDER|PERGUNTAR)\s+([0-9a-f-]{36})\s+([\s\S]+)$/i;
 const CasoId = z.string().uuid();
@@ -276,6 +282,37 @@ export async function consumirComResultado(
   return { consumed: true, result: resultado === "duplicate" ? "duplicate" : null };
 }
 
+/**
+ * O que o CRM responde ao dono depois que ele responde a um caso. Com o aviso em linguagem natural
+ * (`AVISO_DE_CASO_NATURAL_ORGS`, fork elllo), a frase é de uma pessoa só, na 1ª pessoa: sem "IA",
+ * "caso", comando ou id (Lucas, 11/12: "ok, vou continuar o atendimento").
+ */
+export const FRASES_DA_CONFIRMACAO_NATURAL: Readonly<Record<TipoDeConfirmacao, string>> = {
+  accepted: "Ok, vou continuar o atendimento.",
+  unavailable: "Não achei mais esse assunto em aberto. Acho que ele já foi resolvido.",
+  malformed: "Não entendi. Responda citando a minha mensagem e me diga o que eu faço.",
+};
+
+/**
+ * O corpo da confirmação (fork elllo, robo4 sobre a v1.144): nas organizações do aviso natural, a frase de
+ * uma pessoa só; nas outras, a frase do autor com cliente e assunto (#5767). Pura, para o teste dos dois lados.
+ */
+export function corpoDaConfirmacao(entrada: {
+  natural: boolean;
+  tipo: TipoDeConfirmacao;
+  pergunta?: boolean;
+  idioma: Idioma;
+  contexto?: ContextoDaConfirmacao | null;
+}): string {
+  if (entrada.natural) return FRASES_DA_CONFIRMACAO_NATURAL[entrada.tipo];
+  return fraseDaConfirmacao({
+    tipo: entrada.tipo,
+    pergunta: entrada.pergunta ?? false,
+    idioma: entrada.idioma,
+    contexto: entrada.contexto ?? null,
+  });
+}
+
 async function enviarConfirmacao(
   admin: SupabaseClient,
   entrada: {
@@ -312,6 +349,7 @@ async function enviarConfirmacao(
     const pacing = await criarPacingDoCanal(admin);
     const decisao = await pacing.decide(entrada.organizationId, entrada.channelSessionId, agora);
     if (!decisao.liberado) return;
+    const natural = avisoNaturalLigado(entrada.organizationId);
     const { data: idiomaData } = await admin
       .from("organizations")
       .select("locale")
@@ -320,7 +358,8 @@ async function enviarConfirmacao(
     const idioma = normalizarIdioma((idiomaData as { locale?: string | null } | null)?.locale ?? null);
     // Contexto só depois do pacing liberar: a leitura é enfeite da confirmação,
     // e não se paga banco por mensagem que não vai sair.
-    const contexto = detalhe?.caseId
+    // Na frase natural não entra cliente nem assunto: nem se lê o caso.
+    const contexto = detalhe?.caseId && !natural
       ? await lerContextoDoCaso(admin, {
           organizationId: entrada.organizationId,
           caseId: detalhe.caseId,
@@ -328,7 +367,8 @@ async function enviarConfirmacao(
       : null;
     // `accepted` leva o contexto do caso (cliente e assunto) para a pessoa
     // reconhecer o que foi registrado; sem contexto legível, a frase genérica.
-    const body = fraseDaConfirmacao({
+    const body = corpoDaConfirmacao({
+      natural,
       tipo,
       pergunta: detalhe?.pergunta ?? false,
       idioma,
