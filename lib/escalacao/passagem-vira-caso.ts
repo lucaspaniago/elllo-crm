@@ -63,6 +63,18 @@ export function protecaoContraRobo(orgId: string, fonte: NodeJS.ProcessEnv = pro
 }
 
 /**
+ * A CITAÇÃO FICA COM O HERMES (fork elllo, C2, 11/12/2026). Pedido do dono: "que ele haja como uma
+ * pessoa só". Na lista, a resposta que só CITA o aviso de caso não é lida aqui: a Helô do Hermes a
+ * recebe no mesmo número, decide o caso pelo mesmo RPC, põe na agenda e conta o resultado. O
+ * `RESPONDER <id>` digitado continua daqui, e a mensagem interna continua sem virar conversa.
+ * ⚠️ A ponte do Hermes tem de virar junto, senão ninguém responde à citação.
+ * `CITACAO_COM_O_HERMES_ORGS`; vazia = como sempre.
+ */
+export function citacaoComOHermes(orgId: string, fonte: NodeJS.ProcessEnv = process.env): boolean {
+  return listaDeOrgs(fonte.CITACAO_COM_O_HERMES_ORGS).includes(orgId);
+}
+
+/**
  * A PAUSA COM CASO (fork elllo, pausa-com-caso, 01/12/2026).
  *
  * Pedido do dono: em ameaça ou ofensa, reclamação séria e assunto jurídico, a assistente

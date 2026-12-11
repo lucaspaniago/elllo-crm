@@ -20,6 +20,10 @@
  *    automaticamente ... fica ruim"). A pendência é descartada se chegou mensagem nova (ela é
  *    respondida no turno dela), se a conversa tem a marca de robô, se alguém da equipe respondeu
  *    no meio, ou se a pessoa pediu para parar (aí a conversa já está calada antes desta guarda).
+ * O que parece robô (robo4, 11/12/2026): um sinal FORTE (menu com números em sequência; texto que AFIRMA ser
+ * automático; boas-vindas longas e instantâneas como 1ª mensagem da pessoa) vale sozinho; um FRACO (frase
+ * repetida, pede dígito, texto longo instantâneo no meio da conversa) só vale junto de outro sinal. Perguntar
+ * "você é robô?" nunca conta: antes, a pessoa ficava sem resposta na 2ª vez.
  * Liga por organização (`PROTECAO_CONTRA_ROBO_ORGS`). Prévia nunca passa por aqui.
  */
 import type pg from "pg";
@@ -49,10 +53,39 @@ export const AVISO_DE_ROBO =
   "Responda UMA frase curta, educada, pedindo para falar com uma pessoa da gestão (o dono ou o coordenador) " +
   "ou deixando o recado para eles, sem pergunta nova e sem repetir a apresentação. Não escolha opção de menu.";
 
-const MENU_NUMERADO = /^\s*(?:\d{1,2}|[1-9]️?⃣)\s*[-–.)]?\s+\S/gmu;
+const LINHA_DE_MENU = /^\s*(\d{1,2}|[1-9]️?⃣)\s*[-–.)]?\s+\S/gmu;
 const PEDE_DIGITO = /\b(digite|tecle|responda com|escolha|selecione)\b[^\n]{0,40}?\b\d\b/i;
+/** A frase AFIRMA ser automática. "Sou uma assistente" sozinho não basta: gente também é assistente. */
 const SE_DIZ_ROBO =
-  /assistente virtual|atendimento (?:autom[aá]tico|virtual)|mensagem autom[aá]tica|resposta autom[aá]tica|sou (?:um|uma) (?:rob[oô]|bot|assistente)|\bchat ?bot\b/i;
+  /assistente (?:virtual|autom[aá]tic[ao])|atendimento (?:autom[aá]tico|virtual)|mensagem autom[aá]tica|resposta autom[aá]tica|sou (?:um|uma) (?:rob[oô]|bot)(?![a-zà-ú])|\bchat ?bot\b/i;
+/** Afirmação na 1ª pessoa: conta mesmo com "?" no fim ("Sou a assistente virtual, como posso ajudar?"). */
+const AFIRMA_NA_PRIMEIRA_PESSOA =
+  /\b(?:sou|aqui (?:é|fala|quem fala é)|est[ea] é)\b[^.!?\n]{0,40}?(?:assistente (?:virtual|autom[aá]tic[ao])|atendimento (?:autom[aá]tico|virtual)|(?:mensagem|resposta) autom[aá]tica|\brob[oô](?![a-zà-ú])|\bbot\b|chat ?bot)/i;
+/** A frase PERGUNTA (ou estranha) se NÓS somos automáticos: nunca é sinal de robô. */
+const PERGUNTA_SE_E_ROBO =
+  /\?|\b(?:voc[eê]|vc|tu|senhora)\s+(?:n[aã]o\s+)?(?:é|e|seria)(?![a-zà-ú])|\b(?:t[oô]|estou)\s+(?:falando|conversando)\s+com\b|\bisso\s+(?:é|e|aqui)(?![a-zà-ú])|\bparece(?:ndo)?\b|\bser[aá] que\b/i;
+
+/**
+ * robo4 (Lucas, 11/12: "pode corrigir"): sinal FORTE vale sozinho; sinal FRACO (pessoas também fazem:
+ * repetir a frase, "escolha um dos 2", colar um texto) só vale junto de outro sinal.
+ */
+const SINAIS_FORTES: ReadonlySet<string> = new Set(["menu_numerado", "se_diz_automatico", "boas_vindas_instantaneas"]);
+export function pareceRobo(sinais: readonly string[]): boolean {
+  return sinais.some((s) => SINAIS_FORTES.has(s)) || new Set(sinais).size >= 2;
+}
+
+/** Menu de verdade: duas ou mais linhas com números em SEQUÊNCIA (1, 2, 3…), não medidas ("38 busto / 40 quadril"). */
+function temMenuNumerado(corpo: string): boolean {
+  const numeros = [...corpo.matchAll(LINHA_DE_MENU)].map((m) => Number.parseInt(m[1]!, 10));
+  return numeros.some((n, i) => i > 0 && n === numeros[i - 1]! + 1);
+}
+
+/** Alguma frase do texto AFIRMA ser atendimento automático (a pergunta "você é robô?" não conta). */
+function afirmaSerAutomatico(corpo: string): boolean {
+  return (corpo.match(/[^.!?\n]+[.!?]*/g) ?? []).some(
+    (f) => SE_DIZ_ROBO.test(f) && (AFIRMA_NA_PRIMEIRA_PESSOA.test(f) || !PERGUNTA_SE_E_ROBO.test(f)),
+  );
+}
 
 function norm(s: string | null): string {
   return (s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -63,16 +96,22 @@ export function sinaisDeRobo(
   m: MensagemDaConversa,
   nossaAnteriorEm: Date | null,
   recebidasAntes: readonly MensagemDaConversa[],
+  /** É a 1ª mensagem que a pessoa manda na conversa TODA (não só na janela lida)? */
+  ehAPrimeira: boolean = recebidasAntes.length === 0,
 ): string[] {
   const corpo = m.body ?? "";
   const s: string[] = [];
-  if ((corpo.match(MENU_NUMERADO) ?? []).length >= 2) s.push("menu_numerado");
+  if (temMenuNumerado(corpo)) s.push("menu_numerado");
   if (PEDE_DIGITO.test(corpo)) s.push("pede_digito");
-  if (SE_DIZ_ROBO.test(corpo)) s.push("se_diz_automatico");
+  if (afirmaSerAutomatico(corpo)) s.push("se_diz_automatico");
   if (nossaAnteriorEm) {
     const segundos = (m.created_at.getTime() - nossaAnteriorEm.getTime()) / 1000;
     // Texto longo que chega antes de alguém conseguir ler e digitar: 120+ caracteres a mais de 25 por segundo.
-    if (corpo.length >= 120 && segundos > 0 && corpo.length / segundos > 25) s.push("texto_longo_instantaneo");
+    if (corpo.length >= 120 && segundos > 0 && corpo.length / segundos > 25) {
+      s.push("texto_longo_instantaneo");
+      // É a 1ª coisa que a pessoa manda, logo depois da nossa abertura: ninguém estava digitando antes (Top Fit, 03/12).
+      if (ehAPrimeira) s.push("boas_vindas_instantaneas");
+    }
   }
   const n = norm(corpo);
   if (n.length >= 20 && recebidasAntes.some((r) => norm(r.body) === n)) s.push("mensagem_repetida");
@@ -119,6 +158,8 @@ export function decidirGuarda(
   janelaMin = JANELA_DO_LIMITE_MINUTOS,
   /** Turno de RETOMADA: o id da mensagem da pessoa que ficou pendente. */
   retomadaDe: string | null = null,
+  /** A pessoa já tinha escrito nesta conversa ANTES do trecho lido (cliente antigo que volta)? */
+  jaEscreveuAntes = false,
 ): DecisaoDaGuarda {
   const marcaValidaJa = marcaDoRobo !== null && agora.getTime() - marcaDoRobo.getTime() < MARCA_VALE_MS;
   if (retomadaDe !== null) {
@@ -138,7 +179,10 @@ export function decidirGuarda(
   const nossaEm = ultimaNossa >= 0 ? msgs[ultimaNossa]!.created_at : null;
   const novas = msgs.slice(ultimaNossa + 1).filter((m) => m.direction === "inbound");
   const anteriores = msgs.slice(0, ultimaNossa + 1).filter((m) => m.direction === "inbound");
-  const sinais = [...new Set(novas.flatMap((m) => sinaisDeRobo(m, nossaEm, anteriores)))];
+  const primeira = jaEscreveuAntes ? undefined : msgs.find((m) => m.direction === "inbound");
+  const achados = [...new Set(novas.flatMap((m) => sinaisDeRobo(m, nossaEm, anteriores, m === primeira)))];
+  // Sinal fraco sozinho não é robô: daqui para baixo é como se não houvesse sinal.
+  const sinais = pareceRobo(achados) ? achados : [];
   if (respostas >= limite) {
     // A pendência volta quando a resposta mais antiga que ainda conta sai da janela. Retomada não
     // gera outra retomada, e conversa com robô (sinal agora ou marca) não tem retomada.
@@ -176,9 +220,18 @@ export async function guardaContraRobo(
     `select metadata->>'robo_respondido_em' as marca from public.conversations where organization_id = $1 and id = $2`,
     [org, conversationId],
   );
+  // A guarda lê 60 min, mas "a 1ª mensagem da pessoa" é da conversa toda: cliente antigo que volta não é robô.
+  const { rows: antigas } = await pool.query<{ ha: boolean }>(
+    `select exists (
+       select 1 from public.messages
+        where organization_id = $1 and conversation_id = $2 and direction = 'inbound'
+          and created_at <= $3::timestamptz - interval '60 minutes'
+          and coalesce(type, 'text') <> 'system') as ha`,
+    [org, conversationId, agora.toISOString()],
+  );
   const marca = conv[0]?.marca ? new Date(conv[0].marca) : null;
   const msgs = rows.map((r) => ({ ...r, created_at: new Date(r.created_at) }));
-  const d = decidirGuarda(msgs, agora, marca && !Number.isNaN(marca.getTime()) ? marca : null, LIMITE_DE_RESPOSTAS_SEM_HUMANO, JANELA_DO_LIMITE_MINUTOS, retomadaDe);
+  const d = decidirGuarda(msgs, agora, marca && !Number.isNaN(marca.getTime()) ? marca : null, LIMITE_DE_RESPOSTAS_SEM_HUMANO, JANELA_DO_LIMITE_MINUTOS, retomadaDe, antigas[0]?.ha === true);
   if (!d.pular && d.marcar) {
     await pool.query(
       `update public.conversations
