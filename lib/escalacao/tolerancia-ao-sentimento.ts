@@ -129,6 +129,7 @@ import {
 import type { ConfigDoAvisoDePassagem } from "./aviso-de-passagem-ao-suporte";
 import { enviarParte } from "./envio-em-partes";
 import type { MotivoDaPassagem } from "./passagem";
+import { avisoNaturalLigado } from "./texto-do-aviso";
 import {
   linkDaConversa,
   montarNotaDeTomAspero,
@@ -644,6 +645,7 @@ async function talvezNota(
       ctx.contactId ? envio.canais.nomeDoContato(orgId, ctx.contactId) : Promise.resolve(null),
     ]);
     const nota = montarNotaDeTomAspero({
+      natural: avisoNaturalLigado(orgId),
       marca: marca.nome,
       idioma: marca.idioma,
       nomeDoCliente: nome,

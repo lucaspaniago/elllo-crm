@@ -77,6 +77,7 @@ import {
 } from "./aviso-ao-suporte";
 import { enviarParte, proximoInstante } from "./envio-em-partes";
 import type { MotivoDaPassagem } from "./passagem";
+import { avisoNaturalLigado } from "./texto-do-aviso";
 import { linkDaConversa, montarPartesDoAvisoDePassagem } from "./texto-do-aviso-de-passagem";
 import { urlPublicaUsavel } from "./url-publica";
 import type { ErroDaEntregaDeAviso, StatusDaEntregaDeAviso } from "./vocabulario-do-aviso";
@@ -404,6 +405,7 @@ export async function aplicaAvisoDePassagem(
     });
     hipotese = avaliacao.disponivel ? avaliacao.hipotese : null;
     partes = montarPartesDoAvisoDePassagem({
+      natural: avisoNaturalLigado(orgId),
       marca: marca.nome,
       idioma: marca.idioma,
       motivoCodigo: passagem.motivo_codigo,
@@ -414,6 +416,7 @@ export async function aplicaAvisoDePassagem(
     });
   } else {
     partes = montarPartesDoAvisoDePassagem({
+      natural: avisoNaturalLigado(orgId),
       marca: marca.nome,
       idioma: marca.idioma,
       motivoCodigo: passagem.motivo_codigo,
