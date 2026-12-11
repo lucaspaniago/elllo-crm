@@ -10,6 +10,7 @@ import {
   registrarMensagemIgnorada,
   type ChatIdentidade,
 } from "./numero-interno-de-aviso";
+import { citacaoComOHermes } from "./passagem-vira-caso";
 import { avisoNaturalLigado } from "./texto-do-aviso";
 import { logger } from "@/lib/logger";
 import { traduzir } from "@/lib/i18n/dicionario";
@@ -324,8 +325,10 @@ export async function consumirComResultado(
        // Com a resposta pelo WhatsApp desligada a citação não é comando: sem
        // esta guarda, o membro da equipe que também é cliente (#3900) teria a
        // mensagem que cita o aviso cortada em vez de seguir como de cliente.
+       // Fork elllo (C2): com a citação a cargo do Hermes, só o comando digitado vale aqui
+       // (com o id ou com o código do aviso, #5377); a resposta que cita o aviso fica com ele.
        (config.respostaWhatsappHabilitada && entrada.channelSessionId === config.sessaoId
-         ? ((await comandoPelaCitacao(admin, entrada)) ??
+         ? ((citacaoComOHermes(entrada.organizationId) ? null : await comandoPelaCitacao(admin, entrada)) ??
             (await comandoPeloCodigoDoAviso(admin, {
               organizationId: entrada.organizationId,
               channelSessionId: entrada.channelSessionId,
