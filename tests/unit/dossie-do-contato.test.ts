@@ -241,3 +241,21 @@ describe("a tela corrige sem mudar quem contou", () => {
     });
   });
 });
+
+describe("a cerca nota_do_lucas julga todo corpo do modelo (rebase sobre a v1.144.0)", () => {
+  const ler = (rel: string) => fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+
+  it("vai dentro de travasDoCorpoDoModelo: o send_message e a fala retida (#5525) recebem as duas", () => {
+    const fonte = ler("lib/agent-engine/agent/inbound-turn.ts");
+    const inicio = fonte.indexOf("const travasDoCorpoDoModelo = async");
+    expect(inicio).toBeGreaterThan(-1);
+    const corpo = fonte.slice(inicio, fonte.indexOf("\n  });\n", inicio));
+    expect(corpo).toContain("...(trechosDoLucas !== undefined ? { trechosDoLucas } : {})");
+  });
+
+  it("o tipo das travas da fala retida aceita a cerca (senão o spread a perderia em silêncio)", () => {
+    const fonte = ler("lib/agent-engine/agent/aviso-de-escalacao.ts");
+    const tipo = fonte.slice(fonte.indexOf("export type TravasDoCorpoDoModelo"), fonte.indexOf(">;", fonte.indexOf("export type TravasDoCorpoDoModelo")));
+    expect(tipo).toContain("'trechosDoLucas'");
+  });
+});

@@ -135,6 +135,10 @@ export type TravasDoCorpoDoModelo = Pick<
   // #5530 — o teto anti-ban de respostas por conversa (#4590). A fala retida é uma
   // RESPOSTA do modelo como o `send_message`; sem ele, ela saía como a N+1.
   | 'tetoDeRespostas'
+  // Fork elllo (9005): a cerca `nota_do_lucas` (o que o Lucas contou do contato e a
+  // conversa ainda não tem) também julga a fala retida — é corpo do modelo como o
+  // `send_message`. Vetada, o chamador manda o piso no lugar.
+  | 'trechosDoLucas'
 >;
 
 export interface AvisoDeEscalacaoOpts {
