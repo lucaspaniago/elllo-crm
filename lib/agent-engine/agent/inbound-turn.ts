@@ -5216,6 +5216,10 @@ async function executarTurnoDoAgente(
     // Conferência de fato (#2231): só corpo do modelo, pelo mesmo motivo do vocabulário
     // interno. Um `null` devolvido (não conferido) é fail-open.
     conferirAfirmacoes,
+    // Fork elllo (9005): a cerca `nota_do_lucas` vale para todo corpo do modelo — o
+    // `send_message` e a fala retida do #5525. Fica armada também no re-run do
+    // fail-safe (que só desarma o vocabulário interno) — ver `notaDoLucasGate`.
+    ...(trechosDoLucas !== undefined ? { trechosDoLucas } : {}),
   });
   const outcomes: ChannelSendResult[] = [];
   // Recorte 3 do #636 — o elo turno → decisão → envio. Vive no closure (nasce e
@@ -6300,10 +6304,8 @@ async function executarTurnoDoAgente(
             // As travas de CONTEÚDO do corpo do modelo (vocabulário interno, afirmação
             // clínica, restrição comercial, agenda, registro, conferência de fato) vêm
             // de `travasDoCorpoDoModelo` — o mesmo ponto que a fala retida do #5525 usa.
+            // Fork elllo (9005): a cerca `nota_do_lucas` vem dentro delas.
             ...(await travasDoCorpoDoModelo()),
-            // Fork elllo (9005): fica armada também no re-run do fail-safe (que só desarma o
-            // vocabulário interno) — ver `notaDoLucasGate`.
-            ...(trechosDoLucas !== undefined ? { trechosDoLucas } : {}),
             ...(vozDaHelo ? { vozDaHelo: true } : {}),
             ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
             followup: {
@@ -9506,6 +9508,8 @@ export async function runAgentPreview(
             '',
             formatoDoHistorico,
             passagemBlock,
+            // #5876 (`inboundsVistasDepois`): a prévia não tem mensagens vistas depois.
+            [],
             citacaoBlock,
           ),
       },

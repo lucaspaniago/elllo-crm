@@ -347,8 +347,10 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
 // Rebase sobre a v1.133.0 (teto do autor 49408): 49408 + (48464 - 47986) = 49886.
 // Rebase sobre a v1.133.0 (teto do autor 49408): MEDIDO pelo próprio teste no candidato
 // elllo-v1.133.0 (06/12/2026), não somado à mão: 49878.
-// Rebase sobre a v1.144.0 (teto do autor 49845): 49845 + (49878 - 49408) = 50315.
-const TETO_TOTAL = 50315;
+// Rebase sobre a v1.144.0 (teto do autor 49845): MEDIDO pelo próprio teste no candidato
+// elllo-v1.144.0 (13/12/2026), não somado à mão: 50323 = 49845 + 478 (as duas partes do fork,
+// +198 do dossiê e +280 do aviso natural; a sobreposição de −8 medida na v1.133 não existe mais).
+const TETO_TOTAL = 50323;
 
 const VARIANTE = "schedule_followup (com negócio)";
 
