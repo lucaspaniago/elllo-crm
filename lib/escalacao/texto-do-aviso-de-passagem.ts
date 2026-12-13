@@ -105,6 +105,8 @@ export interface AvisoDePassagem {
   avaliacao: AvaliacaoParaOAviso | null;
   /** O link já montado pelo servidor (`linkDaConversa`). É o ÚNICO link do texto. */
   link: string;
+  /** Fork elllo: a voz de uma pessoa só, na 1ª pessoa (`AVISO_DE_CASO_NATURAL_ORGS`). */
+  natural?: boolean;
 }
 
 /**
@@ -125,6 +127,7 @@ function citacao(bruto: string | null | undefined): string | null {
 /** As duas partes do aviso. Função total: nunca lança, nunca devolve parte vazia. */
 export function montarPartesDoAvisoDePassagem(aviso: AvisoDePassagem): string[] {
   const t = (texto: string): string => traduzir(texto, aviso.idioma);
+  if (aviso.natural) return partesNaturaisDaPassagem(aviso);
   const linhas: string[] = [`🔔 ${aviso.marca}: ${t("atendimento passou para você")}`, ""];
 
   linhas.push(`${t("Motivo")}: ${t(FRASE_DO_MOTIVO[aviso.motivoCodigo])}`);
@@ -161,6 +164,17 @@ export function montarPartesDoAvisoDePassagem(aviso: AvisoDePassagem): string[] 
   return [linhas.join("\n"), `${t("Abrir")}: ${aviso.link}`];
 }
 
+/** Fork elllo: o aviso de passagem na 1ª pessoa, sem "IA" nem porcentagem. */
+function partesNaturaisDaPassagem(aviso: AvisoDePassagem): string[] {
+  const cliente = primeiroNome(aviso.nomeDoCliente);
+  const linhas = [cliente ? `🔔 Deixei a conversa com ${cliente} para você.` : "🔔 Deixei uma conversa para você."];
+  const contexto = sanitizarTextoDoLead(aviso.avaliacao?.contexto, TETOS_DA_AVALIACAO.contexto);
+  if (contexto) linhas.push(contexto);
+  const disparou = citacao(aviso.mensagemQueDisparou);
+  if (disparou) linhas.push(`A última mensagem foi: ${disparou}`);
+  return [linhas.join("\n"), `Abrir: ${aviso.link}`];
+}
+
 /** A nota de tom áspero (ver o cabeçalho). */
 export interface NotaDeTomAspero {
   /** O nome da marca já resolvido por `marcaDaSaida(orgId)`. */
@@ -180,6 +194,8 @@ export interface NotaDeTomAspero {
    * — antes disso a nota afirmava um atendimento que às vezes não houve.
    */
   semResposta?: MotivoSemResposta | null;
+  /** Fork elllo: a voz de uma pessoa só, na 1ª pessoa (`AVISO_DE_CASO_NATURAL_ORGS`). */
+  natural?: boolean;
 }
 
 /** Por que a IA não respondeu (`./tolerancia-ao-sentimento.ts` decide). */
@@ -194,6 +210,17 @@ const FRASE_SEM_RESPOSTA: Record<MotivoSemResposta, string> = {
 export function montarNotaDeTomAspero(nota: NotaDeTomAspero): string {
   const t = (texto: string): string => traduzir(texto, nota.idioma);
   const semResposta = nota.semResposta ?? null;
+  if (nota.natural) {
+    const quem = primeiroNome(nota.nomeDoCliente) ?? "Um cliente";
+    const eu =
+      semResposta === null
+        ? "Segui atendendo."
+        : semResposta === "conversa_encerrada"
+          ? "Eu não respondi, porque a conversa já estava encerrada."
+          : "Eu ainda não respondi.";
+    const fala = citacao(nota.mensagem);
+    return [`🔔 ${quem} falou num tom mais duro. ${eu}`, ...(fala ? [`A mensagem foi: ${fala}`] : []), `Abrir: ${nota.link}`].join("\n");
+  }
   const linhas: string[] = [
     `🔔 ${nota.marca}: ${t(semResposta ? "tom áspero, a IA não respondeu" : "tom áspero, segui atendendo")}`,
   ];
