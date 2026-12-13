@@ -35,6 +35,7 @@ import {
 } from "@/lib/escalacao/aviso-ao-suporte";
 import type { EventRow } from "@/lib/event-log/dispatcher";
 import { ingestaoLeCitacaoDoAviso } from "@/lib/channels/capabilities";
+import { montarAvisoDeCaso } from "@/lib/escalacao/texto-do-aviso";
 
 const AGORA = new Date("2026-09-18T02:30:00.000Z"); // 23h30 em São Paulo: fora da janela
 const ORG = "11111111-1111-4111-8111-111111111111";
@@ -200,6 +201,28 @@ function monta(over: Partial<Estado> = {}, deps: Partial<AvisoDeps> = {}) {
 afterEach(() => {
   vi.restoreAllMocks();
 });
+
+// Fork elllo: com a resposta por WhatsApp ligada, o aviso sai em PARTES, uma por rodada
+// do dreno (`montarPartesDoAvisoDeCaso`). Roda as rodadas até o fim e devolve a última.
+// O banco falso deste arquivo não guarda o que `atualizaEntrega` grava; aqui ele passa a
+// guardar (como o banco de verdade), para a rodada seguinte ver `partes_enviadas`.
+async function ateOFim(deps: Parameters<typeof aplicaAvisoDeCaso>[0], ev: Parameters<typeof aplicaAvisoDeCaso>[1]) {
+  let entrega: Record<string, unknown> | null = null;
+  const reivindica = deps.db.reivindicaEntrega.bind(deps.db);
+  const atualiza = deps.db.atualizaEntrega.bind(deps.db);
+  deps.db.reivindicaEntrega = async (x) => {
+    const r = await reivindica(x);
+    entrega ??= (r.entrega as unknown as Record<string, unknown>) ?? null;
+    return { ...r, entrega: entrega as never };
+  };
+  deps.db.atualizaEntrega = async (org, id, patch) => {
+    await atualiza(org, id, patch);
+    if (entrega) entrega = { ...entrega, ...(patch as Record<string, unknown>) };
+  };
+  let r = await aplicaAvisoDeCaso(deps, ev);
+  for (let i = 0; r.status === "retry" && i < 12; i++) r = await aplicaAvisoDeCaso(deps, ev);
+  return r;
+}
 
 describe("aviso ao suporte — nenhum desfecho é `error`", () => {
   it("evento de outro tipo sai `skipped`", async () => {
@@ -445,6 +468,19 @@ describe("aviso ao suporte — o que impede o envio", () => {
       // Quatro argumentos, como sempre: o texto livre não recebe opção nenhuma.
       expect(opcoes).toEqual([0]);
     });
+
+    it("fork elllo: com a resposta por WhatsApp ligada, o modelo leva o aviso INTEIRO numa mensagem", async () => {
+      // Em texto livre o aviso sairia em partes; pelo modelo aprovado sai como
+      // no upstream — uma mensagem só, com o comando dentro.
+      const montado = comModelo(MODELO);
+      montado.deps.db.carregaConfig = async () => ({ ...CFG, resposta_whatsapp_habilitada: true });
+      const r = await aplicaAvisoDeCaso(montado.deps, evento());
+      expect(r.status).toBe("ok");
+      expect(montado.estado.enviados).toHaveLength(1);
+      expect(montado.estado.enviados[0]!.body).toContain(`RESPONDER ${CASO}`);
+      expect(montado.opcoes).toEqual([{ modelo: MODELO }]);
+      expect(montado.estado.patches.at(-1)).toMatchObject({ status: "enviado", external_id: "modelo.ABC" });
+    });
   });
 
   it("canal PAUSADO pelo operador não envia: falha com o código próprio e avisa na Central (#2318)", async () => {
@@ -652,19 +688,61 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
 
   it("aviso para o número da empresa continua ensinando o comando", async () => {
     const { deps, estado } = comResposta("fixo");
-    const r = await aplicaAvisoDeCaso(deps, evento());
+    // Fork elllo: com a resposta por WhatsApp ligada o aviso sai em partes, uma
+    // por rodada do dreno (`envio-em-partes.ts`), e o comando vem numa delas.
+    // O dublê não grava o progresso na linha; aqui ele grava, para as rodadas
+    // seguirem da parte certa.
+    let linha: Record<string, unknown> | null = null;
+    const reivindica = deps.db.reivindicaEntrega.bind(deps.db);
+    deps.db.reivindicaEntrega = async (entrada) => {
+      const res = await reivindica(entrada);
+      linha = res.entrega as unknown as Record<string, unknown>;
+      return res;
+    };
+    const atualiza = deps.db.atualizaEntrega.bind(deps.db);
+    deps.db.atualizaEntrega = async (org, id, patch) => {
+      await atualiza(org, id, patch);
+      if (linha) Object.assign(linha, patch);
+    };
+    let r = await aplicaAvisoDeCaso(deps, evento());
+    for (let i = 0; i < 10 && r.status === "retry"; i++) r = await aplicaAvisoDeCaso(deps, evento());
     expect(r.status).toBe("ok");
-    expect(estado.enviados[0]?.to).toBe("5531998966398@c.us");
-    expect(estado.enviados[0]?.body).toContain(`RESPONDER ${CASO}`);
+    expect(estado.enviados.length).toBeGreaterThan(1);
+    for (const m of estado.enviados) expect(m.to).toBe("5531998966398@c.us");
+    expect(estado.enviados.map((m) => m.body).join("\n")).toContain(`RESPONDER ${CASO}`);
   });
 
   it("só ensina a citar o aviso quando a ingestão da conexão lê a citação (#5257)", async () => {
     const linha = "Ou cite esta mensagem";
-    for (const [leCitacao, ensina] of [[true, true], [false, false], [undefined, false]] as const) {
+    // Fork elllo: com a resposta por WhatsApp ligada o aviso sai em PARTES, e as
+    // partes ficam como antes do #5257 — sem a frase de citar, com ou sem
+    // `leCitacao` (a citação da 1ª parte continua aceita pela ingestão; mostrar a
+    // frase nas partes é decisão do dono). A frase do autor vale no aviso INTEIRO
+    // (`montarAvisoDeCaso`), conferida logo abaixo.
+    for (const leCitacao of [true, false, undefined] as const) {
       const { deps, estado } = comResposta("fixo");
       estado.canal = { ...estado.canal, leCitacao };
-      await aplicaAvisoDeCaso(deps, evento());
-      expect(estado.enviados[0]?.body.includes(linha), `leCitacao=${String(leCitacao)}`).toBe(ensina);
+      const r = await ateOFim(deps, evento());
+      expect(r.status).toBe("ok");
+      expect(estado.enviados.length, `leCitacao=${String(leCitacao)}`).toBeGreaterThan(1);
+      expect(estado.enviados.some((m) => m.body.includes(linha)), `leCitacao=${String(leCitacao)}`).toBe(false);
+    }
+    const base: Parameters<typeof montarAvisoDeCaso>[0] = {
+      marca: "Marca",
+      idioma: "pt-BR",
+      kind: "approval",
+      source: "agent",
+      title: "Assunto",
+      summary: null,
+      blocker: null,
+      caseId: CASO,
+      nomeDoCliente: null,
+      link: "https://exemplo/caso",
+      respostaWhatsappHabilitada: true,
+    };
+    for (const [citacaoHabilitada, ensina] of [[true, true], [false, false], [undefined, false]] as const) {
+      expect(montarAvisoDeCaso({ ...base, citacaoHabilitada }).includes(linha),
+        `citacaoHabilitada=${String(citacaoHabilitada)}`).toBe(ensina);
     }
     // A régua da conexão: hoje só a ingestão por QR repassa a citação.
     expect(ingestaoLeCitacaoDoAviso("waha")).toBe(true);
@@ -722,16 +800,16 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
         contato: null,
         whatsapps: new Map(),
       });
-      expect((await aplicaAvisoDeCaso(deps, retorno())).status).toBe("ok");
+      expect((await ateOFim(deps, retorno())).status).toBe("ok");
       expect(estado.enviados[0]?.to).toBe("5531998966398@c.us");
-      expect(estado.enviados[0]?.body).toContain(`RESPONDER ${CASO} ATUALIZACAO ${RESPOSTA}`);
+      expect(estado.enviados.map((e) => e.body).join("\n")).toContain(`RESPONDER ${CASO} ATUALIZACAO ${RESPOSTA}`);
     });
 
     it("no modo fixo vai ao número da empresa com o comando preso à resposta", async () => {
       const { deps, estado } = comRetorno("fixo");
-      expect((await aplicaAvisoDeCaso(deps, retorno())).status).toBe("ok");
+      expect((await ateOFim(deps, retorno())).status).toBe("ok");
       expect(estado.enviados[0]?.to).toBe("5531998966398@c.us");
-      expect(estado.enviados[0]?.body).toContain(`PERGUNTAR ${CASO} ATUALIZACAO ${RESPOSTA}`);
+      expect(estado.enviados.map((e) => e.body).join("\n")).toContain(`PERGUNTAR ${CASO} ATUALIZACAO ${RESPOSTA}`);
     });
 
     it("destino trocado durante o preparo cancela a entrega antes da rede", async () => {
