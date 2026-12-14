@@ -20,6 +20,7 @@ import type pg from 'pg';
 import { lerLoginCodexRenovandoSeProxima } from '@/lib/ai/credenciais/login-codex';
 import { PROVEDOR_POR_ASSINATURA } from '@/lib/ai/pontos/provedores';
 import { PROVEDOR_DE_RESERVA_DA_ASSINATURA } from '@/lib/ai/pontos/reserva-da-assinatura';
+import { marcasDeVisaoDe } from '@/lib/ai/pontos/visao-da-organizacao';
 import type { TokensDoCodex } from '@/lib/ai/pontos/pkce-da-assinatura';
 import { z } from 'zod';
 
@@ -33,7 +34,7 @@ import {
   type ModoDeOrcamento,
 } from './orcamento';
 import type { RaciocinioDeepseek } from './providers';
-import type { CacheTtl } from './stable-prefix';
+import { ESQUEMA_SEM_PADRAO_PADRAO, type CacheTtl } from './stable-prefix';
 
 /** Config da camada LLM montada do env validado (padrão crmEdgeConfigFromEnv). */
 export interface LlmEdgeConfig {
@@ -68,6 +69,12 @@ export interface LlmEdgeConfig {
    */
   deepseekThinking?: RaciocinioDeepseek;
   /**
+   * Knob LLM_TOOL_SCHEMA_SEM_PADRAO: tira o `pattern` que só repete o `format`
+   * do esquema das ferramentas no fio. Ausente = `ESQUEMA_SEM_PADRAO_PADRAO`
+   * (stable-prefix.ts), o único default.
+   */
+  esquemaSemPadrao?: boolean;
+  /**
    * `AI_BUDGET_ENFORCEMENT` já normalizado — o kill switch do operador da
    * instalação. Ausente = `'on'`, e `'on'` NÃO LIGA NADA: significa apenas
    * "respeite o que cada organização escolheu". A chave só sabe AFROUXAR.
@@ -99,6 +106,7 @@ export function llmEdgeConfigFromEnv(env: {
   LLM_CACHE_TTL?: string;
   AI_BUDGET_ENFORCEMENT?: string;
   DEEPSEEK_THINKING?: string;
+  LLM_TOOL_SCHEMA_SEM_PADRAO?: string;
 }): LlmEdgeConfig {
   const ttl = env.LLM_CACHE_TTL ?? '1h';
   if (ttl !== '5m' && ttl !== '1h') {
@@ -108,12 +116,17 @@ export function llmEdgeConfigFromEnv(env: {
   if (raciocinio !== 'provider' && raciocinio !== 'disabled') {
     throw new Error("DEEPSEEK_THINKING inválido — use 'provider' ou 'disabled' (default provider)");
   }
+  const semPadrao = env.LLM_TOOL_SCHEMA_SEM_PADRAO;
+  if (semPadrao !== undefined && semPadrao !== 'on' && semPadrao !== 'off') {
+    throw new Error("LLM_TOOL_SCHEMA_SEM_PADRAO inválido — use 'on' ou 'off'");
+  }
   return {
     ...(env.ANTHROPIC_API_KEY ? { anthropicApiKey: env.ANTHROPIC_API_KEY } : {}),
     ...(env.OPENAI_API_KEY ? { openaiApiKey: env.OPENAI_API_KEY } : {}),
     ...(env.OPENROUTER_API_KEY ? { openrouterApiKey: env.OPENROUTER_API_KEY } : {}),
     cacheTtl: ttl,
     deepseekThinking: raciocinio,
+    esquemaSemPadrao: semPadrao === undefined ? ESQUEMA_SEM_PADRAO_PADRAO : semPadrao === 'on',
     // Sem `if` de valor vazio, ao contrário das chaves acima: aqui o ausente
     // TEM um significado ('on'), e o normalizador é quem o dá. Um campo
     // opcional que some faria o seam ter de repetir o default, e dois defaults
@@ -194,9 +207,20 @@ export interface OrgLlmConfig {
    *
    * Lido numa query SEPARADA e só quando o provider é `custom`: o resolvedor
    * nunca pode cair por schema atrasado num clone que ainda não aplicou a 0413,
-   * e nenhum provedor nativo paga o preço de uma coluna nova.
+   * nenhum provedor nativo paga o preço de uma coluna nova.
    */
   baseUrl: string | null;
+  /**
+   * `settings.llm.vision_models` — os modelos que ESTA organização declarou
+   * capazes de ler imagem no provedor de endpoint próprio (#5523).
+   *
+   * Vazio = a empresa nunca declarou nada. É `string[]` e não um mapa
+   * `id → boolean` porque ausência já significa "não enxerga": o segundo estado
+   * não carregaria informação. A marca é LIDA aqui, no mesmo parse que já
+   * acontece a cada chamada, e não numa query nova — quem pergunta é a
+   * derivação de mídia, que já recebe este objeto.
+   */
+  visionModels: string[];
 }
 
 // Leitura DEFENSIVA de organizations.settings->'llm' (jsonb livre): campo com
@@ -288,6 +312,14 @@ function causaDoBanco(err: unknown): string {
 export interface LlmResolveOverride {
   provider?: string;
   credentialId?: string | null;
+  /**
+   * A RESERVA DE MODELO que a versão publicada do agente aponta (#4600), de
+   * QUALQUER provedor cadastrado. Opcional e ausente por padrão: quem não
+   * configura nada fica com o comportamento de antes, byte a byte. O par não é
+   * resolvido aqui — a decisão de cair é da política pura
+   * (`lib/ai/pontos/reserva-da-assinatura.ts`), e o seam só a executa.
+   */
+  reservaDeModelo?: { provider: string; model: string } | null;
 }
 
 export async function resolveOrgLlmConfig(
@@ -366,6 +398,7 @@ export async function resolveOrgLlmConfig(
         baseUrl: null,
         origemDaChave: 'credencial_da_organizacao',
         defaultModel: settings.default_model ?? null,
+        visionModels: marcasDeVisaoDe(linha?.llm),
         params: settings.params,
         enabledModels: settings.enabled_models,
         orcamento,
@@ -478,6 +511,9 @@ export async function resolveOrgLlmConfig(
     defaultModel: settings.default_model ?? null,
     params: settings.params,
     enabledModels: settings.enabled_models,
+    // Marca de visão da ORGANIZAÇÃO (#5523): mora no mesmo jsonb, não em
+    // `ai_models` (catálogo da instalação, que vale para todas as empresas).
+    visionModels: marcasDeVisaoDe(linha?.llm),
     orcamento,
     orcamentoIndisponivelPorque,
   };

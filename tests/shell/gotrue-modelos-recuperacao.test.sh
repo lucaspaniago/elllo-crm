@@ -19,6 +19,9 @@
 # #2587 — o molde aponta para o app pela REDE PRIVADA (`http://app:3000`), não
 # pelo domínio público: de dentro do contêiner do auth, o domínio resolve para o
 # IP da própria VPS, e atrás de um Traefik externo esse retorno dá timeout.
+#
+# O assunto dos dois e-mails (caso 10): o GoTrue o lê de `GOTRUE_MAILER_SUBJECTS_*`,
+# e sem elas o single-server mandava o padrão dele, em inglês.
 
 set -uo pipefail
 
@@ -245,6 +248,65 @@ check "guarda: base http que não é a interna do app (localhost) não grava mol
 atualizar_antiga
 check "update: sem SITE_URL, o molde interno é gravado (não depende do domínio)" \
   grep -qxF "$RECOVERY" "$SB_A/.env"
+
+# (10) O ASSUNTO. O GoTrue o lê de uma configuração própria, nunca do molde: sem
+#      `GOTRUE_MAILER_SUBJECTS_*` ele manda o padrão dele, em inglês, por cima
+#      do corpo em português. Gravado pelo mesmo caminho dos moldes — na
+#      instalação e na atualização —, sem a marca (a do revendedor mora no
+#      banco), e o que o operador escreveu fica.
+ASSUNTO_CONFIRMACAO="GOTRUE_MAILER_SUBJECTS_CONFIRMATION=Confirme seu e-mail"
+ASSUNTO_RECOVERY="GOTRUE_MAILER_SUBJECTS_RECOVERY=Redefinir sua senha"
+check "assunto: a instalação grava o da confirmação" grep -qxF "$ASSUNTO_CONFIRMACAO" "$ENV_SB"
+check "assunto: a instalação grava o da recuperação" grep -qxF "$ASSUNTO_RECOVERY" "$ENV_SB"
+check "assunto: uma linha por chave, também depois da segunda execução" \
+  test "$(conta GOTRUE_MAILER_SUBJECTS_CONFIRMATION)" = 1 -a \
+       "$(conta GOTRUE_MAILER_SUBJECTS_RECOVERY)" = 1
+check "assunto: sem o nome do produto (a marca do revendedor mora no banco)" \
+  bash -c '! grep -qi "^GOTRUE_MAILER_SUBJECTS_.*deskcomm" "$1"' _ "$ENV_SB"
+check "assunto: override entrega o da confirmação ao serviço auth (default vazio)" \
+  grep -qxF '      GOTRUE_MAILER_SUBJECTS_CONFIRMATION: "${GOTRUE_MAILER_SUBJECTS_CONFIRMATION:-}"' "$OVERRIDE"
+check "assunto: override entrega o da recuperação ao serviço auth (default vazio)" \
+  grep -qxF '      GOTRUE_MAILER_SUBJECTS_RECOVERY: "${GOTRUE_MAILER_SUBJECTS_RECOVERY:-}"' "$OVERRIDE"
+check "assunto: as duas chaves estão no bloco do auth, e não em outro serviço" \
+  bash -c 'grep -qF "GOTRUE_MAILER_SUBJECTS_CONFIRMATION" <<<"$1" && grep -qF "GOTRUE_MAILER_SUBJECTS_RECOVERY" <<<"$1"' _ "$(bloco_auth)"
+instalacao_antiga
+atualizar_antiga
+check "assunto: quem já instalou recebe os dois pela atualização" \
+  bash -c 'grep -qxF "$1" "$3" && grep -qxF "$2" "$3"' _ "$ASSUNTO_CONFIRMACAO" "$ASSUNTO_RECOVERY" "$SB_A/.env"
+instalacao_antiga 'GOTRUE_MAILER_SUBJECTS_RECOVERY=Sua senha nova na Loja'
+atualizar_antiga
+check "assunto: o que o operador escreveu não é sobrescrito" \
+  grep -qxF 'GOTRUE_MAILER_SUBJECTS_RECOVERY=Sua senha nova na Loja' "$SB_A/.env"
+check "assunto: e o que faltava é completado" grep -qxF "$ASSUNTO_CONFIRMACAO" "$SB_A/.env"
+
+# (11) O IDIOMA do assunto (#4302). O corpo do molde o app serve no idioma do
+#      `.env` (`APP_LOCALE`); o assunto mora em `GOTRUE_MAILER_SUBJECTS_*` e
+#      tem de acompanhar — corpo em espanhol com assunto em português é o
+#      meio-e-mail que a issue descreve. A frase de cada idioma é LITERAL no
+#      `case` de `assunto_do_email_de_acesso`: molde com variável cairia no
+#      português quando a chave faltasse.
+IDIOMA_ES="$WORK/idioma-es"
+mkdir -p "$IDIOMA_ES/app" "$IDIOMA_ES/supabase"
+printf 'APP_LOCALE=es\n' > "$IDIOMA_ES/app/.env"
+printf 'DISABLE_SIGNUP=false\n' > "$IDIOMA_ES/supabase/.env"
+bash -c 'KIT_DIR="$1"; . "$KIT_DIR/_common.sh"; gravar_modelos_do_gotrue "$2" "http://app:3000" "$3"' \
+  _ "$KIT" "$IDIOMA_ES/supabase/.env" "$IDIOMA_ES/app/.env" > /dev/null 2>&1
+check "idioma: instalação em espanhol grava o assunto da confirmação em espanhol" \
+  grep -qxF "GOTRUE_MAILER_SUBJECTS_CONFIRMATION=Confirma tu correo" "$IDIOMA_ES/supabase/.env"
+check "idioma: instalação em espanhol grava o assunto da recuperação em espanhol" \
+  grep -qxF "GOTRUE_MAILER_SUBJECTS_RECOVERY=Restablecer tu contraseña" "$IDIOMA_ES/supabase/.env"
+# Quem já instalou: um .env do Supabase NOVO com só a semente em português.
+# Acrescentar a semente ao .env acima não prova nada — ele já tem a linha em
+# espanhol, e `valor_do_env` lê a primeira ocorrência da chave.
+SEMENTE_PT="$WORK/idioma-es-semente"
+mkdir -p "$SEMENTE_PT"
+printf 'DISABLE_SIGNUP=false\nGOTRUE_MAILER_SUBJECTS_CONFIRMATION=Confirme seu e-mail\n' > "$SEMENTE_PT/.env"
+bash -c 'KIT_DIR="$1"; . "$KIT_DIR/_common.sh"; gravar_modelos_do_gotrue "$2" "http://app:3000" "$3"' \
+  _ "$KIT" "$SEMENTE_PT/.env" "$IDIOMA_ES/app/.env" > /dev/null 2>&1
+check "idioma: a semente em português de quem já instalou é corrigida" \
+  grep -qxF "GOTRUE_MAILER_SUBJECTS_CONFIRMATION=Confirma tu correo" "$SEMENTE_PT/.env"
+check "idioma: e a linha em português não fica para trás" \
+  bash -c '! grep -qxF "GOTRUE_MAILER_SUBJECTS_CONFIRMATION=Confirme seu e-mail" "$1"' _ "$SEMENTE_PT/.env"
 
 if [[ "$FAILS" -ne 0 ]]; then
   printf '\n%d teste(s) falharam.\n' "$FAILS"

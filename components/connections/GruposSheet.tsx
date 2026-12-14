@@ -7,8 +7,11 @@
  * já barra quem é menos que admin (`app/app/connections/page.tsx`). Não há
  * segunda leitura de papel aqui: seria uma fonte paralela do mesmo dado.
  *
- * A IA nunca responde em grupo — o texto do cabeçalho diz isso, para que ligar
- * um grupo não pareça "a IA vai atender aqui também".
+ * Duas chaves por grupo, e por isso o texto do cabeçalho diz as duas: a de
+ * CIMA é quem entra na inbox (e mexe no filtro do WhatsApp — por isso a
+ * confirmação de volume), a de BAIXO é só a IA passar a responder (#2729), e
+ * ela só existe em grupo já LIGADO — em grupo fora da fila não há mensagem
+ * nenhuma para a IA responder.
  *
  * Um número pode estar em 100+ grupos: a lista SEMPRE rola dentro do próprio
  * container (`overflow-y-auto` + `min-h-0 flex-1`), nunca a folha inteira —
@@ -35,6 +38,25 @@ interface Grupo {
   enabled: boolean;
   enabledAt: string | null;
   presente: boolean;
+  /**
+   * #2729 — a chave POR GRUPO "Permitir que a IA responda neste grupo".
+   * Opcional de propósito: um servidor que ainda não atualizou não manda a
+   * coluna, e "ausente" é a mesma coisa que desligada (a régua do servidor é
+   * `=== true`, falha fechada).
+   */
+  iaResponde?: boolean;
+}
+
+/**
+ * #5365 — por que a lista pode vir vazia sem que o número esteja fora de grupo
+ * nenhum. Vem do SERVIDOR (`meta.causa`), que leu o filtro da sessão no canal;
+ * a tela não deduz causa nem inventa lista. Ausente = causa não medida.
+ */
+interface CausaDoVazio {
+  codigo: "ignore_groups_ligado";
+  mensagem: string;
+  passos: string[];
+  doc: string;
 }
 
 const AVISO_DE_VOLUME =
@@ -90,6 +112,7 @@ export function GruposSheet({
 }) {
   const t = useT();
   const [grupos, setGrupos] = useState<Grupo[] | null>(null);
+  const [causa, setCausa] = useState<CausaDoVazio | null>(null);
   const [erro, setErro] = useState<string | null>(null);
   const [pendente, setPendente] = useState<Grupo | null>(null);
   const [salvando, setSalvando] = useState<string | null>(null);
@@ -104,11 +127,16 @@ export function GruposSheet({
     total: number;
     acao: "ligar" | "desligar";
   } | null>(null);
+  // #5365 — a ação "Liberar a leitura de grupos" e a confirmação de volume dela.
+  const [confirmarLiberar, setConfirmarLiberar] = useState(false);
+  const [liberando, setLiberando] = useState(false);
 
   const carregar = useCallback(async () => {
     setErro(null);
     const res = await fetch(`/api/v1/channel-sessions/${channelId}/groups`);
-    const j = (await res.json().catch(() => null)) as { data?: Grupo[] } | null;
+    const j = (await res.json().catch(() => null)) as
+      | { data?: Grupo[]; meta?: { causa?: CausaDoVazio } }
+      | null;
     if (!res.ok || !j?.data) {
       setErro(
         res.status === 502
@@ -118,6 +146,7 @@ export function GruposSheet({
       return;
     }
     setGrupos(j.data);
+    setCausa(j.meta?.causa ?? null);
   }, [channelId, t]);
 
   useEffect(() => {
@@ -151,6 +180,81 @@ export function GruposSheet({
       return;
     }
     void gravar(g, enabled);
+  }
+
+  /**
+   * #5365 — "Liberar a leitura de grupos": a ação da própria aba.
+   *
+   * Antes o passo a passo mandava editar o filtro no painel do canal e
+   * reiniciar a sessão POR FORA — e pelo CRM isso desfazia o conserto, porque a
+   * (re)conexão ressincroniza o filtro a partir dos grupos ligados. Aqui o
+   * servidor abre o filtro, registra a decisão no CRM e a (re)conexão passa a
+   * respeitá-la; a tela só recarrega a lista depois.
+   *
+   * A mensagem de falha é ARMADA e aplicada DEPOIS do `carregar()` do `finally`
+   * (que limpa `erro` no início), como em `desligarTodos`.
+   */
+  async function liberarLeitura() {
+    setConfirmarLiberar(false);
+    setLiberando(true);
+    setErro(null);
+    let mensagemDeFalha: string | null = null;
+    try {
+      const res = await fetch(`/api/v1/channel-sessions/${channelId}/groups`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ liberar_leitura: true }),
+      });
+      if (!res.ok) {
+        mensagemDeFalha =
+          res.status === 502
+            ? t("O WhatsApp não confirmou a mudança. Nada foi alterado; tente de novo.")
+            : t("Não foi possível liberar a leitura de grupos.");
+      } else {
+        const j = (await res.json().catch(() => null)) as
+          | { data?: { registrada_no_crm?: boolean } }
+          | null;
+        // Liberou agora, mas não ficou gravado no CRM: a próxima conexão pode
+        // fechar o filtro de novo, e quem precisa saber disso é o operador.
+        if (j?.data?.registrada_no_crm === false) {
+          mensagemDeFalha = t(
+            "A leitura foi liberada agora, mas não consegui registrar isso no CRM: a próxima conexão pode voltar a bloquear os grupos.",
+          );
+        }
+      }
+    } finally {
+      setLiberando(false);
+      await carregar();
+      if (mensagemDeFalha) setErro(mensagemDeFalha);
+    }
+  }
+
+  /**
+   * #2729 — a segunda chave, a da IA. Mesmo PUT da rota de grupos, mas o body
+   * traz `ia_responde` e NUNCA `enabled`: esta chave é preferência local, não
+   * mexe no filtro do WhatsApp (nenhuma confirmação de volume, nenhuma ida ao
+   * transporte). Recusa da rota (409 `grupo_desligado`, o grupo saiu da fila
+   * entre o GET e o clique) mantém a chave como estava e mostra o erro — o
+   * estado novo só entra no local depois do servidor confirmar.
+   */
+  async function alternarIa(g: Grupo, iaResponde: boolean) {
+    setSalvando(g.chatId);
+    setErro(null);
+    const res = await fetch(`/api/v1/channel-sessions/${channelId}/groups`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_chat_id: g.chatId, subject: g.subject, ia_responde: iaResponde }),
+    });
+    setSalvando(null);
+    if (!res.ok) {
+      setErro(
+        res.status === 502
+          ? t("O WhatsApp não confirmou a mudança. Nada foi alterado; tente de novo.")
+          : t("Não foi possível salvar."),
+      );
+      return;
+    }
+    setGrupos((atual) => atual?.map((x) => (x.chatId === g.chatId ? { ...x, iaResponde } : x)) ?? null);
   }
 
   /**
@@ -229,17 +333,17 @@ export function GruposSheet({
           <SheetTitle>{t("Grupos")}</SheetTitle>
           <SheetDescription>
             {t(
-              "Grupos ligados aparecem no chat para os atendentes responderem. A IA nunca responde em grupo.",
+              "Grupos ligados aparecem no chat para os atendentes responderem. A IA só responde em grupo quando você liberar a chave de cada grupo.",
             )}
           </SheetDescription>
         </SheetHeader>
 
         <div className="flex flex-col gap-2 pb-2 pt-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <Button variant="outline" size="sm" onClick={() => void carregar()}>
               {t("Atualizar lista")}
             </Button>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {alvosParaLigar.length > 0 && (
                 <Button
                   variant="outline"
@@ -357,31 +461,114 @@ export function GruposSheet({
         <div className="min-h-0 flex-1 overflow-y-auto">
           <ul className="space-y-2">
             {filtrados.map((g) => (
-              <li key={g.chatId} className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <span className="text-sm">{g.subject ?? t("Grupo sem nome")}</span>
-                  {!g.presente && (
-                    <p className="text-xs text-muted-foreground">
-                      {t("O número saiu deste grupo. Desligue a chave se não precisar mais dela.")}
-                    </p>
-                  )}
+              <li key={g.chatId} className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <span className="text-sm">{g.subject ?? t("Grupo sem nome")}</span>
+                    {!g.presente && (
+                      <p className="text-xs text-muted-foreground">
+                        {t("O número saiu deste grupo. Desligue a chave se não precisar mais dela.")}
+                      </p>
+                    )}
+                  </div>
+                  <Switch
+                    aria-label={g.subject ?? t("Grupo sem nome")}
+                    checked={g.enabled}
+                    disabled={salvando === g.chatId || progresso !== null}
+                    onCheckedChange={(v) => alternar(g, v)}
+                  />
                 </div>
-                <Switch
-                  aria-label={g.subject ?? t("Grupo sem nome")}
-                  checked={g.enabled}
-                  disabled={salvando === g.chatId || progresso !== null}
-                  onCheckedChange={(v) => alternar(g, v)}
-                />
+                {/* #2729 — a segunda chave, a da IA, só em grupo LIGADO: fora
+                    da fila não há mensagem nossa na inbox, logo não há nada
+                    para a IA responder — uma chave que não liga nada seria
+                    mentira na tela (e o servidor recusa com 409
+                    `grupo_desligado`). O texto fica ao lado para as duas
+                    chaves da linha não parecerem uma só. */}
+                {g.enabled && (
+                  <div className="flex items-center gap-2 pl-1">
+                    <Switch
+                      aria-label={t("Permitir que a IA responda neste grupo")}
+                      checked={g.iaResponde === true}
+                      disabled={salvando === g.chatId || progresso !== null}
+                      onCheckedChange={(v) => void alternarIa(g, v)}
+                    />
+                    <span className="text-xs text-muted-foreground">
+                      {t("Permitir que a IA responda neste grupo")}
+                    </span>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
-          {grupos?.length === 0 && (
-            <p className="text-sm text-muted-foreground">
-              {t("Este número não está em nenhum grupo.")}
-            </p>
-          )}
-          {grupos && grupos.length > 0 && filtrados.length === 0 && (
+          {grupos !== null && filtrados.length === 0 && causa === null && (
             <p className="text-sm text-muted-foreground">{t("Nenhum grupo encontrado")}</p>
+          )}
+          {/* #5365 — o vazio com causa declarada diz QUAL é a causa e o
+              conserto; "Nenhum grupo encontrado" sozinho lia como "o número
+              não está em grupo nenhum", que é justamente o que não se mediu. */}
+          {grupos !== null && grupos.length === 0 && causa !== null && (
+            <div
+              role="status"
+              className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm"
+            >
+              <p>{t(causa.mensagem)}</p>
+              <ol className="mt-2 list-decimal space-y-1 pl-5 text-xs text-muted-foreground">
+                {causa.passos.map((passo) => (
+                  // O passo vem do SERVIDOR: é dado, não chave de dicionário —
+                  // passar por `t()` trocaria o texto que o canal/CRM descreveu.
+                  <li key={passo}>{passo}</li>
+                ))}
+              </ol>
+              {causa.doc !== "" &&
+                (URL.canParse(causa.doc) ? (
+                  <a
+                    className="mt-2 inline-block text-xs underline"
+                    href={causa.doc}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {t("Como consertar (passo a passo)")}
+                  </a>
+                ) : (
+                  // Caminho do repositório: link relativo apontaria para a rota
+                  // da própria tela, então o caminho aparece como texto.
+                  <p className="mt-2 text-xs underline">
+                    {t("Como consertar (passo a passo)")}: <code>{causa.doc}</code>
+                  </p>
+                ))}
+              {/* #5365 — o conserto agora é da própria aba: abre o filtro desta
+                  conexão e REGISTRA a decisão no CRM, para a (re)conexão não a
+                  desfazer. O aviso de volume é o mesmo de ligar o primeiro
+                  grupo, porque o efeito no número é o mesmo. */}
+              <div className="mt-3 border-t pt-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={liberando}
+                  onClick={() => setConfirmarLiberar(true)}
+                >
+                  {t("Liberar a leitura de grupos")}
+                </Button>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {t(
+                    "A liberação fica registrada nesta conexão: reconectar o número não fecha o filtro de novo. Desligar o último grupo ligado desfaz a liberação.",
+                  )}
+                </p>
+              </div>
+            </div>
+          )}
+          {confirmarLiberar && (
+            <div role="alertdialog" className="rounded-md border p-3 text-sm">
+              <p>{t(AVISO_DE_VOLUME)}</p>
+              <div className="mt-2 flex gap-2">
+                <Button size="sm" disabled={liberando} onClick={() => void liberarLeitura()}>
+                  {t("Liberar mesmo assim")}
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => setConfirmarLiberar(false)}>
+                  {t("Cancelar")}
+                </Button>
+              </div>
+            </div>
           )}
         </div>
       </SheetContent>

@@ -16,6 +16,8 @@ export interface AgentInboxItem {
   status: "open" | "ack" | "resolved";
   created_at: string;
   destination: DestinoDoAviso;
+  /** Negócio do aviso (tarefa e conversa incluídas), resolvido pela rota — #5351. */
+  negocio_id?: string | null;
   /** Só nos avisos da cobrança, e só para quem administra: o link que paga em um clique. */
   link_de_pagamento?: string | null;
 }
@@ -25,10 +27,19 @@ export interface AgentInboxData {
   open_count: number;
 }
 
-/** Central de avisos do runtime (F1). Polling 30s — avisos nascem no worker. */
+/**
+ * Central de avisos do runtime (F1). Polling 30s — avisos nascem no worker.
+ *
+ * `podeConsultar` sai JUNTO do resultado, e de propósito: é o MESMO booleano que
+ * habilita a consulta (`enabled`) e é ele que a tela usa para decidir o que
+ * escrever quando os dados não vêm. Devolvê-lo separado — a tela perguntando a
+ * permissão por conta própria — permitiria os dois discordarem, e a contradição
+ * é o defeito da #3147: consulta desabilitada, lista sem dado e a tela
+ * imprimindo "Nenhum aviso em aberto" para quem não pode ver aviso nenhum.
+ */
 export function useAgentInbox(status: "open" | "resolved" = "open") {
   const podeConsultar = usePermission("ai.inbox.view");
-  return useQuery({
+  const consulta = useQuery({
     enabled: podeConsultar,
     queryKey: ["agent-inbox", status],
     // 30 s: é esta leitura que toca o som da etapa que avisa e do pedido de
@@ -39,6 +50,7 @@ export function useAgentInbox(status: "open" | "resolved" = "open") {
         .get<{ data: AgentInboxData }>(`/api/v1/ai/inbox?status=${status}`)
         .then((r) => r.data),
   });
+  return { ...consulta, podeConsultar };
 }
 
 export function useUpdateInboxItem() {
@@ -46,6 +58,19 @@ export function useUpdateInboxItem() {
   return useMutation({
     mutationFn: ({ id, status }: { id: string; status: "open" | "resolved" }) =>
       apiClient.patch(`/api/v1/ai/inbox/${id}`, { status }),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["agent-inbox"] }),
+  });
+}
+
+/**
+ * Doc 301 = B: dispara o que a automação segurou porque a IA mexeu no modo
+ * assistido. O servidor fecha o aviso no mesmo ato (é a trava contra disparo em
+ * dobro), e o reabre quando nada saiu.
+ */
+export function useDispararAcoesParadas() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (runId: string) => apiClient.post(`/api/v1/automation-rules/runs/${runId}/disparar`, {}),
     onSettled: () => qc.invalidateQueries({ queryKey: ["agent-inbox"] }),
   });
 }

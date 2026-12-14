@@ -7,12 +7,20 @@ vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: vi.fn(() => ({})) })
 vi.mock("@/lib/grupos/servico", async (orig) => ({
   ...(await orig<typeof import("@/lib/grupos/servico")>()),
   criarDepsDeGrupos: vi.fn(() => ({})),
-  listarGruposDoNumero: vi.fn(),
+  listarGruposComCausa: vi.fn(),
   alternarGrupo: vi.fn(),
+  definirIaDoGrupo: vi.fn(),
+  liberarLeituraDeGrupos: vi.fn(),
 }));
 
 import { requireRole } from "@/lib/auth/require-role";
-import { alternarGrupo, GrupoError, listarGruposDoNumero } from "@/lib/grupos/servico";
+import {
+  alternarGrupo,
+  definirIaDoGrupo,
+  GrupoError,
+  liberarLeituraDeGrupos,
+  listarGruposComCausa,
+} from "@/lib/grupos/servico";
 import { GET, PUT } from "./route";
 
 const ORG = "11111111-1111-4111-8111-111111111111";
@@ -33,10 +41,32 @@ describe("grupos do número", () => {
   });
   it("lista os grupos com a organização da sessão, nunca do body", async () => {
     autorizado();
-    vi.mocked(listarGruposDoNumero).mockResolvedValue([{ chatId: "1@g.us", subject: "A", enabled: false, enabledAt: null, presente: true }]);
+    vi.mocked(listarGruposComCausa).mockResolvedValue({
+      grupos: [{ chatId: "1@g.us", subject: "A", enabled: false, enabledAt: null, presente: true, iaResponde: false }],
+      causa: null,
+    });
     const res = await GET(new NextRequest("http://x"), ctx);
     expect(res.status).toBe(200);
-    expect(listarGruposDoNumero).toHaveBeenCalledWith(expect.anything(), { organizationId: ORG, channelSessionId: SESS });
+    const corpo = (await res.json()) as { meta?: unknown };
+    expect(corpo.meta).toBeUndefined();
+    expect(listarGruposComCausa).toHaveBeenCalledWith(expect.anything(), { organizationId: ORG, channelSessionId: SESS });
+  });
+  it("#5365: lista vazia com ignore.groups ligado devolve a CAUSA em meta, sem culpar o número", async () => {
+    autorizado();
+    vi.mocked(listarGruposComCausa).mockResolvedValue({
+      grupos: [],
+      causa: {
+        codigo: "ignore_groups_ligado",
+        mensagem: "A sessão deste número está com ignore.groups ligado no canal: os grupos não são lidos.",
+        passos: ["desligue", "reinicie"],
+        doc: "docs/grupos-vazio-ignore-groups.md",
+      },
+    });
+    const res = await GET(new NextRequest("http://x"), ctx);
+    expect(res.status).toBe(200);
+    const corpo = (await res.json()) as { data: unknown[]; meta: { causa: { codigo: string } } };
+    expect(corpo.data).toEqual([]);
+    expect(corpo.meta.causa.codigo).toBe("ignore_groups_ligado");
   });
   it("liga um grupo", async () => {
     autorizado();
@@ -53,7 +83,7 @@ describe("grupos do número", () => {
   });
   it("WhatsApp fora do ar na listagem vira 502 com envelope de erro, não 500 cru", async () => {
     autorizado();
-    vi.mocked(listarGruposDoNumero).mockRejectedValue(new Error("groups_422"));
+    vi.mocked(listarGruposComCausa).mockRejectedValue(new Error("groups_422"));
     const res = await GET(new NextRequest("http://x"), ctx);
     expect(res.status).toBe(502);
     const corpo = (await res.json()) as { error: { code: string; message: string } };
@@ -64,5 +94,74 @@ describe("grupos do número", () => {
     autorizado();
     const res = await PUT(new NextRequest("http://x", { method: "PUT", body: JSON.stringify({ group_chat_id: "5568@c.us", enabled: "sim" }) }), ctx);
     expect(res.status).toBe(400);
+  });
+
+  // ── #2729 — a chave POR GRUPO "Permitir que a IA responda neste grupo" ────
+  it("#2729: libera a IA num grupo, sem tocar no filtro do WhatsApp", async () => {
+    autorizado();
+    vi.mocked(definirIaDoGrupo).mockResolvedValue({ ia_responde: true });
+    const res = await PUT(
+      new NextRequest("http://x", { method: "PUT", body: JSON.stringify({ group_chat_id: "1@g.us", ia_responde: true }) }),
+      ctx,
+    );
+    expect(res.status).toBe(200);
+    expect(definirIaDoGrupo).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ organizationId: ORG, groupChatId: "1@g.us", iaResponde: true, actorUserId: "u1" }));
+    expect(alternarGrupo).not.toHaveBeenCalled();
+    // O mesmo `organization_id` forjado no body que o teste acima prova ignorado.
+    expect(vi.mocked(definirIaDoGrupo).mock.calls[0]![1]).not.toHaveProperty("organization_id");
+  });
+
+  it("#2729: grupo desligado é 409 — não há chave para liberar", async () => {
+    autorizado();
+    vi.mocked(definirIaDoGrupo).mockRejectedValue(new GrupoError("grupo_desligado"));
+    const res = await PUT(
+      new NextRequest("http://x", { method: "PUT", body: JSON.stringify({ group_chat_id: "1@g.us", ia_responde: true }) }),
+      ctx,
+    );
+    expect(res.status).toBe(409);
+  });
+
+  it("#2729: body sem nada para alterar é 400", async () => {
+    autorizado();
+    const res = await PUT(
+      new NextRequest("http://x", { method: "PUT", body: JSON.stringify({ group_chat_id: "1@g.us" }) }),
+      ctx,
+    );
+    expect(res.status).toBe(400);
+    expect(alternarGrupo).not.toHaveBeenCalled();
+    expect(definirIaDoGrupo).not.toHaveBeenCalled();
+  });
+
+  // ── #5365 — "Liberar a leitura de grupos" pela própria aba ────────────────
+  it("#5365: liberar a leitura de grupos usa a organização da sessão e não liga grupo nenhum", async () => {
+    autorizado();
+    vi.mocked(liberarLeituraDeGrupos).mockResolvedValue({ leitura_liberada: true, registrada_no_crm: true });
+    const res = await PUT(
+      new NextRequest("http://x", {
+        method: "PUT",
+        body: JSON.stringify({ liberar_leitura: true, organization_id: "outra" }),
+      }),
+      ctx,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ data: { leitura_liberada: true, registrada_no_crm: true } });
+    expect(liberarLeituraDeGrupos).toHaveBeenCalledWith(expect.anything(), {
+      organizationId: ORG,
+      channelSessionId: SESS,
+      actorUserId: "u1",
+      requestId: expect.any(String),
+    });
+    expect(alternarGrupo).not.toHaveBeenCalled();
+    expect(definirIaDoGrupo).not.toHaveBeenCalled();
+  });
+
+  it("#5365: o canal não confirmou a liberação → 502, sem 500 cru", async () => {
+    autorizado();
+    vi.mocked(liberarLeituraDeGrupos).mockRejectedValue(new GrupoError("filtro_nao_confirmado"));
+    const res = await PUT(
+      new NextRequest("http://x", { method: "PUT", body: JSON.stringify({ liberar_leitura: true }) }),
+      ctx,
+    );
+    expect(res.status).toBe(502);
   });
 });

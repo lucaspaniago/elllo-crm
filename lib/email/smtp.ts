@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import nodemailer, { type Transporter } from "nodemailer";
 import { env } from "@/lib/env";
 import { getSmtpConfig, type SmtpConfig } from "@/lib/email/config";
+import { remetenteComNome } from "@/lib/email/remetente";
 
 interface SendArgs {
   to: string | string[];
@@ -11,9 +12,10 @@ interface SendArgs {
   replyTo?: string;
   fromName?: string;
   tags?: { name: string; value: string }[];
+  headers?: Record<string, string>;
 }
 export type EmailDeliveryError =
-  "not_configured" | "send_failed" | "rate_limited" | "sender_rejected";
+  "not_configured" | "send_failed" | "rate_limited" | "sender_rejected" | "recipient_rejected";
 interface SendResult {
   ok: boolean;
   id?: string;
@@ -33,8 +35,7 @@ export function isSmtpConfigured(config: SmtpConfig): boolean {
 
 export function formatFromAddress(config: SmtpConfig, override?: string): string | null {
   if (!config.fromEmail) return null;
-  const name = (override ?? config.fromName).replace(/[<>"\r\n]/g, "").trim();
-  return name ? `${name} <${config.fromEmail}>` : config.fromEmail;
+  return remetenteComNome(config.fromEmail, override ?? config.fromName);
 }
 /** A URL já é validada por lib/env; em desenvolvimento mantemos o padrão local. */
 function smtpClientName(): string | undefined {
@@ -64,9 +65,12 @@ function getTransport(config: SmtpConfig) {
   return transporter;
 }
 function classify(error: unknown): EmailDeliveryError {
-  const value = error as { code?: string; responseCode?: number };
+  const value = error as { code?: string; responseCode?: number; command?: string };
   if (value.responseCode === 429 || value.code === "ETIMEDOUT") return "rate_limited";
-  if (value.responseCode === 550 || value.responseCode === 553) return "sender_rejected";
+  if (value.responseCode === 550 || value.responseCode === 553) {
+    if (value.command === "MAIL FROM") return "sender_rejected";
+    if (value.command === "RCPT TO") return "recipient_rejected";
+  }
   return "send_failed";
 }
 
@@ -82,6 +86,7 @@ export async function sendEmail(args: SendArgs): Promise<SendResult> {
       html: args.html,
       text: args.text,
       replyTo: args.replyTo,
+      headers: args.headers,
     });
     return { ok: true, id: result.messageId };
   } catch (error) {

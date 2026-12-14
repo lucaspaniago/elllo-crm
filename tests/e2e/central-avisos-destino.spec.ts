@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createClient } from "@supabase/supabase-js";
-import { test, expect, type Page, type TestInfo } from "./helpers/test";
+import { esperarARevelacaoNasCargas, test, expect, type Page, type TestInfo } from "./helpers/test";
 import { credenciaisSupabaseDeTeste } from "../../scripts/lib/env-de-teste";
+import { trocarIdiomaPelaTela } from "./helpers/idioma";
+import { abrirGruposDaCentral } from "./helpers/central-de-avisos";
 const credentials = credenciaisSupabaseDeTeste();
 const db = createClient(credentials.url, credentials.serviceRole, { auth: { persistSession: false } });
 const password = `Local-${randomUUID()}!`;
@@ -24,8 +26,11 @@ async function login(page: Page, role: string) {
   await page.waitForURL(/\/app(?:\/|$)/, { timeout: 60_000 });
 }
 const row = (page: Page, title: string) => page.getByTestId("inbox-item").filter({ hasText: title });
+// #5351: "Conversa própria", "Negócio própria" e "Contato para conferir" são do
+// mesmo negócio e viram um grupo, fechado a cada carga — toda carga abre os grupos.
 async function central(page: Page) {
   await page.goto("/app/ai/inbox");
+  await abrirGruposDaCentral(page);
   await expect(row(page, "Conversa própria")).toBeVisible();
 }
 async function evidence(page: Page, info: TestInfo, name: string) {
@@ -105,34 +110,33 @@ test("agent abre contexto, volta ainda aberto, resolve e reabre; RLS e menu ocul
   await expect(page.getByText("Mensagem de contexto da Central", { exact: true }).first()).toBeVisible();
   await page.reload();
   await expect(page.getByText("Mensagem de contexto da Central", { exact: true }).first()).toBeVisible();
-  await page.goBack();
+  await page.goBack(); await abrirGruposDaCentral(page);
   await expect(row(page, "Conversa própria")).toBeVisible(); expect(patches).toHaveLength(0);
   await row(page, "Conversa própria").getByRole("button", { name: "Marcar resolvido" }).click();
   await expect(row(page, "Conversa própria")).toHaveCount(0);
-  await page.getByRole("tab", { name: "Resolvidos", exact: true }).click();
+  await page.getByRole("tab", { name: "Resolvidos", exact: true }).click(); await abrirGruposDaCentral(page);
   await expect(row(page, "Conversa própria").getByRole("link")).toBeVisible();
   await row(page, "Conversa própria").getByRole("button", { name: "Reabrir" }).click();
   await expect(row(page, "Conversa própria")).toHaveCount(0);
-  await page.getByRole("tab", { name: /^Abertos/ }).click();
+  await page.getByRole("tab", { name: /^Abertos/ }).click(); await abrirGruposDaCentral(page);
   await expect(row(page, "Conversa própria")).toBeVisible(); expect(patches).toHaveLength(2);
   await row(page, "Contato para conferir").getByRole("link", { name: "Ver contato" }).click();
   await expect(page).toHaveURL(new RegExp(`/app/contacts/${contacts[0]}`));
   await expect(page.getByText("Cliente Avisos 0", { exact: true }).first()).toBeVisible();
-  await page.goBack(); await expect(row(page, "Contato para conferir")).toBeVisible();
+  await page.goBack(); await abrirGruposDaCentral(page); await expect(row(page, "Contato para conferir")).toBeVisible();
   await row(page, "Negócio própria").getByRole("link", { name: "Abrir negócio" }).click();
   await expect(page).toHaveURL(new RegExp(`/app/pipelines/[^?]+\\?lead=${leads[0]}`));
   await expect(page.getByRole("dialog").getByText("Negócio Avisos 0", { exact: true }).first()).toBeVisible();
-  await page.goBack(); await expect(row(page, "Negócio própria")).toBeVisible();
+  await page.goBack(); await abrirGruposDaCentral(page); await expect(row(page, "Negócio própria")).toBeVisible();
   // Mudança de política vem do banco, sem implementar cópia no catálogo.
   const changed = await db.from("organizations").update({ settings: { visibility_mode: "own" } }).eq("id", orgs[0]); if (changed.error) throw changed.error;
-  await page.reload();
+  await page.reload(); await abrirGruposDaCentral(page);
   for (const prefix of ["Conversa", "Negócio"]) {
     await expect(row(page, `${prefix} própria`).getByRole("link")).toBeVisible();
     for (const suffix of ["sem responsável", "outro atendente", "outra organização"]) await expect(row(page, `${prefix} ${suffix}`).getByRole("link")).toHaveCount(0);
   }
-  const idioma = await db.auth.admin.updateUserById(users[0]!.id, { user_metadata: { locale: "es" } });
-  if (idioma.error) throw idioma.error;
-  await page.reload();
+  // Pela tela: o idioma viaja no cache curto da autorização (#3696), e quem invalida é o `trocarIdioma`.
+  await trocarIdiomaPelaTela(page, "es"); await abrirGruposDaCentral(page);
   await expect(row(page, "Conversa própria").getByRole("link", { name: "Abrir conversación" })).toBeVisible();
   await expect(row(page, "Referência removida")).toContainText("Este contexto no está disponible para ti");
   await page.setViewportSize({ width: 390, height: 844 });
@@ -166,4 +170,69 @@ test("viewer continua sem acesso à API Central e bearer não autentica", async 
   const anonymous = await playwright.request.newContext();
   try { expect((await anonymous.get(`${new URL(page.url()).origin}/api/v1/ai/inbox`, { headers: { Authorization: "Bearer dsk_fake" } })).status()).toBe(401); }
   finally { await anonymous.dispose(); }
+});
+
+// Mesmo fixture, organização própria desta spec; nada muda na organização comum do CI.
+test("devolver ao automático recusa colega e respeita o CAS real do banco", async ({ page, browser }) => {
+  test.setTimeout(180_000);
+  const evidencia = "evidence/atendimento-cercas";
+  mkdirSync(evidencia, { recursive: true });
+  const org = orgs[0]!;
+  const conversa = conversations[2]!;
+  const colega = users.find(u => u.role === "other")!;
+  const atendente = users.find(u => u.role === "agent")!;
+  const preparar = async () => {
+    expect((await db.from("contacts").update({ force_human: true }).eq("organization_id", org).eq("id", contacts[2]!)).error).toBeNull();
+    expect((await db.from("conversations").update({
+      assigned_to_user_id: colega.id, assignee_kind: "user", status: "claimed", bot_silenced_until: "infinity",
+    }).eq("organization_id", org).eq("id", conversa)).error).toBeNull();
+  };
+  const estado = async () => {
+    const r = await db.from("conversations").select("assigned_to_user_id,assignee_kind,bot_silenced_until")
+      .eq("organization_id", org).eq("id", conversa).single();
+    expect(r.error).toBeNull();
+    return r.data;
+  };
+  // all permite enxergar o colega; isso não concede o direito de liberar o dono.
+  expect((await db.from("organizations").update({ settings: { visibility_mode: "all" } }).eq("id", org)).error).toBeNull();
+  const contexto = await browser.newContext();
+  contexto.on("page", esperarARevelacaoNasCargas);
+  try {
+    await preparar();
+    const conflito = await db.rpc("fn_conversation_assign", {
+      p_organization_id: org, p_conversation_id: conversa, p_to_user_id: null,
+      p_reason: "release", p_expected_assignee: atendente.id, p_enforce_expected: true,
+    });
+    expect(conflito.error).toBeNull();
+    expect(conflito.data, "o CAS perdido é SETOF vazio, sem erro").toEqual([]);
+    expect(await estado()).toMatchObject({ assigned_to_user_id: colega.id, bot_silenced_until: "infinity" });
+
+    await login(page, "agent");
+    await page.goto(`/app/inbox/${conversa}`);
+    // O idioma do agent fica gravado entre os testes deste arquivo (o da Central troca para es).
+    // Fixar aqui tira a dependência da ordem e faz a tela provar a recusa traduzida (#3436).
+    await trocarIdiomaPelaTela(page, "es");
+    const resposta = page.waitForResponse(r => r.url().endsWith(`/conversations/${conversa}/reactivate-bot`) && r.request().method() === "POST");
+    await page.getByTestId("devolver-ao-automatico").click();
+    expect((await resposta).status()).toBe(403);
+    await expect(page.getByText("Esta conversación es de otro atendente. Pídele a un gerente o asume la conversación.")).toBeVisible();
+    expect(await estado()).toMatchObject({ assigned_to_user_id: colega.id, bot_silenced_until: "infinity" });
+    await page.screenshot({ path: `${evidencia}/devolucao-colega-recusada.png`, fullPage: true });
+
+    // Controle pelo mesmo botão: a pessoa dona da conversa consegue devolver.
+    const propria = await contexto.newPage();
+    await login(propria, "other");
+    await propria.goto(`/app/inbox/${conversa}`);
+    const devolvida = propria.waitForResponse(r => r.url().endsWith(`/conversations/${conversa}/reactivate-bot`) && r.request().method() === "POST");
+    await propria.getByTestId("devolver-ao-automatico").click();
+    expect((await devolvida).status()).toBe(200);
+    await expect.poll(estado).toMatchObject({ assigned_to_user_id: null, assignee_kind: "ai", bot_silenced_until: null });
+    const contato = await db.from("contacts").select("force_human").eq("organization_id", org).eq("id", contacts[2]!).single();
+    expect(contato.error).toBeNull();
+    expect(contato.data!.force_human).toBe(false);
+    await propria.screenshot({ path: `${evidencia}/devolucao-pelo-dono.png`, fullPage: true });
+  } finally {
+    await contexto.close();
+    expect((await db.from("organizations").update({ settings: { visibility_mode: "own_and_unassigned" } }).eq("id", org)).error).toBeNull();
+  }
 });

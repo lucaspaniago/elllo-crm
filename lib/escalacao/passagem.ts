@@ -62,6 +62,8 @@ export const ORIGENS_DA_PASSAGEM = [
   "opt_out_provavel",
   "ferramenta_do_modelo",
   "teto_de_gasto",
+  // O teto de respostas da IA para visitante anônimo do chat no site (Spec 36, F4).
+  "teto_do_anonimo",
   "caso_escalado",
   "sentimento",
   "legado_pedido",
@@ -84,6 +86,7 @@ export const MOTIVOS_DA_PASSAGEM = [
   "requested_human",
   "suspected_optout",
   "orcamento_de_ia",
+  "teto_do_visitante_anonimo",
   "low_sentiment",
   "low_confidence",
   "critical_stage",
@@ -95,6 +98,10 @@ export const MOTIVOS_DA_PASSAGEM = [
   // pediu uma pessoa — mentir no rótulo faria quem assume abrir com um
   // agradecimento que ninguém pediu. Par da migration 0693.
   "verificacao_manual",
+  // A trava de valores e negociação barrou a resposta da IA (Spec 34). Distinto de
+  // `low_confidence` porque o assistente não "teve pouca confiança": foi uma regra
+  // da organização que o impediu de falar — e quem assume precisa ler isso.
+  "restricao_comercial",
 ] as const;
 export type MotivoDaPassagem = (typeof MOTIVOS_DA_PASSAGEM)[number];
 
@@ -133,6 +140,7 @@ export const FRASE_DO_MOTIVO = {
   requested_human: "O cliente pediu para falar com uma pessoa",
   suspected_optout: "O cliente parece ter pedido para não receber mais mensagens",
   orcamento_de_ia: "O limite de gasto com IA foi atingido — o cliente não pediu uma pessoa",
+  teto_do_visitante_anonimo: "A IA chegou ao limite de respostas para visitante sem contato — o cliente não pediu uma pessoa",
   low_sentiment: "O cliente demonstrou irritação na conversa",
   low_confidence: "O assistente não teve confiança suficiente para responder",
   critical_stage: "O negócio chegou a uma etapa que pede uma pessoa",
@@ -140,6 +148,7 @@ export const FRASE_DO_MOTIVO = {
   refund_mention: "A conversa tocou em reembolso",
   caso_escalado: "Uma pessoa da equipe escalou um atendimento",
   verificacao_manual: "Um fluxo automático coletou dados e passou a conversa para verificação humana",
+  restricao_comercial: "A trava de valores e negociação barrou a resposta",
 } satisfies Record<MotivoDaPassagem, string>;
 
 /**
@@ -166,6 +175,28 @@ export const FRASE_DO_MOTIVO_DO_AVISO = {
   canal_arquivado: "O canal desta conversa foi arquivado",
   fora_da_janela: "Estamos fora do horário em que este canal envia mensagens",
 } satisfies Record<MotivoDoAviso, string>;
+
+/**
+ * A frase de gente de um `porque` TÉCNICO que não tem par no vocabulário fechado.
+ *
+ * `motivoCodigo` é o vocabulário que o CHECK do banco guarda; `porque` é o código
+ * de diagnóstico do emissor. O corte de 24 h do #5793 não ganhou valor novo na
+ * coluna de propósito (a tripla de migration fica fora deste conserto): a Central
+ * lê o `porque` do desfecho NO INSTANTE e traduz pela chave abaixo. Assim a lista
+ * de avisos não mostra "motivo desconhecido" para uma decisão que o produto tomou
+ * de propósito.
+ *
+ * ⚠️ A chave É o código técnico; o valor, a frase em português. Quem não está
+ * aqui continua caindo em "motivo desconhecido", que é a verdade disponível.
+ */
+export const FRASE_DO_PORQUE_DO_AVISO: Readonly<Record<string, string>> = {
+  cliente_sem_mensagem_recente: "O cliente não escreve há mais de um dia",
+  // #5938 — o teto anti-banimento de respostas calou o aviso de passagem: a
+  // conversa já recebeu N respostas automáticas na janela, então o aviso não
+  // sairia sem furar o teto. Código do gate (`teto_de_respostas`), sem valor
+  // novo em `MOTIVOS_DO_AVISO` — o CHECK do banco não muda nesta fatia.
+  teto_de_respostas: "A conversa já recebeu o máximo de respostas automáticas da janela",
+};
 
 /**
  * O TEXTO QUE SAI QUANDO NÃO HÁ CONTEXTO NENHUM. Uma frase, uma fonte.
@@ -435,13 +466,18 @@ export function corpoCurtoDoAviso(
   entrada: {
     motivoCodigo: MotivoDaPassagem;
     aviso?: DesfechoDoAvisoDaPassagem | null;
+    /**
+     * Código técnico do emissor. Só é usado quando `aviso.motivoCodigo` é nulo;
+     * é por ele que o corte de 24 h (#5793) vira frase de gente na Central.
+     */
+    porque?: string | null;
     percebidoPeloJev?: boolean;
   },
   traduzirTexto: (texto: string) => string,
 ): string {
   const motivo = traduzirTexto(FRASE_DO_MOTIVO[entrada.motivoCodigo]);
   const partes = [entrada.percebidoPeloJev === true ? `${motivo} ${traduzirTexto(MARCA_DO_JEV)}` : motivo];
-  const linha = linhaDoAvisoAoCliente(entrada.aviso, traduzirTexto);
+  const linha = linhaDoAvisoAoCliente(entrada.aviso, traduzirTexto, entrada.porque);
   if (linha !== null) partes.push(linha);
   partes.push(traduzirTexto("Abra a conversa para ver o contexto."));
   return partes.join(" · ");
@@ -460,31 +496,54 @@ export function corpoCurtoDoAviso(
 export function linhaDoAvisoAoCliente(
   aviso: DesfechoDoAvisoDaPassagem | null | undefined,
   traduzirTexto: (texto: string) => string,
+  porqueTecnico?: string | null,
 ): string | null {
   if (aviso == null) return null;
   if (aviso.avisado) return traduzirTexto("O cliente JÁ FOI avisado de que uma pessoa vai assumir.");
   if (aviso.motivoCodigo === "na_fila_canal_fora") {
     return traduzirTexto("O aviso ficou na fila (o canal está fora do ar) — o cliente ainda não recebeu.");
   }
-  const porque =
-    aviso.motivoCodigo == null
-      ? traduzirTexto("motivo desconhecido")
-      : traduzirTexto(FRASE_DO_MOTIVO_DO_AVISO[aviso.motivoCodigo]);
+  // O motivo FECHADO manda; quando ele não existe, o `porque` técnico pode ter
+  // uma frase própria (o corte de 24 h do #5793). O que não está em nenhum dos
+  // dois continua dizendo "motivo desconhecido" — não se inventa razão.
+  const fraseDoPorque =
+    aviso.motivoCodigo != null
+      ? FRASE_DO_MOTIVO_DO_AVISO[aviso.motivoCodigo]
+      : porqueTecnico != null
+        ? FRASE_DO_PORQUE_DO_AVISO[porqueTecnico]
+        : undefined;
+  const porque = traduzirTexto(fraseDoPorque ?? "motivo desconhecido");
   return `⚠️ ${traduzirTexto("O cliente NÃO foi avisado")} (${porque}) — ${traduzirTexto("ele está esperando sem saber.")}`;
 }
 
 /**
  * O texto livre que um agente externo mandou como `reason` vira um código do
- * nosso vocabulário quando corresponde a um; senão, `requested_human`.
+ * nosso vocabulário quando corresponde a um; senão, `low_confidence`.
  *
  * O texto NÃO se perde: ele vai para `content`, que é redigível pela cascata de
  * LGPD. Antes desta entrega ele ia para `api_audit_log.metadata`, tabela sem
  * `UPDATE`/`DELETE` para papel nenhum — texto livre de fora, gravado onde
  * ninguém consegue apagar.
+ *
+ * ⚠️ **O fallback mudou de `requested_human` para `low_confidence` (#3310), e a
+ * razão é a que a issue mediu:** texto livre é, por definição, uma escalação do
+ * PRÓPRIO agente (não achou o card da viagem, não tem a informação, a regra do
+ * prompt manda passar). Traduzi-lo para `requested_human` fazia o cartão dizer
+ * "O cliente pediu para falar com uma pessoa" — e o lead recebia a abertura da
+ * variante `pediu_humano` — para um cliente que só perguntou do check-in.
+ * `low_confidence` é o motivo do vocabulário fechado que descreve o que houve
+ * ("o assistente não resolveu sozinho") SEM afirmar nada sobre o cliente; quem
+ * de fato pediu uma pessoa continua vindo com o código explícito
+ * (`requested_human`), e é ele que recebe a frase certa.
+ *
+ * Por que não um código novo: `passagens_de_atendimento.motivo_codigo` é
+ * vocabulário FECHADO por CHECK, e um valor novo sem a migration do par
+ * (`tests/invariants/vocabulario-banco-x-typescript.test.ts`) viraria `23514`
+ * no caminho que existe justamente para o caso raro.
  */
 export function motivoCodigoDoTexto(texto: string | null | undefined): MotivoDaPassagem {
   const bruto = (texto ?? "").trim();
   return (MOTIVOS_DA_PASSAGEM as readonly string[]).includes(bruto)
     ? (bruto as MotivoDaPassagem)
-    : "requested_human";
+    : "low_confidence";
 }

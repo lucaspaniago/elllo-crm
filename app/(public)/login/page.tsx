@@ -1,13 +1,18 @@
 import Link from "next/link";
+import { Suspense } from "react";
 
 import { EntrarComGoogle } from "@/components/auth/EntrarComGoogle";
 import { LoginForm } from "@/components/auth/LoginForm";
+import { SeOGoogleNaoEstiverDesligado } from "@/components/auth/SeOGoogleNaoEstiverDesligado";
+import { verifyInviteToken } from "@/lib/auth/invite-token";
 import { marcaDaSaida } from "@/lib/branding/saida";
 import { createClient } from "@/lib/supabase/server";
 import { idiomaDoVisitante } from "@/lib/i18n/idiomaAnonimo";
 import { traduzir } from "@/lib/i18n/dicionario";
+import { tituloDaTelaPublica } from "@/lib/i18n/titulo-da-tela-publica";
 
-export const metadata = { title: "Entrar" };
+// A aba no idioma do visitante, como o corpo (`lib/i18n/titulo-da-tela-publica.ts`).
+export const generateMetadata = () => tituloDaTelaPublica((t) => t("Entrar"));
 
 export default async function LoginPage({
   searchParams,
@@ -15,6 +20,8 @@ export default async function LoginPage({
   searchParams: Promise<{ next?: string; reset?: string; error?: string }>;
 }) {
   const { next, reset, error } = await searchParams;
+  const invite = typeof next === "string" ? next.match(/^\/team\/accept-invite\/([^/?#]+)$/)?.[1] : undefined;
+  const convite = invite ? verifyInviteToken(invite) : null;
   // Fora da árvore de `app/app/layout.tsx` — sem `IdiomaProvider` do lado do
   // servidor (o cliente já tem o seu, montado em `app/(public)/layout.tsx`).
   // Quase nunca há sessão aqui (é a própria tela de entrar), mas resolve do
@@ -139,8 +146,15 @@ export default async function LoginPage({
           )}
         </div>
       )}
-      <LoginForm next={next} />
-      <EntrarComGoogle next={next} />
+      <LoginForm next={next} email={convite?.email} />
+      {/* O botão some quando o GoTrue diz que o Google está desligado (#5504).
+          A pergunta tem prazo de segundos: dentro do Suspense, só o botão
+          espera — o formulário acima sai na hora. */}
+      <Suspense fallback={null}>
+        <SeOGoogleNaoEstiverDesligado>
+          <EntrarComGoogle next={next} />
+        </SeOGoogleNaoEstiverDesligado>
+      </Suspense>
       <div className="space-y-2 text-center text-sm">
         <p>
           <Link
@@ -152,7 +166,10 @@ export default async function LoginPage({
         </p>
         <p className="text-muted-foreground">
           {t("Não tem conta?")}{" "}
-          <Link href="/signup" className="font-medium text-foreground underline underline-offset-4">
+          <Link
+            href={convite && invite ? `/signup?invite=${encodeURIComponent(invite)}` : "/signup"}
+            className="font-medium text-foreground underline underline-offset-4"
+          >
             {t("Criar conta")}
           </Link>
         </p>

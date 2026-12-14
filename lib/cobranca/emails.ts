@@ -102,15 +102,21 @@ export async function enviarAvisoAosAdmins(
     const para = await emailsDosAdmins(admin, org.id);
     if (para.length === 0) return;
     const t = (s: string) => traduzir(s, org.idioma);
-    const marca = await marcaDaSaida(org.id);
+    const marca = await marcaDaSaida(org.id, { semMemo: true });
     const email = buildEmailDaCobranca({
       titulo: texto.titulo,
       corpo: texto.corpo,
       marca,
       idioma: org.idioma,
-      botao: linkDePagamento
-        ? { rotulo: t("Pagar agora"), href: linkDePagamento }
-        : { rotulo: t("Abrir plano e cobrança"), href: `${base()}/app/settings/billing` },
+      // O aviso com botão próprio (#5800: "Entrar no CRM") vence os dois de
+      // cobrança: quem acabou de pagar a entrada quer começar a usar, não rever
+      // a fatura. Os demais avisos seguem com o link de pagamento ou a tela de
+      // cobrança, como antes.
+      botao: texto.caminhoDoBotao
+        ? { rotulo: texto.caminhoDoBotao.rotulo, href: `${base()}${texto.caminhoDoBotao.caminho}` }
+        : linkDePagamento
+          ? { rotulo: t("Pagar agora"), href: linkDePagamento }
+          : { rotulo: t("Abrir plano e cobrança"), href: `${base()}/app/settings/billing` },
       rodape: t("Você recebe este aviso porque administra esta empresa."),
     });
     await enviarParaCada(para, email, marca.nome, { organization_id: org.id });
@@ -126,7 +132,7 @@ export async function avisarTrocaDeChave(admin: SupabaseClient, o: { antigo: str
     if (error) throw new Error(`donos ilegíveis (${error.code ?? "sem_codigo"})`);
     const para = await emailsDe(admin, ((data ?? []) as Array<{ user_id: string }>).map((l) => l.user_id));
     if (para.length === 0) return;
-    const marca = await marcaDaSaida(null);
+    const marca = await marcaDaSaida(null, { semMemo: true });
     const titulo = o.antigo
       ? `A chave de cobrança da instalação foi trocada (…${o.antigo} → …${o.novo})`
       : `A chave de cobrança da instalação foi conectada (…${o.novo})`;

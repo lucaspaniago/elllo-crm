@@ -1,5 +1,7 @@
 "use client";
 import { useT } from "@/hooks/i18n/useT";
+import { termoSemAcento } from "@/lib/inbox/termo-de-busca";
+import { rotuloDoMembro, type Tradutor } from "@/lib/users/rotulo-do-atendente";
 import { cn } from "@/lib/utils";
 
 /**
@@ -23,6 +25,8 @@ export interface OpcaoDeMencao {
   membro: MembroDeMencao;
   /** O que a lista MOSTRA e o que o corpo GRAVA — o mesmo texto, sempre. */
   rotulo: string;
+  /** Uma linha de apoio sob o rótulo (o "todos" do grupo diz o que faz, #5879). */
+  detalhe?: string;
 }
 
 /**
@@ -47,30 +51,41 @@ export function resolverMencao(texto: string, caret: number): { start: number; q
 }
 
 /**
- * O rótulo de quem não tem `full_name` no cadastro.
+ * A lista de opções, já com o rótulo de cada um (puro, testável).
  *
- * É o MESMO arranjo do ReassignDialog (`t("Atendente")` + o começo do id): se
- * o nome não existe, a lista não pode some a pessoa — ela é justamente quem
- * precisa poder ser mencionada. O id nunca aparece inteiro: o rótulo vira
- * `@Asesor 2f9c1d80` na nota, legível e único sem expor o uuid inteiro.
+ * O rótulo sai de `rotuloDoMembro` (#3023) — a MESMA régua do seletor de
+ * transferência: nome, senão e-mail, senão `Atendente <sufixo do hash do id>`.
+ * Até então este arquivo tinha o seu próprio arranjo (`t("Atendente")` +
+ * `user_id.slice(0, 8)`), gêmeo do do `ReassignDialog` e igualmente errado: o
+ * `uuid8` não é nome de ninguém, e aqui ele ia além do que a tela mostrava —
+ * entrava GRAVADO no corpo da nota (`@[Atendente 4fa3a91c](mencao:…)`) e virava
+ * o texto que o colega mencionado lê na notificação. O sufixo é hash, não
+ * pedaço do id: identifica a pessoa na lista sem deixar o `user_id` ir para a
+ * tela — ele continua indo só no token, que é coisa de banco.
+ *
+ * O filtro continua casando pelo rótulo exibido: quem digita `@ana` acha a
+ * Ana; membro sem nome não é achável por um pedaço de id — de propósito.
  */
-export function rotuloSemNome(user_id: string, padrao: string): string {
-  return `${padrao} ${user_id.slice(0, 8)}`;
-}
-
-/** Lista filtrada pela query, já com o rótulo de cada um (puro, testável). */
 export function opcoesDeMencao(
   membros: readonly MembroDeMencao[],
   query: string,
-  padrao: string,
+  t: Tradutor,
 ): OpcaoDeMencao[] {
-  const q = query.trim().toLowerCase();
+  // `@andreia` tem de achar "Andréia": `includes` trata acento como OUTRA
+  // letra, e `toLowerCase` só resolve caixa. A conta é a do repo —
+  // `termoSemAcento` (`lib/inbox/termo-de-busca`), a mesma da busca do Inbox.
+  //
+  // ⚠️ Os DOIS LADOS: normalizar só o rótulo deixaria `@Andréia` sem achar a
+  // colega cadastrada como "Andreia". O `rotulo` devolvido continua sendo o do
+  // cadastro — ele é o que a tela mostra E o que vai gravado no corpo da nota,
+  // então a normalização não pode escapar da comparação.
+  const q = termoSemAcento(query.trim());
   return membros
     .map((membro) => ({
       membro,
-      rotulo: membro.full_name?.trim() || rotuloSemNome(membro.user_id, padrao),
+      rotulo: rotuloDoMembro(membro, t),
     }))
-    .filter((opcao) => opcao.rotulo.toLowerCase().includes(q));
+    .filter((opcao) => termoSemAcento(opcao.rotulo).includes(q));
 }
 
 interface Props {
@@ -78,19 +93,32 @@ interface Props {
   opcoes: OpcaoDeMencao[];
   indice: number;
   onPick: (opcao: OpcaoDeMencao) => void;
+  /**
+   * De quem é a lista (#5879): os ATENDENTES, na nota interna (o padrão), ou os
+   * PARTICIPANTES do grupo, na resposta. Muda só o que a lista diz de si — o
+   * rótulo acessível e a frase de lista vazia; o comportamento é o mesmo.
+   */
+  publico?: "atendentes" | "participantes";
+  /** A lista ainda está chegando (participantes do grupo, lidos ao vivo). */
+  carregando?: boolean;
 }
 
-export function MentionMenu({ open, opcoes, indice, onPick }: Props) {
+export function MentionMenu({ open, opcoes, indice, onPick, publico = "atendentes", carregando = false }: Props) {
   const t = useT();
   if (!open) return null;
+  const vazio = carregando
+    ? t("Carregando participantes…")
+    : publico === "participantes"
+      ? t("Nenhum participante encontrado.")
+      : t("Nenhum atendente encontrado.");
   return (
     <div
       role="listbox"
-      aria-label={t("Atendentes para mencionar")}
+      aria-label={publico === "participantes" ? t("Participantes para mencionar") : t("Atendentes para mencionar")}
       className="absolute bottom-14 left-3 z-30 max-h-64 w-72 overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-lg"
     >
       {opcoes.length === 0 ? (
-        <div className="px-3 py-2 text-xs text-muted-foreground">{t("Nenhum atendente encontrado.")}</div>
+        <div className="px-3 py-2 text-xs text-muted-foreground">{vazio}</div>
       ) : (
         opcoes.map((opcao, i) => (
           <button
@@ -107,7 +135,12 @@ export function MentionMenu({ open, opcoes, indice, onPick }: Props) {
             // blur do clique não estraga nada, e o foco volta na inserção.
             onClick={() => onPick(opcao)}
           >
-            <span className="truncate font-medium">{opcao.rotulo}</span>
+            <span className="flex min-w-0 flex-col">
+              <span className="truncate font-medium">{opcao.rotulo}</span>
+              {opcao.detalhe ? (
+                <span className="truncate text-xs text-muted-foreground">{opcao.detalhe}</span>
+              ) : null}
+            </span>
           </button>
         ))
       )}

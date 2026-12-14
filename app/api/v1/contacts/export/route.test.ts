@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { audit } from "@/lib/audit";
 import { requireRole } from "@/lib/auth/require-role";
 import type { AuthUser } from "@/lib/auth/types";
+import { mapHeader, mapLinha, parseCsv } from "@/lib/contacts/csv";
 import { createClient } from "@/lib/supabase/server";
 import type { Contact } from "@/lib/types/contacts";
 
@@ -50,7 +51,7 @@ function contato(i: number, parcial: Partial<Contact> = {}): Contact {
     email: `c${n}@exemplo.com`,
     email_normalized: `c${n}@exemplo.com`,
     phone_number: `+55119${n}`,
-    cpf_hash: null,
+    cpf_available: false,
     birthdate: null,
     is_blocked: false,
     is_personal: false,
@@ -110,6 +111,66 @@ beforeEach(() => {
 });
 
 describe("o CSV de contatos", () => {
+  it("leva o nascimento da ficha até o CSV que a importação lê", async () => {
+    devolvePaginas([
+      contato(1, { birthdate: "1990-05-23" }),
+      contato(2, { birthdate: null }),
+    ]);
+
+    const res = await chamar();
+    const linhas = parseCsv(await res.text());
+    const { indices } = mapHeader(linhas[0]!);
+
+    expect(res.status).toBe(200);
+    expect(mapLinha(linhas[1]!, indices)).toMatchObject({
+      contato: { birthdate: "1990-05-23" },
+      motivo: null,
+    });
+    const semNascimento = mapLinha(linhas[2]!, indices);
+    expect(semNascimento.motivo).toBeNull();
+    expect(semNascimento.contato.birthdate).toBeUndefined();
+  });
+
+  it("⭐ leva o endereço da ficha até o CSV que a importação lê (#3494)", async () => {
+    devolvePaginas([
+      contato(1, {
+        zip_code: "80000-000",
+        street: "Rua XV de Novembro",
+        number: "120",
+        complement: "apto 42",
+        district: "Centro",
+        city: "Curitiba",
+        state: "PR",
+      }),
+    ]);
+
+    const res = await chamar();
+    const linhas = parseCsv(await res.text());
+    const { indices } = mapHeader(linhas[0]!);
+
+    expect(indices).toMatchObject({
+      zip_code: expect.any(Number),
+      street: expect.any(Number),
+      number: expect.any(Number),
+      complement: expect.any(Number),
+      district: expect.any(Number),
+      city: expect.any(Number),
+      state: expect.any(Number),
+    });
+    expect(mapLinha(linhas[1]!, indices)).toMatchObject({
+      contato: {
+        zip_code: "80000-000",
+        street: "Rua XV de Novembro",
+        number: "120",
+        complement: "apto 42",
+        district: "Centro",
+        city: "Curitiba",
+        state: "PR",
+      },
+      motivo: null,
+    });
+  });
+
   it("⭐ sai com o envelope do export que já existe: Content-Type próprio + attachment datado", async () => {
     devolvePaginas([contato(1), contato(2)]);
 
@@ -130,7 +191,9 @@ describe("o CSV de contatos", () => {
     expect([bytes[0], bytes[1], bytes[2]]).toEqual([0xef, 0xbb, 0xbf]);
 
     const linhas = new TextDecoder().decode(bytes).replace(/^\uFEFF/, "").split("\n");
-    expect(linhas[0]).toBe("name,display_name,email,phone_number,cpf,tags");
+    expect(linhas[0]).toBe(
+      "name,display_name,email,phone_number,cpf,birthdate,tags,zip_code,street,number,complement,district,city,state",
+    );
     expect(linhas).toHaveLength(4); // cabeçalho + 2 dados + quebra final
     expect(linhas[1]).toContain("Contato 000001");
   });
@@ -190,9 +253,9 @@ describe("o CSV de contatos", () => {
 
   it("decifra o CPF de quem tem cifra — e só dele", async () => {
     devolvePaginas([
-      contato(1, { cpf_hash: "hash-1" }),
+      contato(1, { cpf_available: true }),
       contato(2),
-      contato(3, { cpf_hash: "hash-3" }),
+      contato(3, { cpf_available: true }),
     ]);
     RPC.mockImplementation(async (_funcao: string, { p_contact_id }: { p_contact_id: string }) => ({
       data: p_contact_id.endsWith("000001") ? "52998224725" : "39053344705",
@@ -210,7 +273,7 @@ describe("o CSV de contatos", () => {
   });
 
   it("o vCard NÃO decifra CPF — cartão não tem documento", async () => {
-    devolvePaginas([contato(1, { cpf_hash: "hash-1" })]);
+    devolvePaginas([contato(1, { cpf_available: true })]);
 
     await chamar("?formato=vcf");
 
@@ -237,6 +300,25 @@ describe("o vCard", () => {
     expect(corpo).toContain("FN:Maria Silva");
     expect(corpo).toContain("TEL;TYPE=CELL,VOICE:+5511999998888");
     expect(res.headers.get("X-Export-Truncado")).toBeNull();
+  });
+});
+
+describe("contact export download filenames", () => {
+  it.each(["csv", "vcf"])("marks a %s file as partial only if a contact was omitted", async (format) => {
+    const contacts = Array.from({ length: TETO_DO_EXPORT + 1 }, (_, i) => contato(i + 1));
+    const datedName = String.raw`^attachment; filename="contatos-\d{4}-\d{2}-\d{2}`;
+
+    devolvePaginas(contacts.slice(0, TETO_DO_EXPORT));
+    const complete = await chamar(`?formato=${format}`);
+    expect(complete.headers.get("Content-Disposition")).toMatch(
+      new RegExp(String.raw`${datedName}\.${format}"$`),
+    );
+
+    devolvePaginas(contacts);
+    const partial = await chamar(`?formato=${format}`);
+    expect(partial.headers.get("Content-Disposition")).toMatch(
+      new RegExp(String.raw`${datedName}-parcial\.${format}"$`),
+    );
   });
 });
 

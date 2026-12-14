@@ -24,6 +24,7 @@
 import { randomInt, randomUUID } from "node:crypto";
 
 import { test, type Page } from "./helpers/test";
+import { abrirAbaDoBloco } from "./helpers/abas-do-contato";
 
 import {
   abreConversa,
@@ -208,11 +209,19 @@ test.describe("filtro por marcador, pela tela", () => {
     await abreConversa(page, a.conversa);
     await page.getByRole("tab", { name: /^Todas/ }).click();
 
-    // 1. Caixa da CONVERSA, pelo editor da conversa.
+    // 1. Caixa da CONVERSA, pelo editor da conversa. Desde a #5212 (item 3)
+    // as etiquetas do contato e as da conversa moram no MESMO bloco (`tags`),
+    // na aba Resumo — o `abrirAbaDoBloco` continua no caminho porque é ele que
+    // garante a aba certa se o mapa do produto mudar de novo. Lição do #5792:
+    // campo de aba não ativa ESTÁ no DOM e o `fill` consome o prazo inteiro do
+    // spec (5 min) em vez de falhar rápido.
+    await abrirAbaDoBloco(page, "tags");
     await marcar(page, "Adicionar tag à conversa", `/conversations/${a.conversa}`, tagDaConversa);
 
-    // 2. Caixa do CONTATO, noutra conversa — sem recarregar.
+    // 2. Caixa do CONTATO, noutra conversa — sem recarregar. O editor do
+    // contato é o mesmo bloco `tags`, aberto pelo botão "Tags do contato".
     await irPelaLista(page, nomeContato, b.conversa);
+    await abrirAbaDoBloco(page, "tags");
     await page.getByRole("button", { name: "Tags do contato", exact: true }).click();
     await marcar(page, "Adicionar tag ao contato", "/contacts/", tagDoContato);
 
@@ -379,11 +388,19 @@ test.describe("filtro por marcador, pela tela", () => {
     await abreConversa(page, a.conversa);
     await page.getByRole("tab", { name: /^Todas/ }).click();
 
-    // 1. Caixa da CONVERSA, pelo editor da conversa.
+    // 1. Caixa da CONVERSA, pelo editor da conversa. Desde a #5212 (item 3)
+    // as etiquetas do contato e as da conversa moram no MESMO bloco (`tags`),
+    // na aba Resumo — o `abrirAbaDoBloco` continua no caminho porque é ele que
+    // garante a aba certa se o mapa do produto mudar de novo. Lição do #5792:
+    // campo de aba não ativa ESTÁ no DOM e o `fill` consome o prazo inteiro do
+    // spec (5 min) em vez de falhar rápido.
+    await abrirAbaDoBloco(page, "tags");
     await marcar(page, "Adicionar tag à conversa", `/conversations/${a.conversa}`, tagDaConversa);
 
-    // 2. Caixa do CONTATO, noutra conversa — sem recarregar.
+    // 2. Caixa do CONTATO, noutra conversa — sem recarregar. O editor do
+    // contato é o mesmo bloco `tags`, aberto pelo botão "Tags do contato".
     await irPelaLista(page, nomeContato, b.conversa);
+    await abrirAbaDoBloco(page, "tags");
     await page.getByRole("button", { name: "Tags do contato", exact: true }).click();
     await marcar(page, "Adicionar tag ao contato", "/contacts/", tagDoContato);
 
@@ -507,11 +524,13 @@ test.describe("filtro por marcador, pela tela", () => {
     await abreConversa(page, alvo.conversa);
     await page.getByRole("button", { name: "Tags do contato", exact: true }).click();
     await marcar(page, "Adicionar tag ao contato", "/contacts/", tagDoContato);
+    // O editor da conversa vive no bloco `tags` da aba Resumo (#5212, item 3).
+    await abrirAbaDoBloco(page, "tags");
     await marcar(page, "Adicionar tag à conversa", `/conversations/${alvo.conversa}`, soNaConversa);
 
     // O quadro, com os dois cards.
     await abreQuadro(page, funil, cardMarcado);
-    await expect(page.getByRole("group", { name: `Lead: ${cardNeutro}` })).toBeVisible();
+    await expect(page.getByRole("group", { name: `Negócio: ${cardNeutro}` })).toBeVisible();
 
     await page.getByRole("button", { name: "Tag: todas" }).click();
     await expect(page.getByRole("menuitemcheckbox", { name: tagDoContato, exact: true })).toBeVisible({
@@ -524,24 +543,48 @@ test.describe("filtro por marcador, pela tela", () => {
 
     await page.getByRole("menuitemcheckbox", { name: tagDoContato, exact: true }).click();
     await page.keyboard.press("Escape");
-    await expect(page.getByRole("group", { name: `Lead: ${cardMarcado}` })).toBeVisible({
+    await expect(page.getByRole("group", { name: `Negócio: ${cardMarcado}` })).toBeVisible({
       timeout: 30_000,
     });
-    await expect(page.getByRole("group", { name: `Lead: ${cardNeutro}` })).toHaveCount(0);
+    await expect(page.getByRole("group", { name: `Negócio: ${cardNeutro}` })).toHaveCount(0);
     await captura(page, "filtro-tela-05-quadro-filtrado-pelo-contato");
 
     // E pelo marcador da conversa: o mesmo card, e o neutro continua fora.
     // Com um marcador escolhido, o botão do seletor passa a se chamar
     // "Tag: <marcador>". E o segundo marcador SOMA (E na mesma caixa), então
     // desmarca-se o do contato antes, para trocar em vez de misturar caixas.
+    //
+    // O SERVIDOR LENTO É DE PROPÓSITO. Cada clique do filtro reescreve a URL, e
+    // a URL só muda depois do payload RSC da página. Com o filtro lido só dela,
+    // o segundo clique partia do filtro velho e "trocar" virava "somar" (o
+    // quadro vazio com "Tag: obra-… +1" do CI de 30/10: RSC de 118 ms, clique
+    // 43 ms depois). Atrasar o RSC torna a janela certa, e não sorte do CI.
+    const rscDoFunil = (url: URL) =>
+      url.pathname === `/app/pipelines/${funil}` && url.searchParams.has("_rsc");
+    await page.route(rscDoFunil, async (rota) => {
+      await new Promise((r) => setTimeout(r, 1_500));
+      // A navegação que o clique seguinte descartou teve o fetch cancelado
+      // pelo próprio Next: a rota dela chega aqui já encerrada. Só esse caso.
+      await rota.continue().catch((erro: unknown) => {
+        if (!String(erro).includes("Route is already handled")) throw erro;
+      });
+    });
     await page.getByRole("button", { name: `Tag: ${tagDoContato}`, exact: true }).click();
     await page.getByRole("menuitemcheckbox", { name: tagDoContato, exact: true }).click();
     await page.getByRole("menuitemcheckbox", { name: soNaConversa, exact: true }).click();
     await page.keyboard.press("Escape");
-    await expect(page.getByRole("group", { name: `Lead: ${cardMarcado}` })).toBeVisible({
+    await expect(page.getByRole("group", { name: `Negócio: ${cardMarcado}` })).toBeVisible({
       timeout: 30_000,
     });
-    await expect(page.getByRole("group", { name: `Lead: ${cardNeutro}` })).toHaveCount(0);
+    await expect(page.getByRole("group", { name: `Negócio: ${cardNeutro}` })).toHaveCount(0);
+    // E DEPOIS que a URL chega: sem o conserto, é aqui que o "trocar" vira
+    // "somar" — o quadro acima ainda mostrava o filtro velho. A URL só muda com
+    // o RSC respondido, então nenhuma rota atrasada fica em voo depois daqui.
+    await expect(page).toHaveURL(new RegExp(`\\?tag=${soNaConversa}$`), { timeout: 30_000 });
+    await page.unroute(rscDoFunil);
+    await expect(page.getByRole("button", { name: `Tag: ${soNaConversa}`, exact: true })).toBeVisible();
+    await expect(page.getByRole("group", { name: `Negócio: ${cardMarcado}` })).toBeVisible();
+    await expect(page.getByRole("group", { name: `Negócio: ${cardNeutro}` })).toHaveCount(0);
     await captura(page, "filtro-tela-06-quadro-filtrado-pela-conversa");
   });
 });

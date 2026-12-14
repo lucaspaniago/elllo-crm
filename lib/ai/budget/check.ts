@@ -34,8 +34,7 @@ import {
   type ChaveDeOrcamento,
   type ModoDeOrcamento,
 } from "@/lib/agent-engine/edge/llm/orcamento";
-import { PONTO_TRANSCRICAO_DE_AUDIO } from "@/lib/ai/pontos/registro";
-import { ORIGENS_DA_TRANSCRICAO_POR_SERVICO } from "@/lib/messaging/media/transcription";
+import { FILTRO_DE_CHAMADA_SEM_PRECO } from "@/lib/ai/budget/sem-preco";
 import { env } from "@/lib/env";
 import { logger } from "@/lib/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -176,22 +175,20 @@ export async function getBudgetStatus(orgId: string): Promise<BudgetStatus> {
     //
     // Duas linhas têm `cost_cents` nulo sem que o modelo seja desconhecido, e o
     // aviso diria a quem lê que é: a de FALHA (o provedor recusou, zero token
-    // cobrado) e a de transcrição pelo SERVIÇO (degraus 1 e 2 da escada), que
-    // tem preço próprio e não devolve tokens — toda instalação de WhatsApp que
-    // recebe um áudio acenderia o aviso. O degrau 3 da mesma escada é o modelo
+    // cobrado) e a de transcrição pelo SERVIÇO (degraus 1 a 3 da escada), quando
+    // o serviço não informou custo — toda instalação de WhatsApp que
+    // recebe um áudio acenderia o aviso. O degrau 4 da mesma escada é o modelo
     // de conversa, cobrado por token: sem preço na tabela, ele É o furo, e
     // excluir o `purpose` inteiro o apagava. Por isso o corte é pela origem
-    // gravada na linha; transcrição sem origem conta (na dúvida, avisa).
+    // gravada na linha, e a régua mora em `lib/ai/budget/sem-preco.ts` — a MESMA
+    // que a tela de Uso usa para contar.
     admin
       .from("llm_calls")
       .select("id", { count: "exact", head: true })
       .eq("organization_id", orgId)
       .is("cost_cents", null)
       .eq("status", "ok")
-      .or(
-        `purpose.neq.${PONTO_TRANSCRICAO_DE_AUDIO},origem_da_escolha.is.null,` +
-          `origem_da_escolha.not.in.(${ORIGENS_DA_TRANSCRICAO_POR_SERVICO.join(",")})`,
-      )
+      .or(FILTRO_DE_CHAMADA_SEM_PRECO)
       .gte("created_at", inicioDoMesUtc()),
   ]);
 
