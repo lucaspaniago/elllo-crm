@@ -8513,9 +8513,11 @@ async function executarTurnoDoAgente(
       }
       // #6470: o caso que LANÇOU (fronteira do atendimento obsoleta, erro de banco)
       // cai no mesmo aviso dos casos desligados — sem isto a equipe não fica sabendo.
-      if (agentConfig?.casesEnabled !== true || aberturaDoCasoLancou) {
+      if (agentConfig?.casesEnabled !== true || aberturaDoCasoLancou || haCasoAberto) {
         // #4665: com casos desligados (o padrão) o log de erro acima era o único
-        // rastro — o cliente sem resposta e ninguém na Central sabendo. O aviso
+        // rastro — o cliente sem resposta e ninguém na Central sabendo. Com casos
+        // ligados e JÁ havendo caso aberto, o caso novo não abre e o turno caía no
+        // mesmo silêncio; agora também vira aviso na Central (estouro1). O aviso
         // leva o MESMO texto do caso, no idioma da organização, e aponta para a
         // conversa; um aberto por conversa e causa (`kind_ref_e_titulo`).
         const aviso = textosDaFalha(idiomaDaOrg);
