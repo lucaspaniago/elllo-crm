@@ -7818,9 +7818,11 @@ async function executarTurnoDoAgente(
             error: (err instanceof Error ? err.message : String(err)).slice(0, 160),
           });
         }
-      } else if (agentConfig?.casesEnabled !== true) {
+      } else if (agentConfig?.casesEnabled !== true || haCasoAberto) {
         // #4665: com casos desligados (o padrão) o log de erro acima era o único
-        // rastro — o cliente sem resposta e ninguém na Central sabendo. O aviso
+        // rastro — o cliente sem resposta e ninguém na Central sabendo. Com casos
+        // ligados e JÁ havendo caso aberto, o caso novo não abre e o turno caía no
+        // mesmo silêncio; agora também vira aviso na Central (estouro1). O aviso
         // leva o MESMO texto do caso, no idioma da organização, e aponta para a
         // conversa; um aberto por conversa e causa (`kind_ref_e_titulo`).
         const aviso = textosDaFalha(idiomaDaOrg);
