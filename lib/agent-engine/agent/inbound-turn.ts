@@ -8922,6 +8922,8 @@ export async function runAgentPreview(
             passagemBlock,
             // #5876 (`inboundsVistasDepois`): a prévia não tem mensagens vistas depois.
             [],
+            // A estadia do hóspede (hotelaria, T8): a prévia do autor não a passa.
+            '',
             citacaoBlock,
           ),
       },

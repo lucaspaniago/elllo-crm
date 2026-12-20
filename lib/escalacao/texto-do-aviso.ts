@@ -203,6 +203,9 @@ function linhasDoCorpo(aviso: AvisoDeCaso, t: (texto: string) => string): string
 export function montarAvisoDeCaso(aviso: AvisoDeCaso): string {
   const t = (texto: string): string => traduzir(texto, aviso.idioma);
   const linhas = linhasDoCorpo(aviso, t);
+  // Fork elllo: o corpo mora em `linhasDoCorpo` (que já põe a linha `Caso:`); o comando
+  // escrito à mão leva o MESMO código, derivado do mesmo id (#5377).
+  const codigo = codigoCurtoDoCaso(aviso.caseId);
 
   linhas.push("", `${t("Abrir")}: ${aviso.link}`, "");
   if (aviso.respostaWhatsappHabilitada) {
@@ -237,7 +240,7 @@ export function montarAvisoDeCaso(aviso: AvisoDeCaso): string {
  * `[montarAvisoDeCaso(aviso)]`: o mesmo texto de sempre, byte a byte, numa
  * mensagem só. Ligado, o aviso sai em SETE mensagens, na ordem:
  *
- *   1. o corpo (cabeçalho + Tipo/Assunto/Cliente/O que precisa/Por que travou);
+ *   1. o corpo (cabeçalho + Caso/Tipo/Assunto/Cliente/O que precisa/Por que travou);
  *   2. `Abrir: <link>`;
  *   3. a instrução de orientar a IA;
  *   4. `RESPONDER <id> <resposta ou decisão>`;
@@ -249,6 +252,10 @@ export function montarAvisoDeCaso(aviso: AvisoDeCaso): string {
  * inteiro com um toque: um balão que contém apenas `RESPONDER <id> …` é
  * copiado e editado; um bloco de dez linhas obriga a selecionar à mão um UUID
  * de 36 caracteres. O link sozinho também abre a prévia certa.
+ *
+ * Nas partes o comando segue com o id completo (o leitor do autor continua aceitando
+ * `RESPONDER <uuid>`, e a citação/o código curto do #5377 valem igual); a linha `Caso:`
+ * do autor está no corpo, como no aviso inteiro.
  *
  * Nenhuma frase nova: todas já moram no dicionário e passam por `traduzir`.
  * Quem entrega as partes, uma por rodada do dreno e respeitando o espaçamento
