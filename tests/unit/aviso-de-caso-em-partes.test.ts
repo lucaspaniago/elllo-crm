@@ -39,6 +39,7 @@ describe("montarPartesDoAvisoDeCaso — ligado", () => {
       [
         "🔔 Acme CRM: novo caso esperando você",
         "",
+        "Caso: #0B1F",
         "Tipo: Pagamento",
         "Assunto: Desconto acima da política",
         "Cliente: Maria",
@@ -64,11 +65,15 @@ describe("montarPartesDoAvisoDeCaso — ligado", () => {
     for (const c of comandos) expect(c).not.toContain("\n");
   });
 
-  it("nenhuma parte é vazia e o conteúdo é o mesmo do aviso inteiro, só redistribuído", () => {
+  it("nenhuma parte é vazia; corpo, link e fecho são os do aviso inteiro", () => {
     const partes = montarPartesDoAvisoDeCaso(BASE);
     for (const p of partes) expect(p.trim().length).toBeGreaterThan(0);
     const inteiro = montarAvisoDeCaso(BASE);
-    for (const p of partes) expect(inteiro).toContain(p);
+    // Desde o #5377 (v1.149) o aviso INTEIRO do autor ensina o comando com o código curto
+    // (`RESPONDER #0B1F`); as partes seguem com o id completo no balão do comando (o leitor
+    // do autor aceita as duas formas). Corpo (com a linha `Caso:`), link e fecho são os mesmos.
+    for (const p of [partes[0]!, partes[1]!, partes[6]!]) expect(inteiro).toContain(p);
+    expect(inteiro).toContain("Caso: #0B1F");
   });
 
   it("NÃO leva telefone, CPF nem URL escrita pelo lead em parte nenhuma", () => {
@@ -113,6 +118,7 @@ describe("montarPartesDoAvisoDeCaso — desligado", () => {
       [
         "🔔 Acme CRM: novo caso esperando você",
         "",
+        "Caso: #0B1F",
         "Tipo: Pagamento",
         "Assunto: Desconto acima da política",
         "Cliente: Maria",

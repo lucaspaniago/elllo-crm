@@ -69,6 +69,11 @@ function poolFalso(roteiro: {
       }
       return { rows: [] };
     },
+    // Desde a v1.151 (#6247) o `openCase` do autor abre o caso numa transação com trava
+    // por conversa (`db.connect()`); o cliente do dublê registra no mesmo roteiro.
+    async connect() {
+      return { query: pool.query, release() {} };
+    },
   };
   return { pool, consultas };
 }

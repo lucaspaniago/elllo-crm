@@ -471,13 +471,15 @@ describe("aviso ao suporte — o que impede o envio", () => {
 
     it("fork elllo: com a resposta por WhatsApp ligada, o modelo leva o aviso INTEIRO numa mensagem", async () => {
       // Em texto livre o aviso sairia em partes; pelo modelo aprovado sai como
-      // no upstream — uma mensagem só, com o comando dentro.
+      // no upstream — uma mensagem só, com o comando dentro (desde o #5377, com o
+      // código curto do caso, como o autor escreve).
       const montado = comModelo(MODELO);
       montado.deps.db.carregaConfig = async () => ({ ...CFG, resposta_whatsapp_habilitada: true });
       const r = await aplicaAvisoDeCaso(montado.deps, evento());
       expect(r.status).toBe("ok");
       expect(montado.estado.enviados).toHaveLength(1);
-      expect(montado.estado.enviados[0]!.body).toContain(`RESPONDER ${CASO}`);
+      expect(montado.estado.enviados[0]!.body).toContain("Caso: #2222");
+      expect(montado.estado.enviados[0]!.body).toContain("envie RESPONDER #2222");
       expect(montado.opcoes).toEqual([{ modelo: MODELO }]);
       expect(montado.estado.patches.at(-1)).toMatchObject({ status: "enviado", external_id: "modelo.ABC" });
     });
@@ -815,7 +817,9 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
       expect(juntas).toContain(`RESPONDER ${CASO} ATUALIZACAO ${RESPOSTA}`);
       // A entrega nasce com o id do evento do ciclo: é dela que
       // `comandoPeloCodigoDoAviso` lê o `update_event_id` que a RPC exige.
-      expect(reivindicadas).toMatchObject([{ caseEventId: RESPOSTA }]);
+      // Em partes cada rodada do dreno reivindica a MESMA entrega; todas com o id da resposta.
+      expect(reivindicadas.length).toBeGreaterThan(0);
+      for (const r of reivindicadas) expect(r).toMatchObject({ caseEventId: RESPOSTA });
     });
 
     it("no modo fixo vai ao número da empresa com o comando preso à resposta", async () => {
@@ -825,7 +829,9 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
       const juntas = estado.enviados.map((e) => e.body).join("\n");
       expect(juntas).toContain("Caso: #2222");
       expect(juntas).toContain(`PERGUNTAR ${CASO} ATUALIZACAO ${RESPOSTA}`);
-      expect(reivindicadas).toMatchObject([{ caseEventId: RESPOSTA }]);
+      // Em partes cada rodada do dreno reivindica a MESMA entrega; todas com o id da resposta.
+      expect(reivindicadas.length).toBeGreaterThan(0);
+      for (const r of reivindicadas) expect(r).toMatchObject({ caseEventId: RESPOSTA });
     });
 
     it("destino trocado durante o preparo cancela a entrega antes da rede", async () => {

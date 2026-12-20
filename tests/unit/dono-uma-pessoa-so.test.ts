@@ -32,13 +32,17 @@ describe("a confirmação ao dono", () => {
     }
   });
   it("as outras organizações ficam com a frase do autor (cliente e assunto, #5767)", () => {
-    for (const tipo of ["accepted", "unavailable", "malformed"] as const) {
+    for (const tipo of ["accepted", "unavailable"] as const) {
       for (const pergunta of [false, true]) {
         expect(corpoDaConfirmacao({ natural: false, tipo, pergunta, idioma: "pt-BR", contexto })).toBe(
           fraseDaConfirmacao({ tipo, pergunta, idioma: "pt-BR", contexto }),
         );
       }
     }
+    // O comando malformado ensina o formato com o código curto do aviso (#5377), como o autor.
+    expect(corpoDaConfirmacao({ natural: false, tipo: "malformed", idioma: "pt-BR", contexto })).toBe(
+      "Formato: RESPONDER #0B1F e a orientação, ou PERGUNTAR #0B1F e a pergunta ao cliente.",
+    );
     const aceita = corpoDaConfirmacao({ natural: false, tipo: "accepted", idioma: "pt-BR", contexto });
     expect(aceita).toContain("Maria");
     expect(aceita).toContain("Vestido verde");

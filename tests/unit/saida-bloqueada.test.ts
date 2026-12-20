@@ -114,6 +114,8 @@ describe("CERCA: todo caminho de saída passa pela guarda", () => {
     const GESTAO_DA_SESSAO = new Set([
       "createSession", "startExistingSession", "convergirConfigDaSessao", "definirRecebimentoDeGrupos",
       "stopSession", "logoutSession", "deleteSession", "startSession",
+      // #5660 (v1.150): reinício da sessão travada; gestão da sessão, não envio.
+      "restartSession",
     ]);
     const blocos = src.split(/\n  async /).slice(1);
     const semGuarda: string[] = [];

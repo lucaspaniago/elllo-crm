@@ -331,7 +331,6 @@ import {
 import { criarEfeitoDasEscrituras } from '@/lib/ai/runtime/efeito-das-escritas';
 import { lerAgendaDaRevisao, type EvidenciaDeAgendamento } from '@/lib/ai/runtime/recibos-de-agendamento';
 import { ferramentasDeRegistroDoAgente } from '../guardrails/registro-sem-efeito';
-import { horariosCitados } from '../guardrails/horario-da-agenda';
 import { isStatusSendable } from '../../channels/meta/template-binding';
 import { capabilitiesOf } from '@/lib/channels/capabilities';
 import { renderTemplateBody } from '@/lib/channels/meta/render-template';
@@ -4202,9 +4201,7 @@ async function executarTurnoDoAgente(
       tituloDoPedidoDeParar: TITULO_DO_HANDOFF_POR_SUSPEITA_DE_OPT_OUT,
       avisoDaEscalacao,
     };
-    // fork elllo (helo-numero): na organização em PASSAGEM_VIRA_CASO_ORGS o pedido de pessoa
-    // não passa a conversa aqui; o modelo abre o caso e segue (`passagem-vira-caso.ts`).
-    if (!passagemViraCaso(tenantId) && (await passarQuemPediuPessoa(turnoNoPortao, pedidos))) return;
+    if (await passarQuemPediuPessoa(turnoNoPortao, pedidos)) return;
     if (await passarQuemPediuParaParar(turnoNoPortao, pedidos)) return;
     if (foraDoPublico(turnoNoPortao, routed)) return;
     if (await foraDoFiltroDePalavraChave(turnoNoPortao, { inboundsPendentes, mensagemDoJob })) return;
@@ -4779,31 +4776,19 @@ async function executarTurnoDoAgente(
   // O que o turno sabe da agenda (recorte 6 do #636): o embrulho das tools MCP, mais abaixo,
   // avisa quando uma ferramenta começa e quando volta; o envio pergunta NA HORA. A leitura dos
   // compromissos do contato parte aqui.
+  // Fork elllo (voz2): a voz da Helô (forma das travas) e a decisão do dono na volta do caso.
+  // Os dois entram na agenda do turno (`estado/agenda-do-turno.ts`), que os devolve na foto.
+  const vozDaHelo = sondarEMissaoLigado(tenantId);
+  const decisaoDoDono = vozDaHelo && input.decisaoDoDono ? input.decisaoDoDono : undefined;
   const agendaDoTurno = criarAgendaDoTurno({
     pool,
     tenantId,
     leadId,
     ativo: agentConfig !== null && temFerramentaDeAgenda(agentConfig.toolIds),
     log: runLog,
+    ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
+    ...(vozDaHelo ? { saidaNaVozDaHelo: true } : {}),
   });
-  // Fork elllo (voz2): a voz da Helô (forma das travas) e a decisão do dono na volta do caso.
-  // Por cima da foto do autor (`agendaDoTurno.paraOEnvio()`): os horários que a decisão do
-  // dono cita contam como do contato, e a saída na voz da Helô vai marcada para a trava.
-  const vozDaHelo = sondarEMissaoLigado(tenantId);
-  const decisaoDoDono = vozDaHelo && input.decisaoDoDono ? input.decisaoDoDono : undefined;
-  const horariosDaAgenda = (): NonNullable<GateContext['horariosDaAgenda']> => {
-    const foto = agendaDoTurno.paraOEnvio();
-    return {
-      ...foto,
-      doContato: [
-        ...foto.doContato,
-        ...(decisaoDoDono === undefined
-          ? []
-          : horariosCitados(decisaoDoDono, new Date(), foto.fuso).map((c) => new Date(c.instante).toISOString())),
-      ],
-      ...(vozDaHelo ? { saidaNaVozDaHelo: true } : {}),
-    };
-  };
   // ── O PREDICADO ÚNICO DO EFEITO (#3333) ────────────────────────────────────────────────
   //
   // Uma instância por turno. A ponte das tools MCP (`buildMcpTurnTools` → `pickToolsFromMcp`
@@ -4856,7 +4841,7 @@ async function executarTurnoDoAgente(
       ferramentas: agentConfig === null ? [] : ferramentasDeAgendaDoAgente(agentConfig.toolIds),
       toolCalledThisTurn: agendaDoTurno.foiChamada(),
     },
-    horariosDaAgenda: (await agendaDoTurno.compromissosLidos, horariosDaAgenda()),
+    horariosDaAgenda: (await agendaDoTurno.compromissosLidos, agendaDoTurno.paraOEnvio()),
     // #3333 — o gate lê o predicado único do efeito no momento do envio (as tools do
     // modelo rodam em passos anteriores do MESMO loop, então o coletor já está certo).
     // `registroDoTurno()` devolve o MESMO `efeitosDoTurno` que a ponte alimenta.
@@ -6779,7 +6764,7 @@ async function executarTurnoDoAgente(
               snapshotDoCaso(effectiveContext.contact.name, effectiveContext.messages),
             );
             if (pausa.ok) {
-              openedCaseThisTurn = true;
+              estadoDoTurno.openedCaseThisTurn = true;
               runLog.info('passagem virou caso + pausa da conversa (pausa-com-caso)', { pausada: pausa.pausada });
               return { ok: true, status: 'caso_aberto_e_conversa_pausada', case_id: pausa.caseId, message: MENSAGEM_DA_PAUSA_AO_MODELO };
             }
@@ -7562,7 +7547,7 @@ async function executarTurnoDoAgente(
                 ferramentas: previewContext.agenda?.ferramentas ?? [],
                 toolCalledThisTurn: agendaDoTurno.foiChamada(),
               },
-              horariosDaAgenda: horariosDaAgenda(),
+              horariosDaAgenda: agendaDoTurno.paraOEnvio(),
               ...(vozDaHelo ? { vozDaHelo: true } : {}),
               ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
               // Síncrono: sem a leitura das enviadas fora da janela — o Testar pode mostrar
@@ -9173,9 +9158,10 @@ export function createInboundTurnHandler(deps: InboundTurnDeps) {
         currentInboundSender,
         formatoDoHistorico,
         passagemBlock,
+        // Fork elllo: a citação do cliente (na chamada abaixo ela vai DEPOIS da estadia).
+        citacaoBlock,
         inboundsVistasDepois,
         estadiaBlock,
-        citacaoBlock,
       }) =>
         buildOpeningMessage(
           previous,
