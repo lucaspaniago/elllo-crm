@@ -107,8 +107,9 @@ describe('o turno inbound repassa o bloco ao buildOpening', () => {
     expect(fonte).toMatch(/origemBlock,\n\s+passagemBlock,\n\s+formatoDoHistorico/);
     // A estadia da hotelaria (T8) entrou DEPOIS de `inboundsVistasDepois`, por
     // último: a ordem dos que já existiam não mudou.
+    // Fork elllo: a citação do cliente (`citacaoBlock`) vem depois do parâmetro do autor (estadia).
     expect(fonte).toMatch(
-      /origemBlock,\n\s+formatoDoHistorico,\n\s+passagemBlock,\n\s+inboundsVistasDepois,\n\s+estadiaBlock,\n\s+\)/,
+      /origemBlock,\n\s+formatoDoHistorico,\n\s+passagemBlock,\n\s+inboundsVistasDepois,\n\s+estadiaBlock,\n\s+(citacaoBlock,\n\s+)?\)/,
     );
   });
 });

@@ -226,6 +226,17 @@ export const CONFERENCIAS_DE_SAIDA: readonly ConferenciaDeSaida[] = [
      camada: null,
   },
   {
+    // Fork elllo (9005): o dossiê do contato.
+    nome: "nota_do_lucas",
+    rotulo: "Não contar ao contato o que a equipe anotou só para a IA",
+    oQueProtege:
+      "Barra a mensagem que repete um trecho de uma nota que a equipe escreveu sobre o contato e não liberou para usar com ele.",
+    escolha: null,
+    porQueNaoSeDesliga:
+      "É o que a equipe contou em confiança. Liberar uma nota é escolha nota a nota, na ficha do contato. Regra fixa, sem custo.",
+    camada: null,
+  },
+  {
     nome: "clinical_claim",
     rotulo: "Não fazer afirmação clínica",
     oQueProtege:
@@ -351,6 +362,8 @@ export const NUNCA_FAZ: Readonly<Record<string, string>> = {
   factual_claim: "Afirmar fato que o material consultado não tem",
   case_promise: "Prometer atendimento humano sem abrir chamado",
   internal_vocabulary: "Falar a nossa língua com o seu cliente",
+  // Fork elllo (9005): a cerca do dossiê do contato, na mesma ordem da cadeia.
+  nota_do_lucas: "Contar ao contato o que a equipe anotou só para a IA",
   clinical_claim: "Fazer afirmação clínica",
   commercial_restriction: "Negociar valores no lugar da equipe",
   agenda_stall: "Prometer checar a agenda sem checar de verdade",

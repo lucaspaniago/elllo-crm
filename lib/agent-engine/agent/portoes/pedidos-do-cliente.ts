@@ -18,6 +18,7 @@
  * estas: lá o contexto pode não ter sido lido, e o resumo é montado antes do aviso.
  */
 import { montarBriefingDaPassagem, type EntradaDoBriefing } from '@/lib/escalacao/briefing-da-passagem';
+import { passagemViraCaso } from '@/lib/escalacao/passagem-vira-caso';
 
 import { matchesHandoffKeyword } from '../agent-config';
 import {
@@ -84,6 +85,9 @@ export async function passarQuemPediuPessoa(
   { inboundsPendentes, historico, checkpoint, idioma, avisoDaEscalacao }: PedidosDoCliente,
 ): Promise<boolean> {
   if (
+    // fork elllo (helo-numero): na organização em PASSAGEM_VIRA_CASO_ORGS o pedido de pessoa
+    // não passa a conversa aqui; o modelo abre o caso e segue (`passagem-vira-caso.ts`).
+    !passagemViraCaso(tenantId) &&
     inboundsPendentes.some(
       (texto) =>
         (detectHumanHandoffRequest(texto) ||

@@ -35,6 +35,7 @@ import {
 } from "@/lib/escalacao/aviso-ao-suporte";
 import type { EventRow } from "@/lib/event-log/dispatcher";
 import { ingestaoLeCitacaoDoAviso } from "@/lib/channels/capabilities";
+import { montarAvisoDeCaso } from "@/lib/escalacao/texto-do-aviso";
 
 const AGORA = new Date("2026-09-18T02:30:00.000Z"); // 23h30 em São Paulo: fora da janela
 const ORG = "11111111-1111-4111-8111-111111111111";
@@ -200,6 +201,28 @@ function monta(over: Partial<Estado> = {}, deps: Partial<AvisoDeps> = {}) {
 afterEach(() => {
   vi.restoreAllMocks();
 });
+
+// Fork elllo: com a resposta por WhatsApp ligada, o aviso sai em PARTES, uma por rodada
+// do dreno (`montarPartesDoAvisoDeCaso`). Roda as rodadas até o fim e devolve a última.
+// O banco falso deste arquivo não guarda o que `atualizaEntrega` grava; aqui ele passa a
+// guardar (como o banco de verdade), para a rodada seguinte ver `partes_enviadas`.
+async function ateOFim(deps: Parameters<typeof aplicaAvisoDeCaso>[0], ev: Parameters<typeof aplicaAvisoDeCaso>[1]) {
+  let entrega: Record<string, unknown> | null = null;
+  const reivindica = deps.db.reivindicaEntrega.bind(deps.db);
+  const atualiza = deps.db.atualizaEntrega.bind(deps.db);
+  deps.db.reivindicaEntrega = async (x) => {
+    const r = await reivindica(x);
+    entrega ??= (r.entrega as unknown as Record<string, unknown>) ?? null;
+    return { ...r, entrega: entrega as never };
+  };
+  deps.db.atualizaEntrega = async (org, id, patch) => {
+    await atualiza(org, id, patch);
+    if (entrega) entrega = { ...entrega, ...(patch as Record<string, unknown>) };
+  };
+  let r = await aplicaAvisoDeCaso(deps, ev);
+  for (let i = 0; r.status === "retry" && i < 12; i++) r = await aplicaAvisoDeCaso(deps, ev);
+  return r;
+}
 
 describe("aviso ao suporte — nenhum desfecho é `error`", () => {
   it("evento de outro tipo sai `skipped`", async () => {
@@ -445,6 +468,21 @@ describe("aviso ao suporte — o que impede o envio", () => {
       // Quatro argumentos, como sempre: o texto livre não recebe opção nenhuma.
       expect(opcoes).toEqual([0]);
     });
+
+    it("fork elllo: com a resposta por WhatsApp ligada, o modelo leva o aviso INTEIRO numa mensagem", async () => {
+      // Em texto livre o aviso sairia em partes; pelo modelo aprovado sai como
+      // no upstream — uma mensagem só, com o comando dentro (desde o #5377, com o
+      // código curto do caso, como o autor escreve).
+      const montado = comModelo(MODELO);
+      montado.deps.db.carregaConfig = async () => ({ ...CFG, resposta_whatsapp_habilitada: true });
+      const r = await aplicaAvisoDeCaso(montado.deps, evento());
+      expect(r.status).toBe("ok");
+      expect(montado.estado.enviados).toHaveLength(1);
+      expect(montado.estado.enviados[0]!.body).toContain("Caso: #2222");
+      expect(montado.estado.enviados[0]!.body).toContain("envie RESPONDER #2222");
+      expect(montado.opcoes).toEqual([{ modelo: MODELO }]);
+      expect(montado.estado.patches.at(-1)).toMatchObject({ status: "enviado", external_id: "modelo.ABC" });
+    });
   });
 
   it("canal PAUSADO pelo operador não envia: falha com o código próprio e avisa na Central (#2318)", async () => {
@@ -652,29 +690,66 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
 
   it("aviso para o número da empresa continua ensinando o comando, sem id (#5377)", async () => {
     const { deps, estado } = comResposta("fixo");
-    const r = await aplicaAvisoDeCaso(deps, evento());
+    // Fork elllo: com a resposta por WhatsApp ligada o aviso sai em partes, uma
+    // por rodada do dreno (`envio-em-partes.ts`), e o comando vem numa delas.
+    // O dublê não grava o progresso na linha; aqui ele grava, para as rodadas
+    // seguirem da parte certa.
+    let linha: Record<string, unknown> | null = null;
+    const reivindica = deps.db.reivindicaEntrega.bind(deps.db);
+    deps.db.reivindicaEntrega = async (entrada) => {
+      const res = await reivindica(entrada);
+      linha = res.entrega as unknown as Record<string, unknown>;
+      return res;
+    };
+    const atualiza = deps.db.atualizaEntrega.bind(deps.db);
+    deps.db.atualizaEntrega = async (org, id, patch) => {
+      await atualiza(org, id, patch);
+      if (linha) Object.assign(linha, patch);
+    };
+    let r = await aplicaAvisoDeCaso(deps, evento());
+    for (let i = 0; i < 10 && r.status === "retry"; i++) r = await aplicaAvisoDeCaso(deps, evento());
     expect(r.status).toBe("ok");
-    expect(estado.enviados[0]?.to).toBe("5531998966398@c.us");
-    expect(estado.enviados[0]?.body).toContain(
-      "Sem citação, envie RESPONDER #2222 e a orientação, ou PERGUNTAR #2222 e a pergunta ao cliente.",
-    );
-    // O caso é nomeado pelo código curto; o UUID fica fora do corpo porque o
-    // comando digitado não o carrega mais — a resolução é pela entrega do aviso.
-    expect(estado.enviados[0]?.body).toContain("Caso: #2222");
-    // A LINHA DO COMANDO é a que importa: o UUID ainda vive no link
-    // (`?caso=`), o que não pode voltar é o id dentro do comando digitado.
-    const instrucao = estado.enviados[0]?.body.split("\n").find((l) => l.includes("envie RESPONDER")) ?? "";
-    expect(instrucao.length).toBeGreaterThan(0);
-    expect(instrucao).not.toContain(CASO);
+    expect(estado.enviados.length).toBeGreaterThan(1);
+    for (const m of estado.enviados) expect(m.to).toBe("5531998966398@c.us");
+    const juntas = estado.enviados.map((m) => m.body).join("\n");
+    // Fork elllo: nas partes o comando segue num balão próprio com o id completo
+    // (o leitor do autor continua aceitando `RESPONDER <uuid>`); o corpo ganha a
+    // linha do código curto do autor (#5377), igual ao aviso inteiro.
+    expect(juntas).toContain("Caso: #2222");
+    expect(juntas).toContain(`RESPONDER ${CASO}`);
   });
 
   it("só ensina a citar o aviso quando a ingestão da conexão lê a citação (#5257)", async () => {
     const linha = "Responda citando esta mensagem, só com a orientação.";
-    for (const [leCitacao, ensina] of [[true, true], [false, false], [undefined, false]] as const) {
+    // Fork elllo: com a resposta por WhatsApp ligada o aviso sai em PARTES, e as
+    // partes ficam como antes do #5257 — sem a frase de citar, com ou sem
+    // `leCitacao` (a citação da 1ª parte continua aceita pela ingestão; mostrar a
+    // frase nas partes é decisão do dono). A frase do autor vale no aviso INTEIRO
+    // (`montarAvisoDeCaso`), conferida logo abaixo.
+    for (const leCitacao of [true, false, undefined] as const) {
       const { deps, estado } = comResposta("fixo");
       estado.canal = { ...estado.canal, leCitacao };
-      await aplicaAvisoDeCaso(deps, evento());
-      expect(estado.enviados[0]?.body.includes(linha), `leCitacao=${String(leCitacao)}`).toBe(ensina);
+      const r = await ateOFim(deps, evento());
+      expect(r.status).toBe("ok");
+      expect(estado.enviados.length, `leCitacao=${String(leCitacao)}`).toBeGreaterThan(1);
+      expect(estado.enviados.some((m) => m.body.includes(linha)), `leCitacao=${String(leCitacao)}`).toBe(false);
+    }
+    const base: Parameters<typeof montarAvisoDeCaso>[0] = {
+      marca: "Marca",
+      idioma: "pt-BR",
+      kind: "approval",
+      source: "agent",
+      title: "Assunto",
+      summary: null,
+      blocker: null,
+      caseId: CASO,
+      nomeDoCliente: null,
+      link: "https://exemplo/caso",
+      respostaWhatsappHabilitada: true,
+    };
+    for (const [citacaoHabilitada, ensina] of [[true, true], [false, false], [undefined, false]] as const) {
+      expect(montarAvisoDeCaso({ ...base, citacaoHabilitada }).includes(linha),
+        `citacaoHabilitada=${String(citacaoHabilitada)}`).toBe(ensina);
     }
     // A régua da conexão: hoje só a ingestão por QR repassa a citação.
     expect(ingestaoLeCitacaoDoAviso("waha")).toBe(true);
@@ -724,7 +799,7 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
       expect(estado.enviados[0]?.body).toContain("Responder aqui não chega ao cliente");
     });
 
-    it("sem responsável com número, recua ao número da empresa e ensina o comando sem id (#5377)", async () => {
+    it("sem responsável com número, recua ao número da empresa e ensina o comando (fork: em partes, com o id)", async () => {
       const { deps, estado, reivindicadas } = comRetorno("responsavel");
       deps.db.carregaMundoDoAviso = async () => ({
         conversa: { assigned_to_user_id: null, assignee_kind: null },
@@ -732,39 +807,31 @@ describe("aviso ao suporte — RESPONDER/PERGUNTAR só para o número da empresa
         contato: null,
         whatsapps: new Map(),
       });
-      expect((await aplicaAvisoDeCaso(deps, retorno())).status).toBe("ok");
+      expect((await ateOFim(deps, retorno())).status).toBe("ok");
       expect(estado.enviados[0]?.to).toBe("5531998966398@c.us");
-      // #5377: o corpo não carrega mais o UUID. O caso continua respondível —
-      // quem responde é o destinatário e o caso é o do último aviso entregue a
-      // ele, então a IDENTIFICAÇÃO mudou de lugar: está na entrega, não no texto.
-      expect(estado.enviados[0]?.body).toContain(
-        "Sem citação, envie RESPONDER #2222 e a orientação, ou PERGUNTAR #2222 e a pergunta ao cliente.",
-      );
-      expect(estado.enviados[0]?.body).toContain("Caso: #2222");
-      // A LINHA DO COMANDO é a que importa: o UUID ainda vive no link
-      // (`?caso=`), o que não pode voltar é o id dentro do comando digitado.
-      const instrucao = estado.enviados[0]?.body.split("\n").find((l) => l.includes("envie RESPONDER")) ?? "";
-      expect(instrucao.length).toBeGreaterThan(0);
-      expect(instrucao).not.toContain(CASO);
+      // Fork elllo: em partes, o comando segue com o id completo e o ciclo
+      // (`RESPONDER <id> ATUALIZACAO <evento>`, que o leitor do autor ainda aceita);
+      // o corpo ganha a linha do código curto (#5377), como o aviso inteiro.
+      const juntas = estado.enviados.map((e) => e.body).join("\n");
+      expect(juntas).toContain("Caso: #2222");
+      expect(juntas).toContain(`RESPONDER ${CASO} ATUALIZACAO ${RESPOSTA}`);
       // A entrega nasce com o id do evento do ciclo: é dela que
       // `comandoPeloCodigoDoAviso` lê o `update_event_id` que a RPC exige.
-      expect(reivindicadas).toMatchObject([{ caseEventId: RESPOSTA }]);
+      // Em partes cada rodada do dreno reivindica a MESMA entrega; todas com o id da resposta.
+      expect(reivindicadas.length).toBeGreaterThan(0);
+      for (const r of reivindicadas) expect(r).toMatchObject({ caseEventId: RESPOSTA });
     });
 
-    it("no modo fixo vai ao número da empresa com o comando sem id (#5377)", async () => {
+    it("no modo fixo vai ao número da empresa com o comando preso à resposta", async () => {
       const { deps, estado, reivindicadas } = comRetorno("fixo");
-      expect((await aplicaAvisoDeCaso(deps, retorno())).status).toBe("ok");
+      expect((await ateOFim(deps, retorno())).status).toBe("ok");
       expect(estado.enviados[0]?.to).toBe("5531998966398@c.us");
-      expect(estado.enviados[0]?.body).toContain(
-        "Sem citação, envie RESPONDER #2222 e a orientação, ou PERGUNTAR #2222 e a pergunta ao cliente.",
-      );
-      expect(estado.enviados[0]?.body).toContain("Caso: #2222");
-      // A LINHA DO COMANDO é a que importa: o UUID ainda vive no link
-      // (`?caso=`), o que não pode voltar é o id dentro do comando digitado.
-      const instrucao = estado.enviados[0]?.body.split("\n").find((l) => l.includes("envie RESPONDER")) ?? "";
-      expect(instrucao.length).toBeGreaterThan(0);
-      expect(instrucao).not.toContain(CASO);
-      expect(reivindicadas).toMatchObject([{ caseEventId: RESPOSTA }]);
+      const juntas = estado.enviados.map((e) => e.body).join("\n");
+      expect(juntas).toContain("Caso: #2222");
+      expect(juntas).toContain(`PERGUNTAR ${CASO} ATUALIZACAO ${RESPOSTA}`);
+      // Em partes cada rodada do dreno reivindica a MESMA entrega; todas com o id da resposta.
+      expect(reivindicadas.length).toBeGreaterThan(0);
+      for (const r of reivindicadas) expect(r).toMatchObject({ caseEventId: RESPOSTA });
     });
 
     it("destino trocado durante o preparo cancela a entrega antes da rede", async () => {

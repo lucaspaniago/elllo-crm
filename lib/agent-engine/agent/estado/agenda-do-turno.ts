@@ -15,7 +15,7 @@
  */
 import type pg from 'pg';
 
-import { colherDaFerramenta, type HorariosDaAgenda } from '../../guardrails/horario-da-agenda';
+import { colherDaFerramenta, horariosCitados, type HorariosDaAgenda } from '../../guardrails/horario-da-agenda';
 import type { Logger } from '../../obs/logger';
 
 export interface AgendaDoTurno {
@@ -49,6 +49,13 @@ export function criarAgendaDoTurno(args: {
   /** O agente tem ferramenta de agenda. Falso = a trava de horário não cobra nada. */
   ativo: boolean;
   log: Logger;
+  /**
+   * Fork elllo (voz2): a decisão do dono na volta do caso. Os horários que ela cita contam
+   * como do contato (o dono autorizou repetir). Ausente = o turno de sempre.
+   */
+  decisaoDoDono?: string;
+  /** Fork elllo (voz2): a saída vai na voz da Helô (forma das travas). */
+  saidaNaVozDaHelo?: boolean;
 }): AgendaDoTurno {
   const livres = new Set<string>();
   const marcados = new Set<string>();
@@ -98,9 +105,19 @@ export function criarAgendaDoTurno(args: {
       ativo: args.ativo,
       fuso: fuso ?? 'America/Sao_Paulo',
       livres: [...livres],
-      doContato: [...doContato, ...marcados],
+      doContato: [
+        ...doContato,
+        ...marcados,
+        // Fork elllo (voz2): os horários da decisão do dono, lidos no instante do envio.
+        ...(args.decisaoDoDono === undefined
+          ? []
+          : horariosCitados(args.decisaoDoDono, new Date(), fuso ?? 'America/Sao_Paulo').map((c) =>
+              new Date(c.instante).toISOString(),
+            )),
+      ],
       marcouNesteTurno: marcou,
       vetosAnteriores: vetos,
+      ...(args.saidaNaVozDaHelo ? { saidaNaVozDaHelo: true } : {}),
     }),
     contarVeto: (codigo) => {
       if (codigo === 'horario_sem_fonte' || codigo === 'agenda_confirmou_sem_marcar') vetos += 1;
