@@ -1114,11 +1114,11 @@ export async function applyRequestHumanHandoff(
 ): Promise<RequestHumanHandoffResult> {
   const forbidden = findForbiddenKey(rawInput);
   if (forbidden !== null) {
-    return { ok: false, error: { code: 'invalid_payload', message: `campos não reconhecidos: ${forbidden}. ${PAYLOAD_TEACHING}` } };
+    return { ok: false, error: { code: 'invalid_payload', message: `campos não reconhecidos: ${forbidden}. A conversa NÃO foi passada. ${PAYLOAD_TEACHING}` } };
   }
   const parsed = requestHumanHandoffInputSchema.safeParse(rawInput);
   if (!parsed.success) {
-    return { ok: false, error: { code: 'invalid_payload', message: `payload inválido em request_human_handoff (${zodIssuesSummary(parsed.error)}). ${PAYLOAD_TEACHING}` } };
+    return { ok: false, error: { code: 'invalid_payload', message: `payload inválido em request_human_handoff (${zodIssuesSummary(parsed.error)}). A conversa NÃO foi passada: corrija e chame de novo. ${PAYLOAD_TEACHING}` } };
   }
 
   // O que o MODELO declarou é dado NÃO CONFIÁVEL, e a montagem sabe disso: ela

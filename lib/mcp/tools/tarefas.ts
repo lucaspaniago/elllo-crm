@@ -21,7 +21,9 @@ import {
 } from "@/lib/tarefas/tipos";
 import type { McpToolDefinition } from "../types";
 
-const VINCULO_INEXISTENTE = "O negócio, o contato ou a demanda vinculada não existe.";
+const VINCULO_INEXISTENTE =
+  "O negócio, o contato ou a demanda vinculada não existe. Nada foi gravado: use em lead_id, contact_id ou demanda_id " +
+  "um id que veio de uma consulta, ou deixe o vínculo de fora.";
 
 /**
  * `ctx.supabase` é service role, e a chave estrangeira não passa pela RLS: sem

@@ -31,6 +31,7 @@ import { TIPOS_DE_CASO, type TipoDeCaso } from "@/lib/ai/case-copy";
  * (CaseIds não carrega o contact_id: nada aqui o lê).
  */
 import { z } from 'zod';
+import { camposRecusados } from '@/lib/ai/recusa-que-ensina';
 import type pg from 'pg';
 
 import type { Queryable } from '../queue/queue';
@@ -99,6 +100,14 @@ export const provideCaseUpdateInputSchema = z.strictObject({
   info: z.string().min(1).max(4_000),
 });
 export type ProvideCaseUpdateInput = z.infer<typeof provideCaseUpdateInputSchema>;
+
+/** Fork elllo (recusa1): a recusa de campo das duas ferramentas de caso, com o que cada campo aceita. */
+export const recusaDosCamposDoCaso = (e: z.ZodError): string =>
+  `campos do caso inválidos (${camposRecusados(e)}). Nenhum caso foi aberto e ninguém foi avisado: corrija e ` +
+  'chame de novo. Obrigatórios: title, summary e blocker (texto).';
+export const recusaDosCamposDaAtualizacao = (e: z.ZodError): string =>
+  `campos inválidos (${camposRecusados(e)}). Nada foi registrado no caso: corrija e chame de novo com case_id (o id ` +
+  'do caso aberto) e info (texto).';
 
 const OPEN_STATUSES = ['awaiting_human', 'awaiting_lead'] as const;
 
