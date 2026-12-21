@@ -296,6 +296,8 @@ import {
   provideCaseUpdate,
   openHumanCaseInputSchema,
   provideCaseUpdateInputSchema,
+  recusaDosCamposDaAtualizacao,
+  recusaDosCamposDoCaso,
 } from './human-cases';
 import { buildMcpTurnTools, idsDoCatalogoQueContamParaAProjecao } from '../edge/crm/mcp-tools';
 import { definicaoNaConexao } from '@/lib/channels/linha-do-espelho';
@@ -7373,7 +7375,7 @@ async function executarTurnoDoAgente(
             ok: false,
             error: {
               code: 'invalid_payload',
-              message: 'campos do caso inválidos — informe title, summary e blocker (texto).',
+              message: recusaDosCamposDoCaso(parsed.error),
             },
           };
         }
@@ -7424,7 +7426,7 @@ async function executarTurnoDoAgente(
         if (!parsed.success) {
           return {
             ok: false,
-            error: { code: 'invalid_payload', message: 'informe case_id e info (texto).' },
+            error: { code: 'invalid_payload', message: recusaDosCamposDaAtualizacao(parsed.error) },
           };
         }
         try {

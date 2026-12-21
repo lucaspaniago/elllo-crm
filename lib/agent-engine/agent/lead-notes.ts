@@ -81,7 +81,7 @@ const PAYLOAD_TEACHING =
 function teachInvalidPayload(issues: string): SaveLeadNoteResult {
   return {
     ok: false,
-    error: { code: 'invalid_payload', message: `payload inválido em save_lead_note (${issues}). ${PAYLOAD_TEACHING}` },
+    error: { code: 'invalid_payload', message: `payload inválido em save_lead_note (${issues}). Nada foi guardado. ${PAYLOAD_TEACHING}` },
   };
 }
 

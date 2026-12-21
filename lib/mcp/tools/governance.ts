@@ -213,10 +213,14 @@ export const crmManageTags: McpToolDefinition<typeof tagsInputShape> = {
   requiresRole: "agent",
   requiresScope: "mcp:write",
   handler: async (input, ctx) => {
-    const addTags = (input.add ?? []).map((t) => conversationTagSchema.parse(t));
-    const removeTags = new Set((input.remove ?? []).map((t) => conversationTagSchema.parse(t)));
+    // Fork elllo (recusa1): a mesma régua por etiqueta, com o nome do campo (add.0) no erro.
+    const lidas = z
+      .object({ add: z.array(conversationTagSchema), remove: z.array(conversationTagSchema) })
+      .parse({ add: input.add ?? [], remove: input.remove ?? [] });
+    const addTags = lidas.add;
+    const removeTags = new Set(lidas.remove);
     if (addTags.length === 0 && removeTags.size === 0) {
-      throw new Error("informe ao menos uma tag em add ou remove");
+      throw new Error("nenhuma etiqueta foi mudada: informe ao menos uma tag em add ou remove (lista de textos)");
     }
 
     const table = TAG_TARGET_TABLE[input.target_kind];
@@ -230,7 +234,12 @@ export const crmManageTags: McpToolDefinition<typeof tagsInputShape> = {
       .eq("organization_id", ctx.organizationId)
       .maybeSingle();
     if (fetchErr) throw new Error(fetchErr.message);
-    if (!data) throw new Error("target_not_found");
+    if (!data) {
+      throw new Error(
+        "target_not_found: nenhuma etiqueta foi mudada, porque target_id não é de um registro do tipo dito em " +
+          "target_kind. Use o id que veio de uma consulta: conversa com conversation, pessoa com contact, negócio com lead.",
+      );
+    }
     const row = data as unknown as { tags: string[] | null; contact_id?: string | null };
 
     // O que já está gravado pode vir em caixa mista (dado anterior à #1224):
@@ -239,7 +248,7 @@ export const crmManageTags: McpToolDefinition<typeof tagsInputShape> = {
     const current = normalizarTags(row.tags ?? []);
     const merged = [...current, ...addTags].filter((t) => !removeTags.has(t));
     // Dedup + teto de 20 (rejeita se estourar) — mesma validação da G3-05.
-    const nextTags = conversationTagsSchema.parse(merged);
+    const { tags: nextTags } = z.object({ tags: conversationTagsSchema }).parse({ tags: merged });
 
     // Só as tags que o alvo NÃO tinha: pôr de novo a que já estava não é "ganhar".
     const addedTags = nextTags.filter((t) => !current.includes(t));

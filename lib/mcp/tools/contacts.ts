@@ -384,7 +384,8 @@ export const crmProposeContactField: McpToolDefinition<typeof propostaShape> = {
         contato_anonimizado:
           "esse contato exerceu o direito de exclusão de dados; não é possível registrar informações dele.",
         valor_invalido:
-          "o valor não tem forma de email/telefone/nome/data de nascimento válidos — confirme com a pessoa.",
+          "nada foi registrado: o valor não serve para esse campo. E-mail completo (nome@dominio), telefone com DDD, " +
+          "nome da pessoa ou data de nascimento AAAA-MM-DD — confirme com a pessoa e mande de novo no campo certo.",
         valor_igual_ao_atual: "essa informação já está no cadastro; não há o que confirmar.",
         ja_existe_proposta:
           "já existe uma proposta desse mesmo campo aguardando decisão de uma pessoa — não crie outra.",

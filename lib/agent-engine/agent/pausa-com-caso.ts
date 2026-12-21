@@ -236,13 +236,13 @@ export async function abrirCasoEPausar(
 ): Promise<DesfechoDaPausaComCaso> {
   const proibida = findForbiddenKey(rawInput);
   if (proibida !== null) {
-    return { ok: false, error: { code: 'invalid_payload', message: `campos não reconhecidos: ${proibida}. ${ENSINO}` } };
+    return { ok: false, error: { code: 'invalid_payload', message: `campos não reconhecidos: ${proibida}. Nenhum caso foi aberto. ${ENSINO}` } };
   }
   const parsed = requestHumanHandoffInputSchema.safeParse(rawInput);
   if (!parsed.success) {
     return {
       ok: false,
-      error: { code: 'invalid_payload', message: `payload inválido (${zodIssuesSummary(parsed.error)}). ${ENSINO}` },
+      error: { code: 'invalid_payload', message: `payload inválido (${zodIssuesSummary(parsed.error)}). Nenhum caso foi aberto: corrija e chame de novo. ${ENSINO}` },
     };
   }
 

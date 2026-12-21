@@ -18,6 +18,8 @@
  */
 import { z } from 'zod';
 
+import { camposRecusados } from '@/lib/ai/recusa-que-ensina';
+
 import type { Queryable } from '../queue/queue';
 
 export const LEAD_STAGES = [
@@ -174,20 +176,14 @@ function teachInvalidPayload(issues: string): LeadStateUpdateResult {
     ok: false,
     error: {
       code: 'invalid_payload',
-      message: `payload inválido em update_lead_state (${issues}). ${PAYLOAD_TEACHING}`,
+      message: `payload inválido em update_lead_state (${issues}). Nada foi gravado. ${PAYLOAD_TEACHING}`,
     },
   };
 }
 
 export function zodIssuesSummary(error: z.ZodError): string {
-  // Só NOMES de campos/códigos na mensagem — nunca valores (podem carregar PII).
-  return error.issues
-    .map((i) =>
-      i.code === 'unrecognized_keys'
-        ? `campos não reconhecidos: ${i.keys.join(', ')}`
-        : `${i.path.join('.') || '(raiz)'}: ${i.code}`,
-    )
-    .join('; ');
+  // Nunca valores (podem carregar PII). Fork elllo (recusa1): além do campo, o que ele aceita.
+  return camposRecusados(error);
 }
 
 // Zod v4 DROPA chaves __proto__ silenciosamente (hardening próprio) em vez de

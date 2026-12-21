@@ -45,6 +45,7 @@ import type { McpContext, McpToolDefinition } from "../types";
 import { ApiError } from "@/lib/api/types";
 import { filtrarCamposLegiveisPelaIa } from "@/lib/leads/campos-do-funil";
 import { settingsDoFunil } from "@/lib/leads/campos-exigidos";
+import { motivosDoFunil, opcoesDeMotivoDePerda } from "@/lib/leads/motivos-de-perda-do-funil";
 
 /**
  * A recusa ÚNICA das leituras de negócio durante um turno: negócio de outro
@@ -729,6 +730,35 @@ const moveInputShape = {
   lost_reason: z.string().max(500).optional(),
 };
 
+/**
+ * Fork elllo (recusa1): a recusa do movimento, escrita para o MODELO. O handler é o mesmo da tela, e
+ * a frase dele manda a pessoa a um menu ("Marcar como perdido") ou diz só que o motivo não está na
+ * lista. Aqui entram os motivos aceitos no funil e de onde vêm os ids. Status e código não mudam.
+ */
+async function recusaDoMovimentoQueEnsina(ctx: McpContext, leadId: string, e: unknown): Promise<unknown> {
+  if (!(e instanceof ApiError)) return e;
+  let texto: string | null = null;
+  if (e.code === "lost_reason_required" || e.code === "lost_reason_invalid") {
+    const { data } = await ctx.supabase
+      .from("crm_leads")
+      .select("pipeline_id")
+      .eq("id", leadId)
+      .eq("organization_id", ctx.organizationId)
+      .maybeSingle();
+    const funil = (data as { pipeline_id?: string | null } | null)?.pipeline_id;
+    const settings = await settingsDoFunil(ctx.supabase, funil, ctx.organizationId);
+    const aceitos = opcoesDeMotivoDePerda(motivosDoFunil(settings)).map((o) => `"${o.valor}"`);
+    texto =
+      `O negócio NÃO foi movido: a etapa de perda exige lost_reason. Mande um destes, escrito igual: ` +
+      `${aceitos.join(", ")}. Escolha o que combina com o que a pessoa disse e chame de novo; os detalhes vão em reason.`;
+  } else if (e.status === 404) {
+    texto =
+      "O negócio NÃO foi movido: lead_id é o id do negócio (de crm_list_leads) e to_stage_id é o id de uma etapa do " +
+      "funil dele (de crm_list_stages). Consulte, copie os ids e chame de novo.";
+  }
+  return texto === null ? e : new ApiError(e.status, e.code, e.details, e.requestId, texto);
+}
+
 export const crmMoveLeadStage: McpToolDefinition<typeof moveInputShape> = {
   name: "crm_move_lead_stage",
   description:
@@ -761,7 +791,9 @@ export const crmMoveLeadStage: McpToolDefinition<typeof moveInputShape> = {
         won_reason: input.won_reason,
         lost_reason: input.lost_reason,
       },
-    );
+    ).catch(async (e: unknown) => {
+      throw await recusaDoMovimentoQueEnsina(ctx, input.lead_id, e);
+    });
     return { lead: await recortarUmParaOTurno(ctx, lead) };
   },
 };
