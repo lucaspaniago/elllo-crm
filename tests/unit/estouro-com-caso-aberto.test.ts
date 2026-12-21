@@ -29,13 +29,13 @@ describe("estouro1: falha terminal com caso já aberto avisa na Central", () => 
   });
 
   it("caso novo continua só com casos ligados e sem caso aberto", () => {
-    expect(bloco).toContain("if (agentConfig?.casesEnabled === true && !openedCaseThisTurn && !haCasoAberto) {");
+    expect(bloco).toContain("if (agentConfig?.casesEnabled === true && !estadoDoTurno.openedCaseThisTurn && !haCasoAberto) {");
   });
 
   it("o aviso na Central cobre casos desligados E caso já aberto", () => {
-    expect(bloco).toContain("} else if (agentConfig?.casesEnabled !== true || haCasoAberto) {");
-    expect(bloco).not.toContain("} else if (agentConfig?.casesEnabled !== true) {");
-    const j = bloco.indexOf("} else if (agentConfig?.casesEnabled !== true || haCasoAberto) {");
+    expect(bloco).toContain("if (agentConfig?.casesEnabled !== true || aberturaDoCasoLancou || haCasoAberto) {");
+    expect(bloco).not.toContain("if (agentConfig?.casesEnabled !== true || aberturaDoCasoLancou) {");
+    const j = bloco.indexOf("if (agentConfig?.casesEnabled !== true || aberturaDoCasoLancou || haCasoAberto) {");
     const ramo = bloco.slice(j);
     expect(ramo).toContain("insertInboxItem(");
     expect(ramo).toContain("severity: 'critical'");
