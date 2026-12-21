@@ -111,6 +111,23 @@ function espalhaPorDia(
  */
 const tiposShape = {};
 
+/**
+ * Fork elllo (recusa1): o `event_type_slug` que não existe volta com os que existem, sem repetir o que
+ * veio errado. É a mesma lista de `crm_list_event_types` (só os ativos); se a leitura falhar, a recusa
+ * manda consultar a lista.
+ */
+async function recusaDoTipo(ctx: McpContext, desfecho: string): Promise<string> {
+  const r = await listaTiposDeAtendimento(ctx.supabase, ctx.organizationId).catch(() => null);
+  const tipos = r?.ok ? r.tipos.slice(0, 20).map((t) => `${t.slug} (${t.nome})`) : [];
+  return (
+    `${desfecho}: não existe atendimento com esse event_type_slug. ` +
+    (tipos.length > 0
+      ? `Ele aceita só um destes, escrito igual: ${tipos.join(", ")}. `
+      : "Consulte crm_list_event_types e use um slug que voltar de lá. ") +
+    "Se não estiver claro qual, pergunte que tipo de atendimento a pessoa quer."
+  );
+}
+
 export const crmListEventTypes: McpToolDefinition<typeof tiposShape> = {
   name: "crm_list_event_types",
   description:
@@ -486,7 +503,10 @@ export const crmFindFreeSlots: McpToolDefinition<typeof horariosLivresShape> = {
         ...(consulta.provider ? { provider: consulta.provider, provider_context: consulta.provider_context } : {}),
         // A face do CLIENTE, nunca a do operador: `motivoParaOperador` nomeia
         // campo e pessoa, e o modelo repassa o que recebe (DECISÃO 20).
-        mensagem: consulta.motivoParaCliente,
+        mensagem:
+          consulta.codigo === "tipo_desconhecido"
+            ? await recusaDoTipo(ctx, "Nenhum horário foi consultado")
+            : consulta.motivoParaCliente,
       };
     }
 
@@ -909,7 +929,7 @@ export const crmBookAppointment: McpToolDefinition<typeof marcarShape> = {
         return {
           marcado: false,
           motivo: "tipo_desconhecido",
-          mensagem: `não existe atendimento chamado "${input.event_type_slug}". Pergunte que tipo de atendimento a pessoa quer.`,
+          mensagem: await recusaDoTipo(ctx, "NADA foi marcado"),
         };
       }
       if (input.guest_email !== undefined && !(await convidadoEhDaEquipe(ctx, input.guest_email))) {

@@ -221,7 +221,7 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
   "send_message": { tokens: 454, motivo: "Medição do merge (#4129 + Spec 25 R4): `material_id` e a descrição do anexo da empresa entram no envio nativo ANTES da `imagem_url`, cujo bloco já estava na main — 422 é o peso real dos dois, não a soma dos dois tetos; +32 do campo `citando` (#4880, ponto 2), MEDIDO pelo próprio teste: o modelo precisa do rótulo no esquema, e a descrição foi encurtada ao mínimo que ainda diz de onde ele vem e o que acontece sem ele" },
   "update_lead_state": { tokens: 240, motivo: BASE },
   "schedule_followup": { tokens: 200, motivo: BASE },
-  "save_lead_note": { tokens: 229, motivo: BASE },
+  "save_lead_note": { tokens: 427, motivo: "+198 do dossiê do contato (fork elllo, 9005): a categoria com o significado de cada uma e a regra de não guardar o que a pessoa contou de terceiros" },
   "get_lead_note": { tokens: 99, motivo: BASE },
   "search_knowledge": { tokens: 131, motivo: BASE },
   // #4133: nasceu com o modo `leitura_direta` (índice no contexto + leitura do
@@ -230,7 +230,7 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
   "ler_documento": { tokens: 142, motivo: "ferramenta nova do modo leitura_direta (#4133), medida na criação (2026-11-06)" },
   "request_human_handoff": { tokens: 510, motivo: BASE },
   "read_skill_reference": { tokens: 154, motivo: BASE },
-  "open_human_case": { tokens: 384, motivo: BASE },
+  "open_human_case": { tokens: 664, motivo: "+280 do aviso natural ao dono (fork elllo): o campo opcional aviso_ao_dono (texto com o emoji por tipo e a pergunta de decisão, a ação proposta e o compromisso que a Helô do Hermes põe na agenda)" },
   "provide_case_update": { tokens: 102, motivo: BASE },
   "send_template": { tokens: 227, motivo: BASE },
   "schedule_followup (com negócio)": { tokens: 314, motivo: BASE },
@@ -380,7 +380,17 @@ const TETO: Readonly<Record<string, { tokens: number; motivo: string }>> = {
 // Feegow (#4783): 55772 no catálogo combinado, medidos pelo teste após o merge da main 322bdb10f2.
 // +18 de `vencidos` em `crm_get_pipeline_forecast`. MEDIDO pelo próprio teste nesta árvore: 55790.
 // +18 de `incluir_fluxos` em `crm_list_stages` (#6436). MEDIDO pelo próprio teste nesta árvore: 55808.
-const TETO_TOTAL = 55808;
+// Fork elllo: +198 do `save_lead_note` com o dossiê do contato (9005) e +280 do
+// `aviso_ao_dono` em `open_human_case` (aviso natural): 47986 + 478 = 48464.
+// Rebase sobre a v1.133.0 (teto do autor 49408): 49408 + (48464 - 47986) = 49886.
+// Rebase sobre a v1.133.0 (teto do autor 49408): MEDIDO pelo próprio teste no candidato
+// elllo-v1.133.0 (06/12/2026), não somado à mão: 49878.
+// Rebase sobre a v1.144.0 (teto do autor 49845): MEDIDO pelo próprio teste no candidato
+// elllo-v1.144.0 (13/12/2026), não somado à mão: 50323 = 49845 + 478 (as duas partes do fork,
+// +198 do dossiê e +280 do aviso natural; a sobreposição de −8 medida na v1.133 não existe mais).
+// Rebase sobre a v1.156.0 (teto do autor 55808): MEDIDO pelo próprio teste no candidato
+// elllo-v1.156.0 (20/12/2026), não somado à mão: 56286 = 55808 + 478 (as mesmas duas partes do fork).
+const TETO_TOTAL = 56286;
 
 const VARIANTE = "schedule_followup (com negócio)";
 

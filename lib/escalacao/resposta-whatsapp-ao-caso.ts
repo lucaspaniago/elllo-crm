@@ -10,11 +10,18 @@ import {
   registrarMensagemIgnorada,
   type ChatIdentidade,
 } from "./numero-interno-de-aviso";
+import { citacaoComOHermes } from "./passagem-vira-caso";
+import { avisoNaturalLigado } from "./texto-do-aviso";
 import { logger } from "@/lib/logger";
 import { traduzir } from "@/lib/i18n/dicionario";
-import { normalizarIdioma } from "@/lib/i18n/idiomas";
+import { normalizarIdioma, type Idioma } from "@/lib/i18n/idiomas";
 import { audit } from "@/lib/audit";
-import { fraseDaConfirmacao, lerContextoDoCaso } from "./confirmacao-do-comando";
+import {
+  fraseDaConfirmacao,
+  lerContextoDoCaso,
+  type ContextoDaConfirmacao,
+  type TipoDeConfirmacao,
+} from "./confirmacao-do-comando";
 import { codigoCurtoDoCaso } from "./codigo-curto-do-caso";
 
 const RESPOSTA = /^(RESPONDER|PERGUNTAR)\s+([0-9a-f-]{36})\s+([\s\S]+)$/i;
@@ -318,8 +325,10 @@ export async function consumirComResultado(
        // Com a resposta pelo WhatsApp desligada a citação não é comando: sem
        // esta guarda, o membro da equipe que também é cliente (#3900) teria a
        // mensagem que cita o aviso cortada em vez de seguir como de cliente.
+       // Fork elllo (C2): com a citação a cargo do Hermes, só o comando digitado vale aqui
+       // (com o id ou com o código do aviso, #5377); a resposta que cita o aviso fica com ele.
        (config.respostaWhatsappHabilitada && entrada.channelSessionId === config.sessaoId
-         ? ((await comandoPelaCitacao(admin, entrada)) ??
+         ? ((citacaoComOHermes(entrada.organizationId) ? null : await comandoPelaCitacao(admin, entrada)) ??
             (await comandoPeloCodigoDoAviso(admin, {
               organizationId: entrada.organizationId,
               channelSessionId: entrada.channelSessionId,
@@ -447,6 +456,47 @@ export async function consumirComResultado(
   return { consumed: true, result: resultado === "duplicate" ? "duplicate" : null };
 }
 
+/**
+ * O que o CRM responde ao dono depois que ele responde a um caso. Com o aviso em linguagem natural
+ * (`AVISO_DE_CASO_NATURAL_ORGS`, fork elllo), a frase é de uma pessoa só, na 1ª pessoa: sem "IA",
+ * "caso", comando ou id (Lucas, 11/12: "ok, vou continuar o atendimento").
+ */
+export const FRASES_DA_CONFIRMACAO_NATURAL: Readonly<Record<TipoDeConfirmacao, string>> = {
+  accepted: "Ok, vou continuar o atendimento.",
+  unavailable: "Não achei mais esse assunto em aberto. Acho que ele já foi resolvido.",
+  malformed: "Não entendi. Responda citando a minha mensagem e me diga o que eu faço.",
+};
+
+/**
+ * O corpo da confirmação (fork elllo, robo4 sobre a v1.144): nas organizações do aviso natural, a frase de
+ * uma pessoa só; nas outras, a frase do autor com cliente e assunto (#5767) e, no comando malformado, o
+ * formato com o código curto (#5377). Pura, para o teste dos dois lados.
+ */
+export function corpoDaConfirmacao(entrada: {
+  natural: boolean;
+  tipo: TipoDeConfirmacao;
+  pergunta?: boolean;
+  idioma: Idioma;
+  contexto?: ContextoDaConfirmacao | null;
+}): string {
+  if (entrada.natural) return FRASES_DA_CONFIRMACAO_NATURAL[entrada.tipo];
+  // O `malformed` fica FORA de `fraseDaConfirmacao`: a frase de lá ainda cita
+  // `<id>` na sintaxe, e desde o #5377 o comando escrito à mão leva o CÓDIGO
+  // do aviso, não o UUID.
+  if (entrada.tipo === "malformed") {
+    return traduzir(
+      "Formato: RESPONDER #0B1F e a orientação, ou PERGUNTAR #0B1F e a pergunta ao cliente.",
+      entrada.idioma,
+    );
+  }
+  return fraseDaConfirmacao({
+    tipo: entrada.tipo,
+    pergunta: entrada.pergunta ?? false,
+    idioma: entrada.idioma,
+    contexto: entrada.contexto ?? null,
+  });
+}
+
 async function enviarConfirmacao(
   admin: SupabaseClient,
   entrada: {
@@ -483,6 +533,7 @@ async function enviarConfirmacao(
     const pacing = await criarPacingDoCanal(admin);
     const decisao = await pacing.decide(entrada.organizationId, entrada.channelSessionId, agora);
     if (!decisao.liberado) return;
+    const natural = avisoNaturalLigado(entrada.organizationId);
     const { data: idiomaData } = await admin
       .from("organizations")
       .select("locale")
@@ -491,7 +542,8 @@ async function enviarConfirmacao(
     const idioma = normalizarIdioma((idiomaData as { locale?: string | null } | null)?.locale ?? null);
     // Contexto só depois do pacing liberar: a leitura é enfeite da confirmação,
     // e não se paga banco por mensagem que não vai sair.
-    const contexto = detalhe?.caseId
+    // Na frase natural não entra cliente nem assunto: nem se lê o caso.
+    const contexto = detalhe?.caseId && !natural
       ? await lerContextoDoCaso(admin, {
           organizationId: entrada.organizationId,
           caseId: detalhe.caseId,
@@ -499,20 +551,13 @@ async function enviarConfirmacao(
       : null;
     // `accepted` leva o contexto do caso (cliente e assunto) para a pessoa
     // reconhecer o que foi registrado; sem contexto legível, a frase genérica.
-    // O `malformed` fica FORA de `fraseDaConfirmacao`: a frase de lá ainda cita
-    // `<id>` na sintaxe, e desde o #5377 o comando escrito à mão leva o CÓDIGO
-    // do aviso, não o UUID.
-    const body = tipo === "malformed"
-      ? traduzir(
-          "Formato: RESPONDER #0B1F e a orientação, ou PERGUNTAR #0B1F e a pergunta ao cliente.",
-          idioma,
-        )
-      : fraseDaConfirmacao({
-          tipo,
-          pergunta: detalhe?.pergunta ?? false,
-          idioma,
-          contexto,
-        });
+    const body = corpoDaConfirmacao({
+      natural,
+      tipo,
+      pergunta: detalhe?.pergunta ?? false,
+      idioma,
+      contexto,
+    });
     await transporte.envia(entrada.organizationId, canal, destino, body);
     await pacing.registraEnvio(entrada.organizationId, entrada.channelSessionId, agora);
   } catch (err) {

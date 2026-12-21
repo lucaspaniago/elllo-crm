@@ -297,6 +297,7 @@ export default async function CredentialsPage() {
           conectado={linhaDeLogin !== null}
           validada={linhaDeLogin?.validated_at != null}
           siwcAutorizado={siwcAutorizado}
+          empresaId={activeOrg.orgId}
         />
       )}
       <CredentialsList

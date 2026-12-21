@@ -69,7 +69,7 @@ const PAYLOAD_TEACHING =
 function teachInvalidPayload(issues: string): ScheduleFollowupResult {
   return {
     ok: false,
-    error: { code: 'invalid_payload', message: `payload inválido em schedule_followup (${issues}). ${PAYLOAD_TEACHING}` },
+    error: { code: 'invalid_payload', message: `payload inválido em schedule_followup (${issues}). Nada foi agendado. ${PAYLOAD_TEACHING}` },
   };
 }
 

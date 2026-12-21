@@ -381,6 +381,25 @@ const envSchema = z.object({
   // sempre: proposta nunca vira comportamento sem o dono publicar na tela.
   FLYWHEEL_INTERVAL_MS: z.coerce.number().int().min(0).default(21_600_000),
   FLYWHEEL_BATCH_LIMIT: z.coerce.number().int().positive().default(10),
+  // Fork elllo (9005): o dossiê ao fechar o atendimento — de quanto em quanto o worker
+  // resume no dossiê do contato o atendimento que fechou. 0 = OFF (o padrão): liga no
+  // .env da instalação, e voltar a 0 desliga sem trocar imagem.
+  DOSSIE_AO_FECHAR_INTERVAL_MS: z.coerce.number().int().min(0).default(0),
+  DOSSIE_AO_FECHAR_BATCH_LIMIT: z.coerce.number().int().positive().default(10),
+  // Fork elllo (sondar1): organizações (uuids, vírgula) com o "sondar e missão" da Helô:
+  // o turno de contato NOVO recebe os recados do Lucas abertos em outros contatos
+  // (abertura/recados-abertos.ts) e a recusa de caso aberto sai sem cerca falada
+  // (human-cases.ts). Vazio = o de sempre. O motor lê direto de process.env.
+  SONDAR_E_MISSAO_ORGS: z.string().optional().default(''),
+  // Fork elllo (entrada1): de quanto em quanto o worker põe na conversa os e-mails que o leitor
+  // da caixa deixou (lib/email-da-helo/entrada.ts). 0 = OFF (o padrão).
+  EMAIL_DA_HELO_ENTRADA_INTERVAL_MS: z.coerce.number().int().min(0).default(0),
+  // Fork elllo (teste1): orgs em que POST /api/v1/hermes/teste responde. Vazio = desligado.
+  TESTE_DO_HERMES_ORGS: z.string().optional().default(''),
+  // Fork elllo (saida1): orgs com a saída bloqueada (lib/channels/saida-bloqueada.ts). Vazio = o de sempre.
+  SAIDA_BLOQUEADA_ORGS: z.string().optional().default(''),
+  // Fork elllo (acervo1): orgs em que POST /api/v1/acervo responde (lib/acervo/acervo.ts). Vazio = desligado.
+  ACERVO_ORGS: z.string().optional().default(''),
   // Contenção de egress — hosts EXTRA além do Supabase/WAHA (CSV). Fail-closed.
   EGRESS_EXTRA_ALLOWED_HOSTS: z.string().optional(),
   // Elegibilidade da IA (gate opt-in `channel_sessions.metadata.ai_gate=allowlist`):

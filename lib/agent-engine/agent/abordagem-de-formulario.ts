@@ -35,6 +35,9 @@
  * ao modelo faria dele o remetente, quando quem envia (e aplica janela, throttle
  * e opt-out) é a ação da automação.
  */
+import { renderAgora } from '@/lib/tempo/agora';
+import { fusoDaOrganizacao } from './fuso-da-org';
+import { primeiraMensagemSabeAHora } from '@/lib/escalacao/passagem-vira-caso';
 import { randomUUID } from 'node:crypto';
 
 import type pg from 'pg';
@@ -86,6 +89,12 @@ export interface AbordagemDeFormularioInput {
    * Ausente = desligado, byte a byte o de antes.
    */
   semFichaDigital?: boolean;
+  /**
+   * Relógio injetável (teste). Com `SAUDACAO_PELA_HORA_ORGS` ligada para a organização, a
+   * 1ª mensagem recebe o bloco `## Agora` no fuso dela, o MESMO do turno da conversa: sem ele a saudação ("bom dia",
+   * "boa tarde") saía da instrução ou de chute, e a mensagem que sai às 13h dizia "bom dia".
+   */
+  agora?: Date;
 }
 
 export type AbordagemDeFormularioResult =
@@ -355,7 +364,11 @@ export async function gerarAbordagemDeFormulario(
   // chamou deu a `instrucaoDeAbordagemFria` (`temContextoDaEquipe` sobre ESTES dados).
   const comContextoDaEquipe =
     input.origemDaAbordagem === 'prospeccao_fria' && input.comContextoDaEquipe === true;
-  const system = `${agent.systemPrompt}\n\n${blocoDeModo(input.origemDaAbordagem, nonce, input.instrucao, { comContextoDaEquipe, semFichaDigital: input.semFichaDigital === true })}${avisoDaTentativaBarrada}`;
+  // A hora de parede da organização, no instante da escrita (é o envio, na prospecção).
+  const blocoDaHora = primeiraMensagemSabeAHora(input.tenantId)
+    ? `\n\n${renderAgora(input.agora ?? new Date(), await fusoDaOrganizacao(db, input.tenantId))}`
+    : '';
+  const system = `${agent.systemPrompt}\n\n${blocoDeModo(input.origemDaAbordagem, nonce, input.instrucao, { comContextoDaEquipe, semFichaDigital: input.semFichaDigital === true })}${avisoDaTentativaBarrada}${blocoDaHora}`;
 
   // A mensagem do usuário carrega SÓ conteúdo — nada aqui tem autoridade.
   // `origem` é o nome da fonte, escrito por quem administra o CRM, mas entra no

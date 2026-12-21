@@ -15,6 +15,7 @@ import { tool, type Tool } from "ai";
 import { z } from "zod";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
+import { recusaDeCampos } from "@/lib/ai/recusa-que-ensina";
 import { auditMcpToolCall } from "@/lib/mcp/audit";
 import { McpAuthError, ensureRole, ensureScope } from "@/lib/mcp/auth";
 import type { McpAuthResult } from "@/lib/mcp/auth";
@@ -767,7 +768,9 @@ function wrapMcpTool(
         }
         return result;
       } catch (err) {
-        const message = err instanceof Error ? err.message : "unknown_error";
+        // Fork elllo (recusa1): schema recusado DENTRO do handler chegava como o JSON cru do zod.
+        const recusado = err instanceof z.ZodError ? recusaDeCampos(err) : null;
+        const message = recusado ?? (err instanceof Error ? err.message : "unknown_error");
         void auditMcpToolCall({
           ctx: input.ctx,
           toolName: def.name,

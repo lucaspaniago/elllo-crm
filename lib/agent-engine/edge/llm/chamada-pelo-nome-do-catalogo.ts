@@ -16,9 +16,13 @@
 import { NoSuchToolError, type ToolCallRepairFunction, type ToolSet } from 'ai';
 
 import { COBERTA_PELA_NATIVA } from '@/lib/mcp/tools/ferramentas-do-harness';
+import { ensinarRecusaDoSdk } from '@/lib/ai/recusa-que-ensina';
 
 export const chamadaPeloNomeDoCatalogo: ToolCallRepairFunction<ToolSet> = async ({ toolCall, tools, inputSchema, error }) => {
-  if (!NoSuchToolError.isInstance(error)) return null;
+  if (!NoSuchToolError.isInstance(error)) {
+    ensinarRecusaDoSdk(error); // fork elllo (recusa1): só o texto; a chamada segue recusada
+    return null;
+  }
   const nativa = COBERTA_PELA_NATIVA[toolCall.toolName]?.nativa;
   // Hoje o SDK também recusa o conserto para nome ausente; a guarda não depende disso, e o
   // teste "sem a nativa no turno" vigia o resultado (o erro fala do nome que o modelo chamou).
