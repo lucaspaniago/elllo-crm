@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import type * as UseCasesModule from "@/hooks/ai/useCases";
+import { ApiError } from "@/lib/api/types";
 
 const useCaseMock = vi.fn();
 vi.mock("@/hooks/ai/useCases", async () => {
@@ -89,6 +90,25 @@ describe("CaseDetail", () => {
     expect(screen.getByRole("link", { name: "Ver conversa" })).toHaveAttribute("href", "/app/inbox/conv-1");
   });
 
+  it("o link da conversa declara a área de toque de 44px (16px + 2×14px); a geometria é da spec", () => {
+    useCaseMock.mockReturnValue({ isLoading: false, data: BASE_CASE });
+    render(wrap(<CaseDetail caseId="case-1" />));
+    const classes = screen.getByRole("link", { name: "Ver conversa" }).className.split(/\s+/);
+
+    // `inline-block` dá ao link a caixa da linha (16px do text-xs), que é de onde
+    // o `::before` absoluto mede; num `inline` a caixa é a da fonte, menor.
+    // Isto confere só a CLASSE escrita; o toque a 21px (e o controle a 24px) é
+    // medido em `tests/e2e/ia-no-celular.spec.ts`, passo 8.
+    expect(classes).toEqual(
+      expect.arrayContaining([
+        "relative",
+        "pointer-coarse:inline-block",
+        "pointer-coarse:before:absolute",
+        "pointer-coarse:before:-inset-3.5",
+      ]),
+    );
+  });
+
   it("mostra summary/blocker rotulados e traduz pelo menos 2 kinds da timeline pra pt-br", () => {
     useCaseMock.mockReturnValue({ isLoading: false, data: BASE_CASE });
     render(wrap(<CaseDetail caseId="case-1" />));
@@ -104,6 +124,33 @@ describe("CaseDetail", () => {
     expect(screen.getByText("A IA perguntou ao cliente")).toBeInTheDocument();
     expect(screen.queryByText("opened")).not.toBeInTheDocument();
     expect(screen.queryByText("lead_asked")).not.toBeInTheDocument();
+  });
+
+  it("marca na linha do tempo a resposta do cliente fora do atendimento atual", () => {
+    useCaseMock.mockReturnValue({
+      isLoading: false,
+      data: {
+        ...BASE_CASE,
+        events: [
+          ...BASE_CASE.events,
+          {
+            id: "ev-3",
+            kind: "lead_provided" as const,
+            actor_kind: "lead" as const,
+            actor_user_id: null,
+            human_action: null,
+            body: "Primeira opção",
+            fora_da_fronteira: "true",
+            created_at: "2026-07-20T10:10:00.000Z",
+          },
+        ],
+      },
+    });
+    render(wrap(<CaseDetail caseId="case-1" />));
+
+    expect(
+      screen.getByText("O cliente respondeu fora do atendimento atual (sem aviso no WhatsApp)"),
+    ).toBeInTheDocument();
   });
 
   it("sinaliza discretamente quando o caso veio do guardrail automático", () => {
@@ -147,5 +194,45 @@ describe("CaseDetail", () => {
     expect(campos[1]).toHaveAttribute("placeholder", "Pergunte à IA sobre este caso…");
 
     expect(screen.getAllByRole("button", { name: "Enviar" })).toHaveLength(1);
+  });
+
+  it("mostra 'Caso não encontrado.' quando a API devolve 404 em vez de ficar no esqueleto (#6159)", () => {
+    useCaseMock.mockReturnValue({
+      isLoading: false,
+      isError: true,
+      error: new ApiError(404, "not_found", undefined, "req-404", "Caso não encontrado."),
+      data: undefined,
+    });
+    const { container } = render(wrap(<CaseDetail caseId="lixo" />));
+
+    expect(screen.getByText("Caso não encontrado.")).toBeInTheDocument();
+    expect(screen.getByText("Selecione um caso à esquerda")).toBeInTheDocument();
+    expect(container.querySelector("[data-esqueleto]")).toBeNull();
+  });
+
+  it("mostra erro ao carregar quando a API devolve 500 em vez de ficar no esqueleto", () => {
+    useCaseMock.mockReturnValue({
+      isLoading: false,
+      isError: true,
+      error: new ApiError(500, "internal_error", undefined, "req-500", "Falha ao carregar o caso."),
+      data: undefined,
+    });
+    const { container } = render(wrap(<CaseDetail caseId="case-1" />));
+
+    expect(screen.getByText("Falha ao carregar o caso.")).toBeInTheDocument();
+    expect(container.querySelector("[data-esqueleto]")).toBeNull();
+  });
+
+  it("poll que falha com o caso já carregado mantém o caso na tela (não troca pelo erro)", () => {
+    useCaseMock.mockReturnValue({
+      isLoading: false,
+      isError: true,
+      error: new ApiError(503, "service_unavailable", undefined, "req-503", "Indisponível"),
+      data: BASE_CASE,
+    });
+    render(wrap(<CaseDetail caseId="case-1" />));
+
+    expect(screen.getByText("Maria Silva")).toBeInTheDocument();
+    expect(screen.queryByText("Falha ao carregar o caso.")).toBeNull();
   });
 });

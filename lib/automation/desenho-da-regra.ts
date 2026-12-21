@@ -20,10 +20,12 @@
  * posição dele na fila e o devolve byte a byte, sem editar.
  */
 import { configAoSalvarDaTela } from "@/lib/automation/config-ao-salvar";
+import { horasDoIntervaloDaTela, horasDoIntervaloNaConfig } from "@/lib/automation/limite-por-contato";
 import {
   GATILHO_DE_DATA_DO_FUNIL,
   configDoGatilhoDeData,
 } from "@/lib/automation/gatilho-de-data-do-funil";
+import { GATILHO_DA_ESTADIA, estadiaDaTela, estadiaNaTela, type EstadiaNaTela } from "@/lib/hotelaria/gatilhos";
 import {
   GATILHO_ETAPA_PARADA,
   GATILHO_SILENCIO,
@@ -107,8 +109,29 @@ export function oDesenhoEditaAsCondicoes(conditions: Conditions): boolean {
 export type TelaDoGatilho = {
   /** `null` = qualquer fonte de formulário. */
   fonte: string | null;
+  /**
+   * "No máximo uma vez por contato" (#2974), do gatilho de contato novo.
+   *
+   * Booleano — e a tela GRAVA os dois valores, não só o ligado: se ela omitisse
+   * o `false`, um `true` gravado antes sobreviveria ao `configAoSalvarDaTela`
+   * (que faz merge com a configuração guardada) e o operador não conseguiria
+   * DESLIGAR a opção.
+   */
+  umaVezPorContato: boolean;
+  /**
+   * "Não repetir para o mesmo contato por N horas" (#2974, fatia 2), como
+   * TEXTO.
+   *
+   * Texto pelo mesmo motivo dos outros N da tela: o campo vazio precisa ser
+   * distinguível de um `0`, e `""` é "sem intervalo" — a chave não é gravada.
+   * Valor guardado que não passe na régua (1..720 inteiro) abre como vazio: a
+   * tela não inventa N que o motor não vai respeitar.
+   */
+  repetirAposHoras: string;
   data: { pipeline_id: string; campo: string; dias: string };
   tempo: { dias: string; direcao: DirecaoDoSilencio; proteger_pela_agenda: boolean };
+  /** Hotelaria (T5): âncora (chegada/saída) e N dias do gatilho da estadia. */
+  estadia: EstadiaNaTela;
 };
 
 export type AcaoDaRegra = { type: string; config: Record<string, unknown> };
@@ -231,16 +254,30 @@ export function telaDoGatilho(config: unknown): TelaDoGatilho {
     config && typeof config === "object" && !Array.isArray(config)
       ? (config as Record<string, unknown>).webhook_source_id
       : undefined;
+  const limite =
+    config && typeof config === "object" && !Array.isArray(config)
+      ? (config as Record<string, unknown>).uma_vez_por_contato
+      : undefined;
+  // O intervalo é lido pela régua compartilhada (#2974, fatia 2): o mesmo 1..720
+  // inteiro que o motor usa. Fora dela, a tela abre o campo vazio — e gravar
+  // vazio não inventa a chave.
+  const intervalo = horasDoIntervaloNaConfig(config);
   return {
     fonte: typeof fonte === "string" ? fonte : null,
+    umaVezPorContato: limite === true,
+    repetirAposHoras: intervalo === null ? "" : String(intervalo),
     data: data
       ? { pipeline_id: data.pipeline_id, campo: data.campo, dias: String(data.dias) }
       : { pipeline_id: "", campo: "", dias: DIAS_PADRAO },
     tempo: {
-      dias: tempo ? String(tempo.dias) : DIAS_PADRAO,
+      // Janela em HORAS (#5356) não tem `dias`: o campo abre vazio, como o
+      // `repetirAposHoras` fora da régua — a tela não inventa um N que o motor
+      // não vai respeitar, e o editor não converte 12h em 1 dia ao salvar.
+      dias: tempo ? (tempo.dias === null ? "" : String(tempo.dias)) : DIAS_PADRAO,
       direcao: silencio ? silencio.direcao : "da_equipe",
       proteger_pela_agenda: tempo ? tempo.proteger_pela_agenda : false,
     },
+    estadia: estadiaNaTela(config),
   };
 }
 
@@ -268,6 +305,9 @@ export function triggerConfigDaTela(
       configDaTela: { pipeline_id: tela.data.pipeline_id, campo: tela.data.campo, dias: dias(tela.data.dias) },
     });
   }
+  if (evento === GATILHO_DA_ESTADIA) {
+    return configAoSalvarDaTela({ ...base, configDaTela: estadiaDaTela(tela.estadia) });
+  }
   if (evento === GATILHO_SILENCIO || evento === GATILHO_ETAPA_PARADA) {
     return configAoSalvarDaTela({
       ...base,
@@ -279,9 +319,42 @@ export function triggerConfigDaTela(
     });
   }
   if (evento === "lead.created") {
-    return configAoSalvarDaTela({ ...base, configDaTela: { webhook_source_id: tela.fonte } });
+    // O intervalo mínimo por contato (#2974, fatia 2). Três cuidados:
+    //
+    //   - campo vazio = SEM intervalo, e isso precisa APAGAR o que está
+    //     gravado: `configAoSalvarDaTela` faz merge com o guardado, então
+    //     omitir a chave a manteria para sempre e o operador não teria como
+    //     desligar a opção (o mesmo defeito que o `false` explícito do
+    //     `uma_vez_por_contato` veio consertar). A chave sai DEPOIS do merge;
+    //   - `uma_vez_por_contato` ligado ⇒ o intervalo não é gravado: a tela não
+    //     configura as duas, e o campo fica desabilitado. Um valor guardado pela
+    //     API que fique por baixo do checkbox não pode sobreviver calado a um
+    //     salvar — o motor resolve pela régua do intervalo, e a tela diria
+    //     "uma vez por contato" enquanto a regra se comporta como "a cada N h";
+    //   - texto que não é inteiro de 1 a 720 não vira `NaN` nem `null` na
+    //     config: sai como ausência, que é a mesma resposta FAIL-OPEN do motor.
+    const horas = horasDoIntervaloDaTela(tela.repetirAposHoras, tela.umaVezPorContato);
+    const config = configAoSalvarDaTela({
+      ...base,
+      configDaTela: {
+        webhook_source_id: tela.fonte,
+        // Sempre gravado, ligado OU desligado (#2974): ver o comentário de
+        // `TelaDoGatilho.umaVezPorContato` — omitir o `false` impediria
+        // desligar a opção, porque `configAoSalvarDaTela` faz merge com o que
+        // está guardado.
+        uma_vez_por_contato: tela.umaVezPorContato,
+        ...(horas !== null ? { repetir_apos_horas: horas } : {}),
+      },
+    });
+    if (horas === null) delete config.repetir_apos_horas;
+    return config;
   }
-  return {};
+  // Gatilho sem configuração própria: nada é inventado aqui, mas o que a tela
+  // NÃO desenha não pode sumir no salvar — `configAoSalvarDaTela` com
+  // `configDaTela` vazio devolve a configuração guardada quando o gatilho é o
+  // mesmo (é assim que um "uma vez por contato" ligado pela API sobrevive) e
+  // `{}` quando o gatilho mudou, que é o comportamento de sempre.
+  return configAoSalvarDaTela({ ...base, configDaTela: {} });
 }
 
 /* ───────────────────────── regra → desenho ───────────────────────── */
@@ -478,6 +551,13 @@ function problemaDaRecusa(recusa: Recusa, percurso: Percurso): ProblemaDoDesenho
     return { caixa: gatilho, mensagem: recusa.code === "custom" ? recusa.message : PROBLEMAS.gatilhoInvalido };
   }
   if (raiz === "conditions") {
+    // A condição do contato (#3814) tem recusa `custom` escrita em português
+    // pelo próprio schema ("Escolha “sim” ou “não” nesta condição.") — é a
+    // frase que a pessoa precisa ler, e ela aponta o conserto. As demais são
+    // as de tamanho, que já têm frase própria.
+    if (recusa.code === "custom") {
+      return { caixa: percurso.condicoes?.id ?? gatilho, mensagem: recusa.message };
+    }
     return {
       caixa: percurso.condicoes?.id ?? gatilho,
       mensagem: indice === undefined ? PROBLEMAS.condicoesDemais : PROBLEMAS.condicaoGrandeDemais,
@@ -580,6 +660,20 @@ export function inserirDepois(desenho: Desenho, ancoraId: string | null, nova: C
   ligacoes.push({ id: primeira, source: ancora.id, target: nova.id });
   if (antiga) ligacoes.push({ id: proximoId([...ids, primeira], "ligacao"), source: nova.id, target: antiga.target });
   return { caixas, ligacoes };
+}
+
+/**
+ * Se esta caixa pode sair do desenho — a mesma régua do «Excluir caixa» da
+ * barra e do rodapé do painel.
+ *
+ * O gatilho nunca sai (é o começo da automação) e a caixa de condições que
+ * guarda um grupo do topo (`{any:[…]}`) também não (#2727): sem ela o salvar
+ * mandaria `[]`, que vale "todas", e a regra passaria a disparar para todo
+ * mundo.
+ */
+export function caixaPodeSairDoDesenho(dados: DadosDaCaixa): boolean {
+  if (dados.kind === "gatilho") return false;
+  return !(dados.kind === "condicoes" && Boolean(dados.grupoPreservado));
 }
 
 /**

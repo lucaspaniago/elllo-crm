@@ -1,3 +1,4 @@
+import { resultadosParaRecibo } from "@/lib/automation/resultado-para-recibo";
 import { requireSupportWrite } from "@/lib/impersonate/support";
 /**
  * POST /api/v1/automation-rules/runs/[runId]/resend — reexecuta SÓ as ações
@@ -170,7 +171,10 @@ export async function POST(_req: NextRequest, ctx: RouteCtx): Promise<Response> 
       rule_id: rule.id,
       event_id: typedEvent.id,
       status,
-      actions_result: results,
+      actions_result: resultadosParaRecibo(results),
+      // #5278: mesma razão do disparo manual — a lista ordena por
+      // `last_seen_at`, e a linha nova sem batimento afundaria na lista.
+      last_seen_at: new Date().toISOString(),
     })
     .select("*")
     .single();

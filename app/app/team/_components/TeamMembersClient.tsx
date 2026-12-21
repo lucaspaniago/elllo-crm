@@ -2,7 +2,8 @@
 
 import { MemberInterfaceDialog } from "@/components/team/MemberInterfaceDialog";
 import { useTagDeIdioma } from "@/hooks/i18n/useLocaleDeData";
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { Paginacao } from "@/components/ui/paginacao";
 import { toast } from "sonner";
 
 import { useT } from "@/hooks/i18n/useT";
@@ -44,19 +45,42 @@ import {
 import { ROLES, type Role } from "@/lib/schemas/team";
 import { rotuloDoPapel } from "@/lib/auth/types";
 import { DotsThree } from "@/lib/ui/icons";
+import { rotuloDoMembro } from "@/lib/users/rotulo-do-atendente";
 
 interface Props {
   currentUserId: string;
   canManage: boolean;
+  /**
+   * O menu da EMPRESA (#4864). O diálogo de interface do membro precisa dele
+   * para oferecer como tela inicial só as portas que a empresa deixa visíveis:
+   * o vínculo escolhe menos, nunca mais.
+   */
+  interfaceDaEmpresa?: unknown;
 }
 
-export function TeamMembersClient({ currentUserId, canManage }: Props) {
+export function TeamMembersClient({ currentUserId, canManage, interfaceDaEmpresa }: Props) {
   const tagDoIdioma = useTagDeIdioma();
   const t = useT();
   const { data, isLoading, isError } = useTeamMembers();
   const changeRole = useChangeRole();
   const revoke = useRevokeMember();
   const reativar = useReactivateMember();
+
+  const [pagina, setPagina] = useState(1);
+  const [tamanho, setTamanho] = useState(20);
+  const [ordemNome, setOrdemNome] = useState<"original" | "asc" | "desc">("original");
+  const members = useMemo(() => {
+    const lista = data?.data ?? [];
+    if (ordemNome === "original") return lista;
+    return [...lista].sort((a, b) => {
+      const comparacao = rotuloDoMembro(a, t).localeCompare(rotuloDoMembro(b, t), undefined, {
+        sensitivity: "base",
+      });
+      return ordemNome === "asc" ? comparacao : -comparacao;
+    });
+  }, [data, ordemNome, t]);
+  const paginaAtual = Math.min(pagina, Math.max(1, Math.ceil(members.length / tamanho)));
+  const membrosVisiveis = members.slice((paginaAtual - 1) * tamanho, paginaAtual * tamanho);
 
   const [interfaceMember, setInterfaceMember] = useState<TeamMember | null>(null);
   const [revokeDialog, setRevokeDialog] = useState<TeamMember | null>(null);
@@ -67,18 +91,47 @@ export function TeamMembersClient({ currentUserId, canManage }: Props) {
   if (isError) {
     return <p className="text-sm text-destructive">{t("Erro ao carregar membros.")}</p>;
   }
-  const members = data?.data ?? [];
   if (members.length === 0) {
     return <p className="text-sm text-muted-foreground">{t("Nenhum membro ativo.")}</p>;
   }
 
   return (
     <>
+      <Button
+        variant="outline"
+        className="w-full justify-between md:hidden"
+        aria-label={`${t("Ordenar por")} ${t("Membro")}`}
+        onClick={() => {
+          setOrdemNome(ordemNome === "asc" ? "desc" : "asc");
+          setPagina(1);
+        }}
+      >
+        {t("Ordenar por")} {t("Membro")}{" "}
+        {ordemNome === "asc" ? "↑" : ordemNome === "desc" ? "↓" : "↕"}
+      </Button>
       <div className="rounded-md border">
-        <Table>
-          <TableHeader>
+        <Table className="max-md:block">
+          <TableHeader className="max-md:hidden">
             <TableRow>
-              <TableHead>{t("Membro")}</TableHead>
+              <TableHead
+                aria-sort={
+                  ordemNome === "original"
+                    ? "none"
+                    : ordemNome === "asc"
+                      ? "ascending"
+                      : "descending"
+                }
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrdemNome(ordemNome === "asc" ? "desc" : "asc");
+                    setPagina(1);
+                  }}
+                >
+                  {t("Membro")} {ordemNome === "asc" ? "↑" : ordemNome === "desc" ? "↓" : "↕"}
+                </button>
+              </TableHead>
               <TableHead>{t("Papel")}</TableHead>
               <TableHead>{t("Interface")}</TableHead>
               <TableHead>{t("Status")}</TableHead>
@@ -86,16 +139,17 @@ export function TeamMembersClient({ currentUserId, canManage }: Props) {
               {canManage ? <TableHead className="w-[80px]" /> : null}
             </TableRow>
           </TableHeader>
-          <TableBody>
-            {members.map((m) => (
-              <TableRow key={m.user_id}>
-                <TableCell>
-                  <div className="font-medium">
-                    {m.full_name ?? m.email ?? m.user_id.slice(0, 8)}
-                  </div>
+          <TableBody className="max-md:block">
+            {membrosVisiveis.map((m) => (
+              <TableRow
+                key={m.user_id}
+                className="max-md:flex max-md:flex-wrap max-md:items-center max-md:gap-x-3 max-md:px-4 max-md:py-2"
+              >
+                <TableCell className="max-md:basis-full max-md:p-0 max-md:wrap-anywhere">
+                  <div className="font-medium">{rotuloDoMembro(m, t)}</div>
                   {m.email ? <div className="text-xs text-muted-foreground">{m.email}</div> : null}
                 </TableCell>
-                <TableCell>
+                <TableCell className="max-md:p-0">
                   {canManage && m.user_id !== currentUserId ? (
                     <Select
                       value={m.role}
@@ -105,7 +159,7 @@ export function TeamMembersClient({ currentUserId, canManage }: Props) {
                     >
                       <SelectTrigger
                         className="w-[130px]"
-                        aria-label={`${t("Papel de")} ${m.full_name ?? m.email ?? m.user_id}`}
+                        aria-label={`${t("Papel de")} ${rotuloDoMembro(m, t)}`}
                       >
                         <SelectValue />
                       </SelectTrigger>
@@ -121,12 +175,12 @@ export function TeamMembersClient({ currentUserId, canManage }: Props) {
                     <Badge variant="secondary">{t(rotuloDoPapel(m.role))}</Badge>
                   )}
                 </TableCell>
-                <TableCell>
+                <TableCell className="max-md:p-0">
                   {canManage ? (
                     <Button
                       variant="outline"
                       size="sm"
-                      aria-label={`${t("Interface de")} ${m.full_name ?? m.email ?? m.user_id}`}
+                      aria-label={`${t("Interface de")} ${rotuloDoMembro(m, t)}`}
                       onClick={() => setInterfaceMember(m)}
                     >
                       {m.interface_settings?.destinos
@@ -145,7 +199,7 @@ export function TeamMembersClient({ currentUserId, canManage }: Props) {
                     </span>
                   )}
                 </TableCell>
-                <TableCell>
+                <TableCell className="max-md:p-0">
                   {/*
                     "Revogado" vem ANTES dos outros dois: quem foi revogado tem
                     `accepted_at` preenchido (ele aceitou um dia), e sem esta
@@ -161,13 +215,17 @@ export function TeamMembersClient({ currentUserId, canManage }: Props) {
                     <Badge variant="outline">{t("Pendente")}</Badge>
                   )}
                 </TableCell>
-                <TableCell className="text-sm text-muted-foreground">
+                {/* No celular o cabeçalho some, e o rótulo vem do atributo. */}
+                <TableCell
+                  data-rotulo={t("Última atividade")}
+                  className="text-sm text-muted-foreground max-md:flex-auto max-md:p-0 max-md:text-xs max-md:before:mr-1 max-md:before:content-[attr(data-rotulo)]"
+                >
                   {m.last_sign_in_at
                     ? new Date(m.last_sign_in_at).toLocaleString(tagDoIdioma)
                     : "—"}
                 </TableCell>
                 {canManage ? (
-                  <TableCell>
+                  <TableCell className="max-md:ml-auto max-md:p-0">
                     {m.user_id !== currentUserId ? (
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
@@ -211,10 +269,25 @@ export function TeamMembersClient({ currentUserId, canManage }: Props) {
         </Table>
       </div>
 
+      {members.length > 20 && (
+        <Paginacao
+          pagina={paginaAtual}
+          totalDePaginas={Math.max(1, Math.ceil(members.length / tamanho))}
+          total={members.length}
+          tamanho={tamanho}
+          onPagina={setPagina}
+          onTamanho={(n) => {
+            setTamanho(n);
+            setPagina(1);
+          }}
+        />
+      )}
+
       {interfaceMember && (
         <MemberInterfaceDialog
           key={interfaceMember.user_id}
           member={interfaceMember}
+          interfaceDaEmpresa={interfaceDaEmpresa}
           onClose={() => setInterfaceMember(null)}
         />
       )}

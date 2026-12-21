@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 
+import { esquecerRetrato, recursoTemTrabalho } from "@/lib/cron/piso-ocioso";
+
 import { enrollFollowupFlow } from "./enroll";
 import { flowGraphSchema } from "./graph-schema";
 
@@ -21,7 +23,7 @@ const GRAPH = flowGraphSchema.parse({
 
 type Row = Record<string, unknown>;
 
-function fakeDb(pointer: Row) {
+function fakeDb(pointer: Row, agendaEsperada?: string) {
   const tables: Record<string, Row[]> = {
     followup_flow_pointers: [pointer],
     contacts: [{ id: CONTACT, organization_id: ORG }],
@@ -43,7 +45,10 @@ function fakeDb(pointer: Row) {
         insert(obj: Row) {
           mode = "insert";
           payload = obj;
-          expect(obj).not.toHaveProperty("next_eval_at");
+          // #5349: sem `nextEvalAt` (inscrição individual) a coluna fica de fora
+          // e o default now() do banco decide; o lote manda o instante agendado.
+          if (agendaEsperada) expect(obj.next_eval_at).toBe(agendaEsperada);
+          else expect(obj).not.toHaveProperty("next_eval_at");
           return b;
         },
         eq(col: string, val: unknown) {
@@ -105,6 +110,45 @@ describe("enrollFollowupFlow", () => {
     if (!result.ok) expect(result.code).toBe("flow_not_active");
   });
 
+  it("inscrição invalida o retrato do piso ocioso — quem inscreve espera o fluxo começar agora (#3694)", async () => {
+    // O cron do follow-up pula o tick quando não há inscrição vencida, e o
+    // retrato vale 30 s. Se a inscrição não avisasse, o contato recém-inscrito
+    // ficaria parado no nó trigger até a janela vencer.
+    esquecerRetrato();
+    let leituras = 0;
+    const db = {
+      query: () => {
+        leituras += 1;
+        return Promise.resolve({ rows: [{ followup: false }], rowCount: 1 });
+      },
+    } as never;
+
+    // Primeira leitura: instalação sem inscrição vencida.
+    expect(await recursoTemTrabalho("followup", 0, db)).toBe(false);
+    expect(leituras).toBe(1);
+
+    const supabase = fakeDb({
+      id: POINTER,
+      organization_id: ORG,
+      status: "active",
+      active_version_id: VERSION,
+    });
+    const result = await enrollFollowupFlow(supabase as never, {
+      organizationId: ORG,
+      pointerId: POINTER,
+      contactId: CONTACT,
+      actorUserId: null,
+      requestId: "r1",
+    });
+    expect(result.ok).toBe(true);
+
+    // Mesma janela: sem a invalidação, a leitura seria servida pelo retrato de
+    // antes da inscrição (uma ida ao banco, não duas).
+    await recursoTemTrabalho("followup", 1, db);
+    expect(leituras).toBe(2);
+    esquecerRetrato();
+  });
+
   it("recusa roteiro de atendimento — ele começa na conversa, não por inscrição", async () => {
     const db = fakeDb({
       id: POINTER,
@@ -122,5 +166,103 @@ describe("enrollFollowupFlow", () => {
     });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.code).toBe("flow_not_enrollable");
+  });
+
+  it("#3923 — instalação SEM canal pareado devolve erro tratado, não uma exceção crua", async () => {
+    // `fn_service_begin` levanta `service_channel_not_found` (P0002) quando a
+    // organização não tem sessão de canal. Antes, o `throw` de
+    // `beginServiceAtOrigin` subia até a rota e virava 500 SEM CORPO.
+    const base = fakeDb({
+      id: POINTER,
+      organization_id: ORG,
+      status: "active",
+      active_version_id: VERSION,
+    });
+    const semCanal = {
+      ...base,
+      rpc: async () => ({
+        data: null,
+        error: { code: "P0002", message: "service_channel_not_found" },
+      }),
+    };
+
+    const result = await enrollFollowupFlow(semCanal as never, {
+      organizationId: ORG,
+      pointerId: POINTER,
+      contactId: CONTACT,
+      actorUserId: null,
+      requestId: "r-3923",
+    });
+
+    // 409: o corpo do pedido está correto; quem não está pronto é a instalação.
+    expect(result).toMatchObject({
+      ok: false,
+      code: "service_channel_not_found",
+      status: 409,
+    });
+    if (!result.ok) expect(result.message).toMatch(/conecte um número/i);
+  });
+
+  it("#3923 — OUTRO erro do banco continua propagando (a régua é da mensagem, não do P0002)", async () => {
+    // `P0002` é o `no_data_found` genérico do Postgres: se a correção olhasse
+    // só o código, qualquer "não achei a linha" viraria "conecte um número".
+    const base = fakeDb({
+      id: POINTER,
+      organization_id: ORG,
+      status: "active",
+      active_version_id: VERSION,
+    });
+    const outroErro = {
+      ...base,
+      rpc: async () => ({
+        data: null,
+        error: { code: "P0002", message: "parcela_nao_encontrada" },
+      }),
+    };
+
+    await expect(
+      enrollFollowupFlow(outroErro as never, {
+        organizationId: ORG,
+        pointerId: POINTER,
+        contactId: CONTACT,
+        actorUserId: null,
+        requestId: "r-3923",
+      }),
+    ).rejects.toMatchObject({ message: "parcela_nao_encontrada" });
+  });
+
+  it("#5349 — individual continua imediata; só o lote manda next_eval_at agendado", async () => {
+    // A inscrição individual não pode mudar: quem está com o cliente na tela
+    // espera o fluxo começar agora. O agendamento é exclusivo do lote.
+    const imediata = fakeDb({
+      id: POINTER,
+      organization_id: ORG,
+      status: "active",
+      active_version_id: VERSION,
+    });
+    const semAgenda = await enrollFollowupFlow(imediata as never, {
+      organizationId: ORG,
+      pointerId: POINTER,
+      contactId: CONTACT,
+      actorUserId: null,
+      requestId: "r-individual",
+    });
+    expect(semAgenda.ok).toBe(true);
+
+    const inicio = new Date("2026-03-11T13:00:00.000Z");
+    const agendada = fakeDb(
+      { id: POINTER, organization_id: ORG, status: "active", active_version_id: VERSION },
+      inicio.toISOString(),
+    );
+    const comAgenda = await enrollFollowupFlow(agendada as never, {
+      organizationId: ORG,
+      pointerId: POINTER,
+      contactId: CONTACT,
+      actorUserId: null,
+      requestId: "r-lote",
+      nextEvalAt: inicio,
+    });
+    expect(comAgenda.ok).toBe(true);
+    if (comAgenda.ok) expect(comAgenda.enrollment.next_eval_at).toBe(inicio.toISOString());
   });
 });

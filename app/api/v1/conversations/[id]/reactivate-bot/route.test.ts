@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 
 import { requireRole } from "@/lib/auth/require-role";
 import { devolverAtendimentoAoAgente } from "@/lib/escalacao/retomada";
+import { RECUSA_DO_ATENDIMENTO_AUTOMATIZADO } from "@/lib/lgpd/recusa-registrada";
 import { requireSupportWrite } from "@/lib/impersonate/support";
 import { createClient } from "@/lib/supabase/server";
 
@@ -45,8 +46,19 @@ beforeEach(() => {
     user: { id: ORG, idioma: "pt-BR" },
     org: { orgId: ORG, role: "agent" },
   } as Awaited<ReturnType<typeof requireRole>>);
-  vi.mocked(createClient).mockResolvedValue({} as Awaited<ReturnType<typeof createClient>>);
+  // A rota lê o dono da conversa antes de devolver (#3436): aqui a conversa não
+  // tem dono, então a regra de dono não interfere nos casos de #2379.
+  vi.mocked(createClient).mockResolvedValue(conversaSemDono() as Awaited<ReturnType<typeof createClient>>);
 });
+
+/** O único pedaço do client que a rota usa antes de chamar a regra: o dono. */
+function conversaSemDono(): Awaited<ReturnType<typeof createClient>> {
+  const b: Record<string, unknown> = {};
+  b.select = () => b;
+  b.eq = () => b;
+  b.maybeSingle = async () => ({ data: { id: CONVERSA, assigned_to_user_id: null }, error: null });
+  return { from: () => b } as unknown as Awaited<ReturnType<typeof createClient>>;
+}
 
 describe("reactivate-bot — contato 'sempre atendimento humano' (#2379)", () => {
   it("contato marcado: 409 que diz o que fazer, nunca 'Atendimento devolvido'", async () => {
@@ -56,6 +68,16 @@ describe("reactivate-bot — contato 'sempre atendimento humano' (#2379)", () =>
     expect(res.status).toBe(409);
     expect(corpo.error.code).toBe("state_conflict");
     expect(corpo.error.message).toContain("remova a marca na ficha do contato");
+    expect(corpo.error.message).not.toContain("Atendimento devolvido");
+  });
+
+  it("o titular recusou o atendimento por IA: 409 que diz que a conversa continua com a equipe", async () => {
+    recusa(RECUSA_DO_ATENDIMENTO_AUTOMATIZADO);
+    const res = await chamar();
+    const corpo = await res.json();
+    expect(res.status).toBe(409);
+    expect(corpo.error.code).toBe("state_conflict");
+    expect(corpo.error.message).toContain("recusou o atendimento por IA");
     expect(corpo.error.message).not.toContain("Atendimento devolvido");
   });
 

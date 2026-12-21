@@ -41,12 +41,25 @@
  *
  * ═══ A TRAVA DE "JÁ AVISADO" É O PRÓPRIO ITEM DA CENTRAL ═══
  *
- * Sem migration nova para estado: o item aberto com o mesmo `kind` e o mesmo
- * `ref_id` é o registro de que este prazo já pediu gente. É o mesmo desenho do
- * `proposal-promised-not-created`, e ele tem duas vantagens sobre uma coluna
- * nova: a leitura não depende de o aviso estar aberto (resolver o item na
- * Central não faz a rodada seguinte gritar de novo), e o histórico de "quando
- * este prazo gritou" fica onde a pessoa já olha.
+ * O estado de "já avisado" não mora em tabela à parte: o item da Central com a
+ * mesma `kind` e o mesmo `ref_id` é o registro de que este prazo já pediu
+ * gente. É o mesmo desenho do `proposal-promised-not-created`, e ele tem duas
+ * vantagens sobre uma coluna nova: a leitura não depende de o aviso estar
+ * aberto (resolver o item na Central não faz a rodada seguinte gritar de novo),
+ * e o histórico de "quando este prazo gritou" fica onde a pessoa já olha.
+ *
+ * ═══ E A TRAVA É DA OCASIÃO, NÃO DA TAREFA (#3639) ═══
+ *
+ * `kind + ref_id` dizia "esta tarefa já pediu gente", e uma tarefa pede gente
+ * mais de uma vez: quando OUTRO responsável assume e quando o prazo é ADIADO.
+ * Com a identidade no par, o aviso antigo cobria a situação nova — quem
+ * assumia nunca era avisado, e adiar para amanhã não rearmava a antecedência
+ * de amanhã. A identidade passa a ser a OCASIÃO (categoria + tarefa +
+ * responsável + prazo, `OcasiaoDoAviso`), lida de `para_user_id` (0689) e de
+ * `task_reminder_due_at` (9038) no item já gravado e da própria linha da
+ * tarefa na decisão. Voltar ao responsável/prazo ANTERIOR reencontra a ocasião
+ * antiga e não avisa de novo: a ocasião é a mesma, e o histórico fica onde
+ * está.
  *
  * ═══ WHATSAPP É CANAL OPCIONAL, E A GUARDA VEM ANTES DA CONSULTA ═══
  *
@@ -55,6 +68,34 @@
  * (`decidirWhatsappDoLembrete`). Sem isso, o motivo do pulo vai para o log e a
  * API do provedor não é chamada — tentar e falhar deixa dúvida no lugar de
  * resposta.
+ *
+ * ═══ E O CANAL É UM NÚMERO, NÃO UM PERFIL (#3358) ═══
+ *
+ * O destino deste aviso é sempre um TELEFONE: o número que a pessoa deixou, que
+ * a rodada casa com `contacts.phone_number`. Por isso a sessão de envio é
+ * pedida COM a preferência por telefone — a organização pode ter Instagram e
+ * WhatsApp ligados ao mesmo tempo, e a rede social não alcança um número (o
+ * contato de lá é outro endereço). Sem ela a organização que conectou o
+ * Instagram primeiro recebia o lembrete numa conversa social, recusada pela
+ * janela de 24h fechada.
+ *
+ * ═══ E O QUE A PORTA ESCOLHEU ENTRA NA CONTA (#3358) ═══
+ *
+ * A porta devolve mais que um id (`escolherSessaoParaEnvio`): por qual PROVIDER
+ * a mensagem sairia e se ele é do tipo pedido. Com isso a rodada distingue três
+ * desfechos que antes eram o mesmo `whatsapp_falhou`:
+ *
+ *   - `whatsapp_canal_social` — pedimos telefone, a organização não tem nenhum
+ *     que possa enviar. O canal social não disca número; tentar deixaria uma
+ *     conversa vazia no inbox e a recusa genérica no lugar do motivo.
+ *   - `whatsapp_fora_da_janela` — o canal escolhido é de janela regulatória e o
+ *     contato não escreveu nas últimas 24h: texto livre é recusado na entrega
+ *     (131047). A régua é a única do produto (`lib/channels/janela.ts`).
+ *   - o envio, quando o canal alcança o número e pode falar agora.
+ *
+ * E o desempate entre DOIS números de WhatsApp é declarado: primeiro os que
+ * aceitam texto livre a qualquer hora (`preferirTextoLivre`), e entre iguais a
+ * conexão mais antiga — o critério que já era o de todos os chamadores.
  */
 import { randomUUID } from "node:crypto";
 
@@ -63,10 +104,13 @@ import type { NextRequest } from "next/server";
 import { sendMessageHandler } from "@/app/api/v1/messages/_handler";
 import { ok, fail } from "@/lib/api/wrappers";
 import { audit } from "@/lib/audit";
-import { ensureConversation, sessaoProntaParaEnvio } from "@/lib/automation/start-conversation";
+import { ensureConversation, escolherSessaoParaEnvio } from "@/lib/automation/start-conversation";
 import { espacarEnvio } from "@/lib/automation/throttle";
+import { contatosDonosDosExtras } from "@/lib/channels/contato-por-telefone";
+import { aJanelaRegulatoriaSeAplica, canalAceitaTextoLivreAgora } from "@/lib/channels/janela";
 import { phoneLookupVariants } from "@/lib/channels/phone-variants";
 import { autorizaCron } from "@/lib/auth/cron-auth";
+import { recursoOcioso } from "@/lib/cron/piso-ocioso";
 import { logger } from "@/lib/logger";
 import { truncar } from "@/lib/notifications/push_payload";
 import { enviarPushAoUsuario } from "@/lib/notifications/web_push";
@@ -82,6 +126,7 @@ import {
   type PreferenciaDeLembrete,
   type TipoDeAvisoDeTarefa,
 } from "@/lib/tarefas/preferencia-de-lembrete";
+import { HREF_MINHAS_TAREFAS } from "@/lib/tarefas/tipos";
 
 export const dynamic = "force-dynamic";
 
@@ -137,9 +182,94 @@ export interface LembreteDecidido {
   categoria: TipoDeAvisoDeTarefa;
 }
 
-/** A trava de "já avisado": o mesmo par que o item da Central grava. */
-export function chaveDoAviso(categoria: TipoDeAvisoDeTarefa, tarefaId: string): string {
-  return `${categoria}:${tarefaId}`;
+/**
+ * A OCASIÃO do aviso (#3639) — a identidade da trava.
+ *
+ * A mesma tarefa pode pedir gente mais de uma vez, e por motivos diferentes:
+ * outro responsável assumiu, ou o prazo foi adiado. A trava da #2529 era
+ * `kind + ref_id`, então o aviso ANTIGO cobria a situação NOVA: quem assumia
+ * nunca era avisado, e adiar não rearmava a antecedência nova.
+ *
+ * A ocasião é a categoria, a tarefa, QUEM recebeu e o PRAZO que motivou o
+ * aviso. Os quatro são lidos dos dois lados da trava — da linha da tarefa na
+ * decisão (`ocasiaoDaTarefa`) e do item já gravado na leitura
+ * (`ocasiaoDoAvisoSalvo`) —, e é por isso que a coluna `task_reminder_due_at`
+ * (9038) existe: o responsável já estava em `para_user_id` (0689), o prazo não
+ * estava em lugar nenhum.
+ */
+export interface OcasiaoDoAviso {
+  categoria: TipoDeAvisoDeTarefa;
+  tarefaId: string;
+  /** Quem recebeu — o mesmo `para_user_id` que o item da Central grava. */
+  responsavel: string | null;
+  /** O prazo que motivou o aviso, no instante normalizado; nulo = aviso legado. */
+  prazo: string | null;
+}
+
+/** O item já gravado, no recorte que a trava lê. */
+export interface AvisoGravado {
+  kind: string;
+  ref_id: string | null;
+  para_user_id: string | null;
+  task_reminder_due_at: string | null;
+}
+
+/**
+ * O prazo como CHAVE: o instante, e não o texto que veio do banco.
+ *
+ * `crm_tasks.due_date` volta do PostgREST com o deslocamento que o cliente
+ * mandou (`2026-10-28T15:30:00+00:00`), e o mesmo instante gravado uma vez com
+ * `+00:00` e outra com `Z` viraria DUAS ocasiões — o rearme do #3639 viraria
+ * aviso repetido a cada rodada, que é o defeito oposto ao que ele conserta.
+ *
+ * Data ilegível fica como veio: ela nunca decide o aviso (a régua
+ * `decidirLembreteDeTarefa` já a descarta), e inventar um instante para ela
+ * seria pior que repetir o texto — duas linhas tortas diferentes continuam
+ * sendo ocasiões diferentes, como devem.
+ */
+export function prazoDaOcasiao(prazo: string | null | undefined): string | null {
+  if (!prazo) return null;
+  const ms = Date.parse(prazo);
+  return Number.isNaN(ms) ? prazo : new Date(ms).toISOString();
+}
+
+/** A ocasião que a TAREFA pede AGORA — o lado da decisão. */
+export function ocasiaoDaTarefa(tarefa: TarefaLida, categoria: TipoDeAvisoDeTarefa): OcasiaoDoAviso {
+  return {
+    categoria,
+    tarefaId: tarefa.id,
+    responsavel: tarefa.assigned_to,
+    prazo: prazoDaOcasiao(tarefa.due_date),
+  };
+}
+
+/** A ocasião que um aviso JÁ GRAVADO registra — o lado da leitura. */
+export function ocasiaoDoAvisoSalvo(aviso: AvisoGravado): OcasiaoDoAviso | null {
+  // `ref_id` nulo é aviso sem referência (a varredura nem os traz, mas a
+  // função é pública): sem tarefa não há ocasião a comparar.
+  if (!aviso.ref_id) return null;
+  return {
+    categoria: aviso.kind as TipoDeAvisoDeTarefa,
+    tarefaId: aviso.ref_id,
+    responsavel: aviso.para_user_id,
+    prazo: prazoDaOcasiao(aviso.task_reminder_due_at),
+  };
+}
+
+/** A trava de "já avisado": a ocasião inteira, numa string. */
+export function chaveDoAviso(ocasiao: OcasiaoDoAviso): string {
+  // `|` não aparece em kind, uuid nem ISO-8601: a chave não vira ambígua.
+  return [ocasiao.categoria, ocasiao.tarefaId, ocasiao.responsavel ?? "", ocasiao.prazo ?? ""].join("|");
+}
+
+/** As ocasiões que já viraram item da Central — a leitura da trava, pura. */
+export function chavesJaAvisadas(avisos: readonly AvisoGravado[]): Set<string> {
+  const chaves = new Set<string>();
+  for (const aviso of avisos) {
+    const ocasiao = ocasiaoDoAvisoSalvo(aviso);
+    if (ocasiao) chaves.add(chaveDoAviso(ocasiao));
+  }
+  return chaves;
 }
 
 /**
@@ -176,7 +306,9 @@ export function lembretesDaRodada(
     const preferencia = input.preferencias.get(tarefa.assigned_to) ?? lerPreferenciaDeLembrete(undefined);
     const categoria = decidirLembreteDeTarefa(tarefa, agora, preferencia);
     if (!categoria) continue;
-    if (input.jaAvisados.has(chaveDoAviso(categoria, tarefa.id))) continue;
+    // A trava é da OCASIÃO (#3639): responsável novo ou prazo novo é aviso novo;
+    // a mesma ocasião não repete — nem depois de resolvida na Central (#2529).
+    if (input.jaAvisados.has(chaveDoAviso(ocasiaoDaTarefa(tarefa, categoria)))) continue;
     decididos.push({ tarefa, categoria });
   }
   return decididos;
@@ -188,6 +320,12 @@ export function lembretesDaRodada(
  * `para_user_id` é o responsável (0689): sem ele o aviso volta a ser da equipe
  * inteira, que é o defeito que o doc de decisão 162 fechou. O título é o nome
  * da tarefa (ver o comentário no insert).
+ *
+ * `task_reminder_due_at` (9038) é o PRAZO que originou o aviso, e é o que
+ * transforma o item na trava da OCASIÃO (#3639): a rodada seguinte compara este
+ * instante com o prazo atual da tarefa, e um prazo novo rearma o lembrete. A
+ * gravação e a leitura passam pela MESMA conta (`ocasiaoDaTarefa` /
+ * `ocasiaoDoAvisoSalvo`) — é o que o teste de ida-e-volta prende.
  */
 export function avisoDaCentral({ tarefa, categoria }: LembreteDecidido) {
   return {
@@ -198,6 +336,7 @@ export function avisoDaCentral({ tarefa, categoria }: LembreteDecidido) {
     title: textoDoAvisoDeTarefa(categoria, tarefa).corpo,
     ref_kind: "task",
     ref_id: tarefa.id,
+    task_reminder_due_at: prazoDaOcasiao(tarefa.due_date),
   };
 }
 
@@ -205,6 +344,45 @@ interface Rodada {
   examinadas: number;
   avisadas: number;
   pulados: Record<string, number>;
+}
+
+/**
+ * O canal escolhido aceita TEXTO LIVRE agora, para ESTE contato? (#3358)
+ *
+ * A régua é a do produto inteiro — `canalAceitaTextoLivreAgora`
+ * (`lib/channels/janela.ts`), a mesma que a tela do Inbox e o `agenda-reminder`
+ * usam —, e a pergunta é por CONVERSA: a janela de 24 h corre desde a última
+ * mensagem do cliente NAQUELE canal. Por isso a leitura é recortada a
+ * organização + contato + sessão, e é feita só quando o provider tem janela:
+ * no canal por QR não há relógio a consultar.
+ *
+ * Conversa inexistente é janela fechada, e é o caso comum deste cron — o
+ * lembrete quase sempre abre a conversa. Leitura que FALHA responde `true` de
+ * propósito: o envio é a resposta, e o pior desfecho dele já é uma mensagem
+ * `failed` com o código da plataforma; perder o lembrete por uma consulta que
+ * não veio seria trocar um defeito por outro.
+ */
+async function aceitaTextoLivreDoContato(
+  admin: ReturnType<typeof createAdminClient>,
+  input: {
+    organizationId: string;
+    contactId: string;
+    channelSessionId: string;
+    provider: string | null;
+    agora: Date;
+  },
+): Promise<boolean> {
+  if (!aJanelaRegulatoriaSeAplica(input.provider)) return true;
+  const { data, error } = await admin
+    .from("conversations")
+    .select("last_inbound_at")
+    .eq("organization_id", input.organizationId)
+    .eq("contact_id", input.contactId)
+    .eq("channel_session_id", input.channelSessionId)
+    .maybeSingle();
+  if (error) return true;
+  const ultima = (data as { last_inbound_at: string | null } | null)?.last_inbound_at ?? null;
+  return canalAceitaTextoLivreAgora(input.provider, ultima, input.agora);
 }
 
 async function rodar(admin: ReturnType<typeof createAdminClient>, requestId: string): Promise<Rodada> {
@@ -281,15 +459,18 @@ async function rodar(admin: ReturnType<typeof createAdminClient>, requestId: str
   );
 
   // ─── A trava de "já avisado", lida do próprio item da Central ─────────────
+  //
+  // O recorte é a OCASIÃO (#3639), não o par `kind + ref_id`: o prazo que
+  // originou o aviso (`task_reminder_due_at`, 9038) e o responsável que o
+  // recebeu (`para_user_id`, 0689) vêm junto, senão o aviso antigo de um prazo
+  // ou de uma pessoa cobre o prazo/pessoa novo.
   const { data: avisos, error: erroAvisos } = await admin
     .from("agent_inbox_items")
-    .select("kind, ref_id")
+    .select("kind, ref_id, para_user_id, task_reminder_due_at")
     .in("ref_id", linhas.map((t) => t.id))
     .in("kind", [...TIPOS_DE_AVISO_DE_TAREFA]);
   if (erroAvisos) throw new Error(`query_avisos_failed: ${erroAvisos.message}`);
-  const jaAvisados = new Set(
-    (avisos ?? []).map((a) => chaveDoAviso(a.kind as TipoDeAvisoDeTarefa, a.ref_id as string)),
-  );
+  const jaAvisados = chavesJaAvisadas((avisos ?? []) as AvisoGravado[]);
 
   const decididos = lembretesDaRodada({ tarefas: linhas, preferencias, jaAvisados, membrosAtivos }, agora);
   let avisadas = 0;
@@ -299,8 +480,12 @@ async function rodar(admin: ReturnType<typeof createAdminClient>, requestId: str
     const texto = textoDoAvisoDeTarefa(categoria, tarefa);
 
     // IN-APP: o item da Central do RESPONSÁVEL (`para_user_id`, 0689). A trava
-    // de "já avisado" mora nele — se o INSERT cair por corrida com outra rodada,
-    // o efeito é um segundo aviso, nunca um aviso perdido.
+    // de "já avisado" mora nele — e, desde a 9038, ele também REGISTRA a
+    // ocasião (o prazo que a motivou), então a rodada seguinte sabe distinguir
+    // "esta pessoa já foi avisada deste prazo" de "esta tarefa já avisou".
+    // Duas rodadas concorrentes na MESMA ocasião caem no índice único
+    // `inbox_task_reminder_ocasiao_unique`: a perdedora não é erro, é a trava
+    // trabalhando — o aviso já saiu pela vencedora.
     //
     // O título do item é o NOME DA TAREFA, e não a frase do push: a Central
     // mostra o título cru (dado de gente, `AgentInboxList.tsx`) e logo abaixo o
@@ -311,6 +496,10 @@ async function rodar(admin: ReturnType<typeof createAdminClient>, requestId: str
       .from("agent_inbox_items")
       .insert(avisoDaCentral({ tarefa, categoria }));
     if (erroInbox) {
+      if (erroInbox.code === "23505") {
+        pular("corrida_na_mesma_ocasiao");
+        continue;
+      }
       logger.error("[task-reminder] aviso na Central falhou", {
         organization_id: tarefa.organization_id,
         task_id: tarefa.id,
@@ -330,7 +519,7 @@ async function rodar(admin: ReturnType<typeof createAdminClient>, requestId: str
         title: texto.titulo,
         body: truncar(texto.corpo),
         tag: `task:${tarefa.id}`,
-        href: "/app/tasks",
+        href: HREF_MINHAS_TAREFAS,
       });
     } catch (err) {
       logger.warn("[task-reminder] push falhou", {
@@ -345,11 +534,30 @@ async function rodar(admin: ReturnType<typeof createAdminClient>, requestId: str
     //
     // Sem opt-in a consulta nem sai do canto: não se busca canal da
     // organização, não se busca contato, não se abre conversa. Com opt-in, o
-    // canal vem de `sessaoProntaParaEnvio` (a mesma porta que a automação de
+    // canal vem de `escolherSessaoParaEnvio` (a mesma porta que a automação de
     // mensagens usa) — sem sessão de canal da organização a rodada NEM TENTA.
     const pref = preferencias.get(responsavel) ?? lerPreferenciaDeLembrete(undefined);
     if (pref.whatsapp) {
-      const canalId = await sessaoProntaParaEnvio(admin, tarefa.organization_id);
+      // O DESTINO DESTA RODADA É UM TELEFONE, E SAI EM TEXTO LIVRE (#3358).
+      //
+      // O número é o que a pessoa deixou, casado logo abaixo com
+      // `contacts.phone_number`: sem `preferirTelefone` a porta devolvia a
+      // sessão `WORKING` mais ANTIGA da organização, e numa organização que
+      // conectou o Instagram/Facebook antes do WhatsApp a escolhida era a
+      // social — o lembrete era gravado numa conversa de Instagram e recusado
+      // pela janela de 24h fechada.
+      //
+      // `preferirTextoLivre` decide o caso em que há DOIS números de WhatsApp:
+      // o de janela regulatória (API oficial) aceita o texto e a plataforma
+      // recusa a ENTREGA com 131047 quando o cliente não escreveu nas últimas
+      // 24h — e a conversa deste lembrete quase sempre nasce agora. O canal que
+      // fala a qualquer hora vem primeiro; a data de conexão decide entre
+      // iguais.
+      const escolha = await escolherSessaoParaEnvio(admin, tarefa.organization_id, {
+        preferirTelefone: true,
+        preferirTextoLivre: true,
+      });
+      const canalId = escolha.id;
       const telefone = pref.whatsapp_numero ?? null;
       let contatoId: string | null = null;
       // A tela grava só dígitos (`5511999990000`) e `contacts.phone_number`
@@ -362,19 +570,48 @@ async function rodar(admin: ReturnType<typeof createAdminClient>, requestId: str
         // organização — a cerca do lembrete de compromisso, na prática: sem o
         // recorte por org esta linha viria a organização A mandando mensagem
         // para contato de B.
+        // Contato FUNDIDO não é alvo (ele aponta para o vencedor): o mesmo filtro
+        // da busca de contato por telefone.
         const { data } = await admin
           .from("contacts")
           .select("id")
           .eq("organization_id", tarefa.organization_id)
           .in("phone_number", variantes)
+          .is("is_merged_into", null)
           .limit(1)
           .maybeSingle();
         contatoId = (data as { id: string } | null)?.id ?? null;
+        // Sem principal com o número, a ficha que o tem como EXTRA recebe o lembrete.
+        // Erro de leitura aqui não derruba a rodada inteira: vira "sem contato".
+        if (!contatoId) {
+          const donos = await contatosDonosDosExtras(admin, tarefa.organization_id, variantes).catch(
+            () => new Map<string, string>(),
+          );
+          contatoId = [...donos.values()][0] ?? null;
+        }
       }
+
+      // A JANELA É DESTE CONTATO NESTE CANAL (#3358): a mesma régua do
+      // `agenda-reminder` (`lib/channels/janela.ts`), e só consultada quando o
+      // provider escolhido tem janela — no canal por QR ela é sempre aberta.
+      const aceitaTextoLivreAgora =
+        canalId && contatoId
+          ? await aceitaTextoLivreDoContato(admin, {
+              organizationId: tarefa.organization_id,
+              contactId: contatoId,
+              channelSessionId: canalId,
+              provider: escolha.provider,
+              agora,
+            })
+          : false;
 
       const decisao = decidirWhatsappDoLembrete({
         pref,
         temCanal: Boolean(canalId),
+        // O degrau DECLARADO da porta: pedimos telefone e ela respondeu que o
+        // canal escolhido não alcança número (só há social na organização).
+        canalAlcancaTelefone: escolha.atendeuOPedido,
+        canalAceitaTextoLivre: aceitaTextoLivreAgora,
         temTelefone: Boolean(telefone),
         temContato: Boolean(contatoId),
       });
@@ -424,11 +661,34 @@ async function rodar(admin: ReturnType<typeof createAdminClient>, requestId: str
   return { examinadas: linhas.length, avisadas, pulados };
 }
 
+/**
+ * O QUE RODA DEPOIS DO PORTÃO DO PISO OCIOSO (#3773), na ordem do arquivo.
+ *
+ * O portão abaixo é saída antecipada da ROTA INTEIRA: em instalação ociosa a
+ * rota sai antes de tudo isto. `tests/unit/cron-passa-pelo-portao.test.ts` lê o
+ * AST deste arquivo e reprova quando o que está de fato abaixo do portão diverge
+ * desta lista — passo novo que não roda na instalação parada não pode nascer
+ * sem alguém ver.
+ */
+const PASSOS_DEPOIS_DO_PORTAO = [
+  "let resultado",
+  "try",
+  "if (resultado.avisadas > 0)",
+  "return",
+] as const;
+void PASSOS_DEPOIS_DO_PORTAO;
+
 async function handle(req: NextRequest): Promise<Response> {
   const requestId = randomUUID();
   if (!autorizaCron(req)) {
     return fail("forbidden", "Cron secret missing or invalid.", 403, { requestId });
   }
+
+  // O PISO OCIOSO (#3731): Sem tarefa com prazo na janela não há lembrete a decidir.
+  // A saída vem antes de qualquer consulta da rodada, e o portão responde de um
+  // retrato em memória (`lib/cron/piso-ocioso.ts`): esta rota ia ao PostgREST a
+  // cada batida só para descobrir que a fila está vazia.
+  if (await recursoOcioso("lembrete_de_tarefa")) return ok({ pulado: "recurso_ocioso" }, { requestId });
 
   let resultado: Rodada;
   try {

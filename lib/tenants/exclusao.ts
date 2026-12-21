@@ -41,7 +41,9 @@
  *      inventário vem em páginas (o PostgREST corta em 1000 linhas sem avisar).
  *   5. Os logins que pertenciam só a esta organização, pelo GoTrue (limpa
  *      sessões, fatores e identidades). Quem o banco ainda referencia fica, e
- *      isso é registrado — não é erro.
+ *      isso é registrado — não é erro. Com o login sai a foto do perfil
+ *      (`profile-avatars/perfil/<id>/`, #6002): ela é da PESSOA, não da
+ *      organização, então o prefixo `<org>/` do passo 4 não a alcança.
  *   6. O registro final (`organization.deletion_completed`).
  *
  * INTERROMPIDA DEPOIS DO COMMIT. Os passos 3 a 6 moram na memória da
@@ -66,6 +68,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { audit } from "@/lib/audit";
+import { invalidarOrg, invalidarUsuario } from "@/lib/auth/cache-curto";
 import { estaSuspensa } from "@/lib/organizacao/operante";
 import {
   desligarCanaisInventariados,
@@ -77,6 +80,7 @@ import {
 import { sincronizar } from "@/lib/cobranca/sincronizar";
 import { logger } from "@/lib/logger";
 import { NuvemshopApiClient } from "@/lib/nuvemshop/api-client";
+import { BUCKET_DO_AVATAR_DO_PERFIL, PREFIXO_DO_AVATAR } from "@/lib/profile/avatar";
 import { desligarSessaoDeVozNoTransporte } from "@/lib/voice/desparear";
 import { getWacallsClient } from "@/lib/wacalls/client";
 import { decryptWebhookSecret } from "@/lib/webhooks/secrets";
@@ -296,6 +300,25 @@ async function limparArquivos(
   return { encontrados, removidos, falhas };
 }
 
+/**
+ * A foto do perfil de quem perdeu o login. Best-effort como o passo 4: uma
+ * falha fica no log e não desfaz a exclusão. Só depois do `deleteUser` — quem
+ * o GoTrue manteve continua usando a foto.
+ */
+async function apagarFotoDoPerfil(admin: SupabaseClient, userId: string): Promise<void> {
+  const pasta = `${PREFIXO_DO_AVATAR}${userId}`;
+  const bucket = admin.storage.from(BUCKET_DO_AVATAR_DO_PERFIL);
+  const { data, error } = await bucket.list(pasta);
+  const nomes = (data ?? []).map((o) => `${pasta}/${o.name}`);
+  const { error: remErr } = nomes.length ? await bucket.remove(nomes) : { error: null };
+  if (error || remErr) {
+    logger.warn("[exclusao] foto do perfil não removida", {
+      user_id: userId,
+      erro: (error ?? remErr)?.message,
+    });
+  }
+}
+
 /** Passo 5 — só quem o banco apontou como sem nenhum outro vínculo. */
 async function removerLogins(
   admin: SupabaseClient,
@@ -308,13 +331,17 @@ async function removerLogins(
     // Na retomada, o login pode já ter saído na tentativa interrompida.
     if (error && (error as { status?: number }).status === 404) {
       removidos.push(id);
+      await apagarFotoDoPerfil(admin, id);
       continue;
     }
     // O banco ainda referencia a pessoa (ex.: autora de um registro que não é
     // da organização excluída): o GoTrue recusa pela FK e o login fica. É o
     // desfecho correto — apagar forçado levaria dado alheio junto.
     if (error) mantidos.push({ id, motivo: error.message });
-    else removidos.push(id);
+    else {
+      removidos.push(id);
+      await apagarFotoDoPerfil(admin, id);
+    }
   }
   return { removidos, mantidos };
 }
@@ -479,6 +506,15 @@ async function concluirDepoisDoCommit(
   },
 ): Promise<ResultadoDaExclusao> {
   try {
+    // 2b. O cache curto da autorização (`lib/auth/cache-curto.ts`, 30 s), logo
+    //     depois do commit. O snapshot de vínculos de cada membro nasce
+    //     etiquetado com as organizações dele (`etiquetasDoValor` em
+    //     `lib/auth/server.ts`), então derrubar a etiqueta da org alcança TODOS
+    //     os membros sem precisar da lista — que a cascata acabou de apagar.
+    //     Sem isto, quem era membro seguia com o vínculo em cache até o TTL,
+    //     numa organização que não existe mais.
+    invalidarOrg(entrada.orgId);
+
     // 3. Depois do commit, o que fala com o mundo — só com o inventário.
     const canais = await desligarCanaisInventariados(depois.inventario);
     const voz = await desligarVoz(entrada.orgId, depois.inventario.sessaoDeVoz);
@@ -487,6 +523,9 @@ async function concluirDepoisDoCommit(
     // 4 e 5. Registrados.
     const arquivos = await limparArquivos(admin, entrada.orgId);
     const usuarios = await removerLogins(admin, depois.removiveis);
+    // A sessão em cache de quem perdeu o login (o `getUser()` guardado até o
+    // TTL) cai junto: sem isto, o login apagado seguia autenticado por até 30 s.
+    invalidarUsuario(...usuarios.removidos);
 
     const saida: ResultadoDaExclusao = {
       organizacao: entrada.orgId,

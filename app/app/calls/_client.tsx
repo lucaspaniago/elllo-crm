@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Paginacao } from "@/components/ui/paginacao";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -26,8 +27,9 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useTelefoneExemplo } from "@/hooks/contacts/useTelefoneExemplo";
 import { useT } from "@/hooks/i18n/useT";
-import { useCallsQuery, useDialCall, type CallRow } from "@/hooks/calls/useCallsQuery";
+import { useCallsPage, useDialCall, type CallRow } from "@/hooks/calls/useCallsQuery";
 import { rotuloDoContato } from "@/lib/contacts/rotulo-do-contato";
 
 function fmtDate(iso: string | null, idioma: string): string {
@@ -72,6 +74,8 @@ function counterpartLabel(call: CallRow): string {
 
 function DialerDialog() {
   const t = useT();
+  // O exemplo do número é do país da organização, não « +55 » em duro.
+  const telefoneExemplo = useTelefoneExemplo();
   const [open, setOpen] = useState(false);
   const [toNumber, setToNumber] = useState("");
   const dial = useDialCall();
@@ -99,7 +103,9 @@ function DialerDialog() {
           <DialogHeader>
             <DialogTitle>{t("Nova ligação")}</DialogTitle>
             <DialogDescription>
-              {t("A IA liga pra esse número e conduz a chamada — falar você mesmo ainda não está disponível.")}
+              {t(
+                "A IA liga pra esse número e conduz a chamada — falar você mesmo ainda não está disponível.",
+              )}
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-2 py-4">
@@ -107,7 +113,7 @@ function DialerDialog() {
             <Input
               id="dialer-number"
               type="tel"
-              placeholder="+55 32 98479-3302"
+              placeholder={telefoneExemplo}
               value={toNumber}
               onChange={(e) => setToNumber(e.target.value)}
               autoFocus
@@ -131,7 +137,14 @@ export function CallsClient() {
   // A data segue o idioma de quem lê — `tests/unit/i18n-a-data-segue-o-idioma`
   // reprova `toLocaleString("pt-BR")` fixo.
   const idioma = useTagDeIdioma();
-  const { data: calls, isLoading } = useCallsQuery();
+  const [pagina, setPagina] = useState(1);
+  const [tamanho, setTamanho] = useState(20);
+  const [direcao, setDirecao] = useState<"asc" | "desc">("desc");
+  const { data, isLoading, isError, refetch } = useCallsPage(pagina, tamanho, direcao);
+  const calls = data?.data ?? [];
+  const total = data?.meta?.total ?? 0;
+  const totalDePaginas = Math.max(1, Math.ceil(total / tamanho));
+  if (data && pagina > totalDePaginas) setPagina(totalDePaginas);
   const [selected, setSelected] = useState<CallRow | null>(null);
 
   return (
@@ -153,11 +166,33 @@ export function CallsClient() {
               <Skeleton key={i} className="h-10 w-full" />
             ))}
           </div>
+        ) : isError ? (
+          <div role="alert" className="space-y-2 p-4 text-destructive">
+            <p>{t("Erro ao carregar chamadas.")}</p>
+            <Button variant="outline" onClick={() => void refetch()}>
+              {t("Tentar novamente")}
+            </Button>
+            {pagina > 1 && (
+              <Button variant="outline" onClick={() => setPagina((p) => p - 1)}>
+                {t("Página anterior")}
+              </Button>
+            )}
+          </div>
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>{t("Data")}</TableHead>
+                <TableHead aria-sort={direcao === "asc" ? "ascending" : "descending"}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDirecao(direcao === "asc" ? "desc" : "asc");
+                      setPagina(1);
+                    }}
+                  >
+                    {t("Data")} {direcao === "asc" ? "↑" : "↓"}
+                  </button>
+                </TableHead>
                 <TableHead>{t("Direção")}</TableHead>
                 <TableHead>{t("Quem é")}</TableHead>
                 <TableHead>{t("Status")}</TableHead>
@@ -193,6 +228,19 @@ export function CallsClient() {
           </Table>
         )}
       </Card>
+      {!isLoading && !isError && (
+        <Paginacao
+          pagina={pagina}
+          totalDePaginas={totalDePaginas}
+          total={total}
+          tamanho={tamanho}
+          onPagina={setPagina}
+          onTamanho={(n) => {
+            setTamanho(n);
+            setPagina(1);
+          }}
+        />
+      )}
 
       <Dialog open={!!selected} onOpenChange={(open) => !open && setSelected(null)}>
         <DialogContent className="max-w-lg">
@@ -221,11 +269,11 @@ export function CallsClient() {
                         }`}
                       >
                         <div className="mb-1 text-xs opacity-70">
-                          {turn.speaker === "agent"
-                            ? "Iara"
-                            : counterpartLabel(selected)}
+                          {turn.speaker === "agent" ? "Iara" : counterpartLabel(selected)}
                         </div>
-                        {turn.text || <span className="italic opacity-60">{t("(sem áudio detectado)")}</span>}
+                        {turn.text || (
+                          <span className="italic opacity-60">{t("(sem áudio detectado)")}</span>
+                        )}
                       </div>
                     ))}
                   </div>

@@ -1,5 +1,9 @@
 import type { Lead } from "@/lib/types/leads";
+import type { CustomFieldDef } from "@/lib/schemas/settings";
 import { diaDeHojeLocal } from "@/lib/ai/pacing-knobs";
+import { escopoDoCampo } from "@/lib/leads/campos-do-funil";
+import { SEM_CATEGORIA } from "@/lib/leads/motivos-de-perda-do-funil";
+import { termoSemAcento } from "@/lib/inbox/termo-de-busca";
 import { cardTemMarcador, cardTemTodasNaMesmaCaixa } from "@/lib/kanban/marcadores-do-card";
 import {
   type ModoDeEtiqueta,
@@ -152,6 +156,62 @@ export function filtersToParams(f: LeadFilters): string {
  */
 export interface ContextoDosFiltros {
   categoriaDo?: (motivo: string) => string | undefined;
+  /**
+   * As definições de campo do funil (`settings.fields`), para a busca incluir
+   * os campos de texto do negócio (#6412, fatia 1). Opcional: quem não passa
+   * continua com a busca de antes — sem configuração não há tipo nem rótulo
+   * para consultar.
+   */
+  camposDoFunil?: readonly CustomFieldDef[];
+}
+
+/**
+ * Os textos dos campos do funil que entram na busca (#6412, fatia 1), um por
+ * valor: separados, para a comparação por dígitos olhar campo a campo.
+ *
+ * Só os campos do NEGÓCIO, e só os tipos de texto: `text`/`textarea` pelo valor
+ * gravado, `select`/`multiselect` pelo RÓTULO das opções cujo `value` casa com
+ * o guardado (o card mostra o rótulo, não a chave interna). Número, data,
+ * arquivo e qualquer outro tipo continuam fora.
+ */
+function textoDosCamposDoFunil(
+  customFields: Record<string, unknown> | null | undefined,
+  campos: readonly CustomFieldDef[] | undefined,
+): string[] {
+  if (!customFields || !campos || campos.length === 0) return [];
+  const partes: string[] = [];
+  for (const campo of campos) {
+    if (escopoDoCampo(campo) !== "negocio") continue;
+    const valor = customFields[campo.key];
+    if (valor == null) continue;
+
+    if (campo.type === "text" || campo.type === "textarea") {
+      if (typeof valor === "string") partes.push(valor);
+      continue;
+    }
+    if (campo.type !== "select" && campo.type !== "multiselect") continue;
+
+    const guardados: unknown[] =
+      campo.type === "multiselect" && Array.isArray(valor) ? valor : [valor];
+    for (const guardado of guardados) {
+      if (typeof guardado !== "string") continue;
+      const rotulo = campo.options?.find((opcao) => opcao.value === guardado)?.label;
+      if (rotulo) partes.push(rotulo);
+    }
+  }
+  return partes;
+}
+
+/**
+ * Os dígitos de UM valor de campo, só quando ele tem forma de telefone: tirando
+ * espaço, parênteses, hífen, ponto e `+`, sobram só dígitos, 8 ou mais. Fora
+ * isso, "". A comparação por dígitos é a do telefone; em texto livre, ou com os
+ * campos juntos numa string, números soltos casariam ("Pedido 1, item 2" acharia
+ * `12`; "TD-17" e "05 unidades" achariam `1705`).
+ */
+function digitosDeTelefone(valor: string): string {
+  const semPontuacao = valor.replace(/[\s()+.-]/g, "");
+  return /^\d{8,}$/.test(semPontuacao) ? semPontuacao : "";
 }
 
 export function applyFilters(
@@ -164,11 +224,31 @@ export function applyFilters(
   // marcava como vencido o negócio que fecha HOJE (`expected_close_date >= today`
   // deixava de excluí-lo). A mesma conta que o resto do produto usa.
   const today = diaDeHojeLocal();
-  const search = f.search?.trim().toLowerCase() ?? "";
+  // ─── A BUSCA DO FUNIL IGNORA ACENTO (#3918, fatia 2) ────────────────────
+  //
+  // Aqui o termo e o texto do card eram só `.toLowerCase()`: "andreia" não
+  // achava "Andréia", "joao" não achava "João" — o mesmo buraco que a busca do
+  // inbox tinha e que a #3924 fechou no servidor. O funil filtra no CLIENTE,
+  // então não há coluna gerada para consultar: a normalização é a MESMA de
+  // `lib/inbox/termo-de-busca.ts`, aplicada dos DOIS lados (termo e card), e é
+  // isso que faz a simetria — termo com acento acha nome sem acento e vice-versa.
+  //
+  // O custo é uma normalização NFD por card a cada tecla. A lista do funil é a
+  // do quadro (milhares, não milhões) e o filtro já rodava por card; o pior caso
+  // conhecido do repo é ~3.900 negócios. Se um dia pesar em perfil, o lugar de
+  // consertar é pré-computar o texto do card, não voltar a comparar com acento.
+  const search = termoSemAcento(f.search?.trim() ?? "");
+  // "(11) 99999-8888" tem de achar o "+5511999998888" gravado: busca feita só de
+  // dígitos e pontuação de telefone compara por dígitos. Texto com letra não
+  // entra aqui, senão "Pedido 2" casaria todo telefone com um 2.
+  const buscaDeTelefone = /^[\d\s()+.-]+$/.test(search) ? search.replace(/\D/g, "") : "";
   // Fora do `filter`: a escolha de E/OU é do filtro, não do card, e calculá-la a
   // cada linha pagaria uma normalização por card — a lista do funil é pequena
   // hoje e não precisa de um laço que cresce com ela.
   const marcadores = marcadoresDoFiltro(f.tag);
+  // A configuração do funil é o que transforma o valor guardado em texto
+  // pesquisável (tipo do campo e rótulo da opção). Sem ela, nada muda.
+  const camposDaBusca = contexto?.camposDoFunil ?? [];
   // ⚠️ E/OU (#1274). O funil filtra no CLIENTE, então não há `cs`/`ov` para
   // delegar: a semântica é reimplementada aqui, e ela tem de ser a MESMA que a do
   // servidor (`lib/inbox/marcador-da-conversa.ts`).
@@ -211,18 +291,40 @@ export function applyFilters(
     if (f.lostCategory) {
       const motivo = l.lost_reason?.trim() ?? "";
       const categoria = motivo ? contexto?.categoriaDo?.(motivo) : undefined;
-      if (categoria !== f.lostCategory) return false;
+      /**
+       * MOTIVO SEM CATEGORIA É ALCANÇÁVEL (#4437). Antes, a categoria vazia não
+       * casava com opção nenhuma do filtro: os motivos administrativos ("É
+       * fornecedor", "Card duplicado") ficavam fora de QUALQUER recorte por
+       * categoria — o buraco que a tela de Funis chamava de "sem categoria" e o
+       * filtro não sabia procurar. O sentinela é o rótulo explícito do relatório,
+       * então filtrar e ler o relatório passam a falar do mesmo balde.
+       */
+      if (f.lostCategory === SEM_CATEGORIA) {
+        // Só quem TEM motivo e ele não tem categoria: negócio perdido sem
+        // motivo registrado não está "sem categoria", está sem dado — e
+        // misturar os dois faria o balde do relatório mentir.
+        if (!motivo || categoria) return false;
+      } else if (categoria !== f.lostCategory) return false;
     }
     // As TRÊS caixas de marcador (negócio, contato e conversa) — ver
     // lib/kanban/marcadores-do-card.ts. Só `l.tags` deixava o marcador escrito
     // no contato ou na conversa sem casar card nenhum. O E/OU mora em
     // `passaMarcador`, lá em cima.
     if (!passaMarcador(l)) return false;
-    if (
-      search &&
-      !`${l.title} ${l.description ?? ""}`.toLowerCase().includes(search)
-    )
-      return false;
+    if (search) {
+      const valoresDosCampos = textoDosCamposDoFunil(l.custom_fields, camposDaBusca);
+      if (
+        !termoSemAcento(
+          `${l.title} ${l.description ?? ""} ${l.contact_phone ?? ""} ${l.contact_label ?? ""} ${l.contact_company_name ?? ""} ${valoresDosCampos.join(" ")}`,
+        ).includes(search) &&
+        !(buscaDeTelefone && (l.contact_phone ?? "").replace(/\D/g, "").includes(buscaDeTelefone)) &&
+        !(
+          buscaDeTelefone &&
+          valoresDosCampos.some((valor) => digitosDeTelefone(valor).includes(buscaDeTelefone))
+        )
+      )
+        return false;
+    }
     // O LIMITE DE VALOR SÓ SE COMPARA COM A MOEDA EM QUE FOI ESCRITO (#1531).
     // Um negócio de 5.000,00 € não "passa" nem "reprova" um mínimo de
     // 1.000,00 R$: responder exigiria converter, e converter é o que a issue

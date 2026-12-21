@@ -7,6 +7,8 @@ import { distanciaDoPrazo } from "@/lib/lgpd/contagem-do-prazo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Paginacao } from "@/components/ui/paginacao";
+import { PaginacaoPorCursor } from "@/components/ui/paginacao-por-cursor";
 import {
   Select,
   SelectContent,
@@ -126,10 +128,36 @@ export function RequestsTable({
   const [type, setType] = useState<LgpdRequestType | undefined>();
   const [slaBucket, setSlaBucket] = useState<SlaBucket | undefined>();
   const [page, setPage] = useState(1);
+  const [tamanho, setTamanho] = useState(20);
 
-  const q = useLgpdRequests({ status, type, sla_bucket: slaBucket, page, limit: 25 });
+  // Filtro mudou → volta à primeira página (a página 4 de um filtro não
+  // existe no outro).
+  const chave = `${status ?? ""}|${type ?? ""}|${slaBucket ?? ""}|${tamanho}`;
+  const [chaveDaPagina, setChaveDaPagina] = useState(chave);
+  if (chaveDaPagina !== chave) {
+    setChaveDaPagina(chave);
+    setPage(1);
+  }
+
+  const q = useLgpdRequests({ status, type, sla_bucket: slaBucket, page, limit: tamanho });
   const rows = q.data?.data ?? [];
   const meta = q.data?.meta;
+  // O balde de SLA é filtrado na rota DEPOIS do corte da página: com ele
+  // ligado, `meta.total` conta a lista sem o balde e não pode virar
+  // "Mostrando x–y de N". Ali só a navegação por página, sem total.
+  const totalConfiavel = !slaBucket;
+  // O contador do topo lê `meta.total`, que só conhece os filtros que a rota
+  // aplica antes do corte (situação e tipo). Com o balde de SLA ligado o texto
+  // precisa dizer que NÃO é o total filtrado — senão o topo anuncia 25
+  // enquanto a lista mostra 17 linhas.
+  const rotuloDoContador =
+    meta?.total === 1
+      ? slaBucket
+        ? t("solicitação no total (sem filtro de SLA)")
+        : t("solicitação")
+      : slaBucket
+        ? t("solicitações no total (sem filtro de SLA)")
+        : t("solicitações");
 
   return (
     <div className="flex flex-col gap-4">
@@ -211,16 +239,19 @@ export function RequestsTable({
         )}
 
         {meta && (
-          <span className="ml-auto text-xs text-muted-foreground">
-            {meta.total} {t(meta.total === 1 ? "solicitação" : "solicitações")}
+          <span
+            className="ml-auto text-xs text-muted-foreground"
+            data-testid="contador-de-solicitacoes"
+          >
+            {meta.total} {rotuloDoContador}
           </span>
         )}
       </div>
 
       {/* Table */}
       <Card className="overflow-hidden">
-        <Table>
-          <TableHeader>
+        <Table className="max-md:block">
+          <TableHeader className="max-md:hidden">
             <TableRow>
               <TableHead className="w-[90px]">ID</TableHead>
               <TableHead>{t("Tipo")}</TableHead>
@@ -232,7 +263,7 @@ export function RequestsTable({
               <TableHead className="w-[60px]" />
             </TableRow>
           </TableHeader>
-          <TableBody>
+          <TableBody className="max-md:block">
             {q.isLoading ? (
               Array.from({ length: 8 }).map((_, i) => (
                 <TableRow key={i}>
@@ -277,32 +308,36 @@ export function RequestsTable({
                     : "—";
 
                 return (
-                  <TableRow key={r.id}>
-                    <TableCell className="font-mono text-xs text-muted-foreground">
+                  <TableRow
+                    key={r.id}
+                    className="max-md:flex max-md:flex-wrap max-md:items-center max-md:gap-x-3 max-md:gap-y-1 max-md:px-4 max-md:py-2"
+                  >
+                    <TableCell className="font-mono text-xs text-muted-foreground max-md:hidden">
                       {r.id.slice(0, 8)}
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="max-md:p-0">
                       <Badge variant="secondary" className="whitespace-nowrap text-xs">
                         {t(TYPE_LABELS[r.request_type] ?? r.request_type)}
                       </Badge>
                     </TableCell>
-                    <TableCell className="max-w-[140px] truncate font-mono text-xs">
+                    <TableCell className="max-w-[140px] truncate font-mono text-xs max-md:order-first max-md:max-w-none max-md:basis-full max-md:p-0">
                       {subject}
                     </TableCell>
-                    <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                    <TableCell className="whitespace-nowrap text-xs text-muted-foreground max-md:hidden">
                       {fmtRelative(r.received_at, t)}
                     </TableCell>
                     <TableCell
-                      className={`whitespace-nowrap text-xs font-medium ${due.urgent ? "text-red-600 dark:text-red-400" : "text-muted-foreground"}`}
+                      data-rotulo={t("Vence")}
+                      className={`whitespace-nowrap text-xs font-medium max-md:p-0 max-md:before:mr-1.5 max-md:before:text-muted-foreground max-md:before:content-[attr(data-rotulo)] ${due.urgent ? "text-red-600 dark:text-red-400" : "text-muted-foreground"}`}
                     >
                       {due.label}
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="max-md:hidden">
                       <Badge variant={SLA_VARIANT[r.sla_bucket]} className="text-xs">
                         {t(SLA_LABELS[r.sla_bucket])}
                       </Badge>
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="max-md:p-0">
                       <Badge
                         variant={STATUS_VARIANT[r.status]}
                         className="whitespace-nowrap text-xs"
@@ -310,8 +345,8 @@ export function RequestsTable({
                         {t(STATUS_LABELS[r.status] ?? r.status)}
                       </Badge>
                     </TableCell>
-                    <TableCell>
-                      <Button asChild size="sm" variant="ghost" className="h-7 px-2 text-xs">
+                    <TableCell className="max-md:ml-auto max-md:p-0">
+                      <Button asChild size="sm" variant="ghost" className="px-2 text-xs max-md:min-w-11 md:h-7">
                         <Link href={`${baseDoPedido}${r.id}`}>{t("Ver")}</Link>
                       </Button>
                     </TableCell>
@@ -323,30 +358,31 @@ export function RequestsTable({
         </Table>
       </Card>
 
-      {/* Pagination */}
-      {meta && (meta.page > 1 || meta.has_more) && (
-        <div className="flex items-center justify-between text-sm">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={page <= 1 || q.isFetching}
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-          >
-            {t("Anterior")}
-          </Button>
-          <span className="text-xs text-muted-foreground">
-            {t("Página")} {meta.page}
-          </span>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!meta.has_more || q.isFetching}
-            onClick={() => setPage((p) => p + 1)}
-          >
-            {t("Próxima")}
-          </Button>
-        </div>
-      )}
+      {/* Paginação */}
+      {meta &&
+        (totalConfiavel ? (
+          meta.total > 0 && (
+            <Paginacao
+              pagina={page}
+              totalDePaginas={Math.max(1, Math.ceil(meta.total / tamanho))}
+              total={meta.total}
+              tamanho={tamanho}
+              onPagina={setPage}
+              onTamanho={setTamanho}
+              carregando={q.isFetching}
+            />
+          )
+        ) : (
+          (meta.page > 1 || meta.has_more) && (
+            <PaginacaoPorCursor
+              pagina={page}
+              temProxima={meta.has_more}
+              carregando={q.isFetching}
+              onPagina={setPage}
+              onProxima={() => setPage((p) => p + 1)}
+            />
+          )
+        ))}
     </div>
   );
 }

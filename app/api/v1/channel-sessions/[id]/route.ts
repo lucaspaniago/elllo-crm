@@ -16,22 +16,30 @@ import { requireSupportWrite } from "@/lib/impersonate/support";
  * espera o QR, e o preflight custa seis contagens; quem precisa dele é o diálogo
  * de exclusão, uma vez, ao abrir. Contrato em `ChannelDeletionImpact`.
  *
- * Qualquer membro da org pode consultar. organization_id vem da sessão.
+ * Qualquer membro da org pode consultar. organization_id vem da sessão ou da
+ * linha do token — nunca do path.
  */
-import { assertWahaConnectionIdle, ChannelConnectionError } from "@/lib/channels/connect-waha";
-import { randomUUID } from "node:crypto";
 import type { NextRequest } from "next/server";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { randomUUID } from "node:crypto";
 
+import { assertWahaConnectionIdle, ChannelConnectionError } from "@/lib/channels/connect-waha";
 import { audit } from "@/lib/audit";
 import { ok, fail } from "@/lib/api/wrappers";
 import { loadAuthUser, mfaEmDivida } from "@/lib/auth/server";
 import { orgAtivaDaApi, requireRole } from "@/lib/auth/require-role";
+import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
+import { extractBearer } from "@/lib/mcp/auth";
 import { CHANNEL_PROVIDER_SOCIAL, CHANNEL_PROVIDER_WAHA } from "@/lib/channels/capabilities";
+import { BOT_CHANNEL_PROVIDER, desligarRoboNoFornecedor } from "@/lib/channels/bot/connect";
+import { PARTNER_CHANNEL_PROVIDER, desfazerNoProvedor } from "@/lib/channels/connect";
 import { resolverSaudeDaConexaoRemovida } from "@/lib/channels/health";
 import { sincronizarAvisoDePausa } from "@/lib/channels/central-de-pausa";
 import { desfazerWebhookDoNumero } from "@/lib/channels/meta/webhook-override";
 import { numeroObservadoDaSessao } from "@/lib/channels/numero-observado";
 import { apagarAssinaturaSocial } from "@/lib/channels/social/store";
+import { encerrarConexaoDeSms, PROVEDOR_DO_CANAL_SMS } from "@/lib/channels/sms";
+import { desfechoDoNumeroPareado, reiniciarAquecimentoNaTroca } from "@/lib/channels/troca-de-numero";
 import { isChannelStatus } from "@/lib/schemas/channels";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
@@ -159,6 +167,23 @@ export async function GET(
   const requestId = randomUUID();
   const { id } = await params;
 
+  // DOIS PORTÕES, UM CORPO (Spec 33, R3). O token `dsk_…` (escopo `mcp:read`,
+  // papel membro) entra por `resolveAuthDual`; a sessão segue por
+  // `loadAuthUser` + `orgAtivaDaApi` de sempre. A organização vem da linha do
+  // token ou da sessão, nunca do path.
+  if (extractBearer(req.headers.get("authorization"))) {
+    const authz = await resolveAuthDual(req, {
+      requestId,
+      resource: "channel_sessions",
+      role: "viewer",
+      scope: "mcp:read",
+    });
+    if (!authz.ok) return authz.response;
+    const teto = await tetoDeEscritaDoToken(authz, "channel_sessions", requestId);
+    if (teto) return teto;
+    return responderGet(authz.supabase, authz.organizationId, undefined, requestId, id, req, true);
+  }
+
   const user = await loadAuthUser();
   if (!user) return fail("unauthenticated", "Auth required.", 401, { requestId });
   const ativa = await orgAtivaDaApi(user, requestId);
@@ -167,22 +192,39 @@ export async function GET(
   if (!activeOrg) return fail("forbidden_tenant", "Nenhuma organização ativa.", 403, { requestId });
 
   const supabase = await createClient();
-  const { data: session } = await supabase
+  return responderGet(supabase, activeOrg.orgId, user, requestId, id, req);
+}
+
+async function responderGet(
+  db: SupabaseClient,
+  organizationId: string,
+  user: { support?: { access_mode?: string | null } | null } | undefined,
+  requestId: string,
+  id: string,
+  req: NextRequest,
+  soLeitura = false,
+): Promise<Response> {
+  const { data: session } = await db
     .from("channel_sessions")
     .select("id, provider, waha_session_name, display_name, phone_number, status")
-    .eq("organization_id", activeOrg.orgId)
+    .eq("organization_id", organizationId)
     .eq("id", id)
     .maybeSingle();
   if (!session) return fail("not_found", "Canal não encontrado.", 404, { requestId });
 
   const impact =
     req.nextUrl.searchParams.get("impact") === "1"
-      ? await loadDeletionImpact(activeOrg.orgId, id)
+      ? await loadDeletionImpact(organizationId, id)
       : null;
   const comImpacto = <T extends object>(corpo: T): T & { deletion_impact?: ChannelDeletionImpact } =>
     impact ? { ...corpo, deletion_impact: impact } : corpo;
 
-  if (user.support?.access_mode === "support_readonly") return ok(comImpacto({ ...session, waha_configured: false }), { requestId });
+  // Ramo do token (`soLeitura`): só lê a linha e responde. Não consulta o WAHA nem
+  // grava `channel_sessions` (carimbo de saúde, status, telefone): a convergência é
+  // da sessão. Pelo token, o estado vem do banco com `waha_configured: false`, o
+  // mesmo sinal de "não confirmado agora" do ramo abaixo.
+  if (soLeitura) return ok(comImpacto({ ...session, waha_configured: false }), { requestId });
+  if (user?.support?.access_mode === "support_readonly") return ok(comImpacto({ ...session, waha_configured: false }), { requestId });
   const waha = getWahaClient();
   // Canal oficial não tem sessão no transporte para consultar — `waha_session_name`
   // é NULL nele por CHECK, e perguntar assim mesmo pediria `/api/sessions/null`.
@@ -219,17 +261,46 @@ export async function GET(
     patch.status = liveStatus;
     patch.last_status_change_at = checkedAt;
   }
-  if (phoneNumber && phoneNumber !== session.phone_number) patch.phone_number = phoneNumber;
+
+  // ─── Troca de número na MESMA conexão (#5894) ─────────────────────────────
+  //
+  // Re-parear o aparelho é o que o dono faz quando o chip queima ou a linha é
+  // trocada. Até aqui o número novo herdava o aquecimento do anterior: o início
+  // só é carimbado na PRIMEIRA transição para `WORKING` (`lib/waha/ingest.ts`) e
+  // a idade do número (`channel_knobs.number_activated_at`) não se mexia — um
+  // chip recém-ativado prospectava no mesmo dia. A regra inteira mora em
+  // `lib/channels/troca-de-numero.ts`, inclusive por que o nono dígito não é
+  // troca e por que o primeiro pareamento não reinicia nada.
+  //
+  // A comparação passou a ser canônica: o `!==` cru daqui regravava o telefone
+  // quando o JID voltava sem o nono dígito, e isso não é aparelho novo.
+  const desfechoDoNumero = desfechoDoNumeroPareado(session.phone_number, phoneNumber);
+  const trocouONumero = desfechoDoNumero === "numero_novo";
+  if (phoneNumber && (desfechoDoNumero === "primeiro_pareamento" || trocouONumero)) {
+    patch.phone_number = phoneNumber;
+  }
+  if (trocouONumero) {
+    // O ritmo do número que saiu não vale para este. `warmup_completed_at` volta a
+    // NULL porque `is_warmup_complete` é GENERATED ALWAYS desta coluna — atribuir
+    // a ela abortaria o UPDATE inteiro (o status congelaria sem erro).
+    patch.warmup_started_at = checkedAt;
+    patch.warmup_completed_at = null;
+  }
 
   const gravar = (corpo: Record<string, unknown>) =>
-    supabase
+    db
       .from("channel_sessions")
       .update(corpo)
-      .eq("organization_id", activeOrg.orgId)
+      .eq("organization_id", organizationId)
       .eq("id", id);
 
   let phoneConflict = false;
-  const { error: syncErr } = await gravar(patch);
+  // Compare-and-set só na troca: a Central e a tela do QR pollam esta rota, e
+  // duas requisições com a leitura velha do telefone anunciariam o MESMO número
+  // novo duas vezes. Quem efetivamente virou a linha é quem anuncia.
+  const { data: tocadas, error: syncErr } = trocouONumero && session.phone_number
+    ? await gravar(patch).eq("phone_number", session.phone_number).select("id")
+    : await gravar(patch);
   if (syncErr) {
     // 23505 aqui só pode ser a trava de número único (0106): ESTE número já está
     // ligado em OUTRO canal ativo da org. Descartar o erro — o que esta rota
@@ -241,9 +312,35 @@ export async function GET(
     }
     phoneConflict = true;
     phoneNumber = session.phone_number as string | null;
-    const { phone_number: _descartado, ...semTelefone } = patch;
+    // A troca não gravou, então ela não pode reiniciar aquecimento nenhum: o
+    // número do banco continua sendo o anterior.
+    const {
+      phone_number: _descartado,
+      warmup_started_at: _inicioDescartado,
+      warmup_completed_at: _fimDescartado,
+      ...semTelefone
+    } = patch;
     const { error: retryErr } = await gravar(semTelefone);
     if (retryErr) return fail("internal_error", retryErr.message, 500, { requestId });
+  }
+
+  // A idade do número (channel_knobs), o aviso da Central e a auditoria — e só
+  // quando a troca foi de fato gravada por ESTA requisição.
+  if (trocouONumero && (tocadas?.length ?? 0) === 1) {
+    const reinicio = await reiniciarAquecimentoNaTroca(createAdminClient(), {
+      organizationId,
+      channelSessionId: session.id,
+      numeroAnterior: session.phone_number as string,
+      numeroNovo: phoneNumber as string,
+      agora: checkedAt,
+      apelido: session.display_name ?? (session.phone_number as string) ?? "sem nome",
+    });
+    if (reinicio === "falhou") {
+      logger.warn("[channel-sessions] troca de número: aquecimento incompleto", {
+        channel_session_id: session.id,
+        request_id: requestId,
+      });
+    }
   }
 
   return ok(
@@ -337,7 +434,7 @@ export async function DELETE(
   const { data: session } = await supabase
     .from("channel_sessions")
     .select(
-      "id, provider, waha_session_name, display_name, phone_number, meta_phone_number_id, meta_token_encrypted",
+      "id, provider, waha_session_name, display_name, phone_number, meta_phone_number_id, meta_token_encrypted, zernio_credencial_da_instalacao",
     )
     .eq("organization_id", activeOrg.orgId)
     .eq("id", id)
@@ -368,6 +465,10 @@ export async function DELETE(
    * estava fora do ar e a exclusão seguiu em best-effort.
    */
   let socialWebhook: "apagada" | "sem_integracao" | "falhou" | "nao_social" = "nao_social";
+  let parceiro: "desfeito" | "nada_a_desfazer" | "sem_credencial" | "falhou" | "nao_parceiro" = "nao_parceiro";
+  let robo: "desfeito" | "sem_credencial" | "falhou" | "nao_robo" = "nao_robo";
+  /** O que terminou sendo a devolução do recebimento do número de SMS (#4415). Vai para a auditoria. */
+  let recebimentoSms: "desfeito" | "sem_credencial" | "falhou" | "nao_sms" = "nao_sms";
 
   if (session.provider === CHANNEL_PROVIDER_WAHA) {
     const waha = getWahaClient();
@@ -417,6 +518,97 @@ export async function DELETE(
     // DEPOIS de apagar a assinatura, que pode ter sido achada pela URL dele.
     // (`meta_token_encrypted` não entra aqui de propósito: a linha social não
     // usa essa coluna — a credencial que autoriza a chamada vive na integração.)
+    patch.webhook_path_token = randomUUID().replace(/-/g, "");
+  } else if (session.provider === PROVEDOR_DO_CANAL_SMS) {
+    // ─── O NÚMERO DE SMS NÃO FICA APONTADO PARA UMA URL MORTA (#4415) ────────
+    //
+    // Conectar apontou o recebimento do número (SmsUrl) para a URL desta
+    // instalação. Daqui para baixo o token do caminho gira e a URL vira 404 —
+    // e o fornecedor seguiria entregando nela, sem erro do nosso lado.
+    // `encerrarConexaoDeSms` devolve o recebimento (best-effort, ANTES do patch:
+    // é a chave da linha intacta que autoriza a chamada) e entrega um segredo
+    // aleatório para o lugar da chave, que no SMS É o segredo do webhook e não
+    // pode ficar guardada numa conexão desligada. Este ramo existe para o SMS
+    // não cair no ramo do canal oficial abaixo, que zera colunas que não são
+    // dele e não desfaz nada no fornecedor certo.
+    try {
+      const fim = await encerrarConexaoDeSms(createAdminClient(), {
+        organizationId: activeOrg.orgId,
+        channelSessionId: id,
+      });
+      recebimentoSms = fim.recebimento;
+      if (fim.segredoNovoCifrado) patch.webhook_secret_encrypted = fim.segredoNovoCifrado;
+      if (fim.recebimento === "falhou") {
+        logger.warn("O fornecedor de SMS recusou devolver o recebimento do número", {
+          requestId,
+          channel_session_id: id,
+          organization_id: activeOrg.orgId,
+        });
+      }
+    } catch (err) {
+      recebimentoSms = "falhou";
+      logger.warn("Falha ao devolver o recebimento do número de SMS", {
+        requestId,
+        channel_session_id: id,
+        organization_id: activeOrg.orgId,
+        erro: err instanceof Error ? err.message : String(err),
+      });
+    }
+    patch.webhook_path_token = randomUUID().replace(/-/g, "");
+  } else if (session.provider === BOT_CHANNEL_PROVIDER) {
+    // O robô de mensagens (#3486): o webhook dele aponta para esta instalação.
+    // Apaga lá ANTES do patch, que gira o token do caminho; best-effort como o
+    // ramo social, porque o robô é da conta da empresa.
+    try {
+      robo = await desligarRoboNoFornecedor(createAdminClient(), activeOrg.orgId, id);
+    } catch (err) {
+      robo = "falhou";
+      logger.warn("Falha ao apagar o webhook do robô no fornecedor", {
+        requestId,
+        channel_session_id: id,
+        organization_id: activeOrg.orgId,
+        erro: err instanceof Error ? err.message : String(err),
+      });
+    }
+    patch.webhook_path_token = randomUUID().replace(/-/g, "");
+  } else if (session.provider === PARTNER_CHANNEL_PROVIDER) {
+    // ─── O QUE A INSTALAÇÃO FEZ NO PROVEDOR PARCEIRO NÃO FICA ÓRFÃO ──────────
+    //
+    // A conexão por um clique pôs o perfil da organização no webhook ÚNICO da
+    // instalação e conectou o número na conta DELA; a por chave própria pode ter
+    // tido o webhook do número registrado pela rota. `desfazerNoProvedor` tira o
+    // perfil do filtro (o webhook segue entregando as outras conexões) e
+    // desconecta o número — senão ele seguiria na fatura do provedor da
+    // instalação depois de sair do CRM —, ou apaga a assinatura do número na
+    // chave própria. Webhook colado à mão não é tocado.
+    //
+    // Antes do patch, que gira o token. Na chave própria é best-effort como o
+    // ramo social: provedor fora do ar vai para o log e para a auditoria
+    // (`parceiro`), e NÃO desfaz a exclusão que o operador pediu — o número é
+    // da conta da organização. Na conexão por um clique o número está na conta
+    // (e na fatura) da INSTALAÇÃO: arquivar ou apagar a linha assim mesmo
+    // levaria embora o único registro de que ele ainda está lá, e nada voltaria
+    // a desconectá-lo. Ali a exclusão falha fechada, como o ramo do WAHA, e a
+    // linha fica para o operador excluir de novo.
+    try {
+      parceiro = await desfazerNoProvedor(createAdminClient(), activeOrg.orgId, id);
+    } catch (err) {
+      parceiro = "falhou";
+      logger.warn("Falha ao desfazer a conexão no provedor parceiro", {
+        requestId,
+        channel_session_id: id,
+        organization_id: activeOrg.orgId,
+        erro: err instanceof Error ? err.message : String(err),
+      });
+      if (session.zernio_credencial_da_instalacao === true) {
+        return fail(
+          "upstream_unavailable",
+          t("O provedor não confirmou a remoção do número. A conexão continua aqui: tente excluir de novo em alguns minutos."),
+          502,
+          { requestId },
+        );
+      }
+    }
     patch.webhook_path_token = randomUUID().replace(/-/g, "");
   } else {
     // ─── O OVERRIDE NÃO FICA ÓRFÃO NA META (issue #1334) ─────────────────────
@@ -498,15 +690,29 @@ export async function DELETE(
     patch.webhook_path_token = randomUUID().replace(/-/g, "");
   }
 
+  // A linha da conexão pela instalação só é arquivada ou apagada pelo service
+  // role (gatilho da migration 9093): por fora desta rota, o número ficaria na
+  // conta da instalação sem passar por `desfazerNoProvedor`. A credencial do
+  // número oficial (`meta_token_encrypted`, zerada acima) também só é gravada
+  // pelo service role (migration 9104). O filtro de organização abaixo é o
+  // mesmo nos dois clientes, resolvido da sessão.
+  const escritor =
+    session.zernio_credencial_da_instalacao === true ||
+    "meta_token_encrypted" in patch ||
+    // A chave do SMS trocada por segredo aleatório (#4415): coluna de segredo,
+    // gravada pelo service role como a credencial do canal oficial.
+    "webhook_secret_encrypted" in patch
+      ? createAdminClient()
+      : supabase;
   if (arquivar) {
-    const { error: archErr } = await supabase
+    const { error: archErr } = await escritor
       .from("channel_sessions")
       .update(patch)
       .eq("organization_id", activeOrg.orgId)
       .eq("id", id);
     if (archErr) return fail("internal_error", archErr.message, 500, { requestId });
   } else {
-    const { error: delErr } = await supabase
+    const { error: delErr } = await escritor
       .from("channel_sessions")
       .delete()
       .eq("organization_id", activeOrg.orgId)
@@ -567,7 +773,10 @@ export async function DELETE(
       provider: session.provider,
       avisos_fechados: avisosFechados,
       webhook_override: webhookOverride,
+      recebimento_sms: recebimentoSms,
       social_webhook: socialWebhook,
+      parceiro,
+      robo,
       ...impact.history,
       ...impact.configuration,
     },

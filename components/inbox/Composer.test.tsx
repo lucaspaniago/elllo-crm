@@ -14,9 +14,11 @@
  *   - o que NÃO MEXE (chave desconhecida segue literal; contato sem nome segue
  *     barrado pela faixa do #2844).
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import { ApiError } from "@/lib/api/types";
 
 /** O que o `useT()` real devolve: uma função `texto -> string`. */
 type Tradutor = (texto: string) => string;
@@ -74,12 +76,29 @@ vi.mock("@/hooks/inbox/useUploadMedia", () => ({
   useUploadMedia: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
+// A consulta do rascunho assistido (issue #3027) mora num hook próprio, e este
+// arquivo não monta `QueryClientProvider`: mockar aqui é o mesmo tratamento que
+// outros hooks do compositor recebem. O bloco passa a ser decidido por
+// `sugestao` (o mesmo sinal do painel), e quem prova a decisão é
+// `Composer.sugestao.test.tsx`, com o painel REAL montado sobre uma consulta
+// de verdade.
+vi.mock("@/hooks/inbox/useRascunhoAssistido", () => ({
+  useRascunhoAssistido: () => ({ sugestao: undefined, invalidar: () => {} }),
+}));
+
 vi.mock("@/hooks/inbox/useAssignableMembers", () => ({
   useAssignableMembers: () => ({ data: [] }),
 }));
+// O `@` da resposta em grupo (#5879) lê os participantes; estes casos não são de grupo.
+vi.mock("@/hooks/inbox/useMembrosDoGrupo", () => ({
+  useMembrosDoGrupo: () => ({ data: undefined, isLoading: false }),
+}));
 
 vi.mock("@/hooks/inbox/useMessageTemplates", () => ({
-  useMessageTemplates: () => ({ data: [] }),
+  useMessageTemplates: () => ({ data: [], isLoading: false }),
+  // Sem grupo (#3245): a barra e o slash-menu são os de antes dos grupos, que é
+  // o caminho que estes casos medem.
+  useGruposDeRespostas: () => ({ data: [] }),
 }));
 
 vi.mock("sonner", () => ({
@@ -92,6 +111,7 @@ vi.mock("@/lib/inbox/clipboard-image", () => ({
 
 vi.mock("@/lib/notifications/mentions", () => ({
   embutirMencoes: vi.fn((body: string) => body),
+  podarMencoesDaEdicao: vi.fn((_antes: string, _depois: string, m: unknown) => m),
   podarMencoes: vi.fn((_texto: string, m: unknown) => m),
   resolverMencao: vi.fn(() => null),
 }));
@@ -104,6 +124,14 @@ vi.mock("@/lib/messaging/contact-card", () => ({
 // SAI do `handleSubmit`, então cada um vira um placeholder sem comportamento.
 vi.mock("@/components/inbox/composer/ReplyReviewPanel", () => ({
   ReplyReviewPanel: () => null,
+}));
+// Os dois lados da assistência viram placeholders aqui: este arquivo mede o
+// corpo que SAI do `handleSubmit`, e o `DraftReplyButton` real traria uma
+// `useMutation` (e o `QueryClient` que este arquivo não monta) para dentro da
+// medição. A decisão de qual dos dois aparece — com o painel e o botão REAIS —
+// é medida em `Composer.sugestao.test.tsx`.
+vi.mock("@/components/inbox/composer/DraftReplyButton", () => ({
+  DraftReplyButton: () => null,
 }));
 vi.mock("@/components/inbox/composer/TemplateMenu", () => ({
   resolveSlash: (text: string) => {
@@ -179,6 +207,57 @@ beforeEach(() => {
   sendMutate.mockReset();
   noteMutate.mockReset();
   toastWarning.mockReset();
+});
+
+describe("reply selection while a send is pending", () => {
+  const message = (id: string) => ({ id, body: id, direction: "inbound" as const, type: "text", metadata: {} });
+
+  function Editor({ quoted = true }: { quoted?: boolean }) {
+    const [reply, setReply] = useState(quoted ? message("first") : null);
+    return (
+      <>
+        <button onClick={() => setReply(message("second"))}>Choose another message</button>
+        <Composer conversationId="conv-1" respondendo={reply} onCancelarResposta={() => setReply(null)} />
+      </>
+    );
+  }
+
+  function settle(result: "success" | "citacao_apagada") {
+    const callbacks = sendMutate.mock.calls[0]![1];
+    act(() => {
+      if (result === "success") callbacks.onSuccess();
+      else callbacks.onError(new ApiError(422, result, undefined, "request-1"));
+    });
+  }
+
+  it.each(["success", "citacao_apagada"] as const)("preserves a later selection on %s", async (result) => {
+    render(<Editor />);
+    await enviarDigitando("A");
+    expect(sendMutate.mock.calls[0]![0].reply_to_message_id).toBe("first");
+    fireEvent.click(screen.getByText("Choose another message"));
+    settle(result);
+
+    expect(screen.getByText("second")).toBeInTheDocument();
+    await enviarDigitando("B");
+    expect(sendMutate.mock.calls[1]![0].reply_to_message_id).toBe("second");
+  });
+
+  it.each(["success", "citacao_apagada"] as const)("clears the original selection on %s", async (result) => {
+    render(<Editor />);
+    await enviarDigitando("A");
+    settle(result);
+    expect(screen.queryByText("first")).toBeNull();
+    expect(screen.getByRole("textbox")).toHaveValue(result === "success" ? "" : "A");
+  });
+
+  it("keeps a quote chosen during an unquoted send until explicitly canceled", async () => {
+    render(<Editor quoted={false} />);
+    await enviarDigitando("A");
+    fireEvent.click(screen.getByText("Choose another message"));
+    settle("success");
+    fireEvent.click(screen.getByLabelText("Cancelar resposta"));
+    expect(screen.queryByText("second")).toBeNull();
+  });
 });
 
 describe("curinga DIGITADO interpola no envio (#2891)", () => {
@@ -307,5 +386,79 @@ describe("o que o conserto NÃO muda (preservado, medido)", () => {
 
     expect(sendMutate).toHaveBeenCalledTimes(1);
     expect(sendMutate.mock.calls[0]![0]).toMatchObject({ conversation_id: "conv-2", body: "Oi Ana" });
+  });
+});
+
+/**
+ * No celular a tecla de retorno do teclado virtual é a de QUEBRAR LINHA — é o
+ * que o próprio WhatsApp faz, e o atendente que escreve "Oi!⏎Tudo bem?" não
+ * espera ver meia mensagem sair. Quem envia, no toque, é o botão.
+ *
+ * O ponteiro é lido NO KEYDOWN (e não no render), para o servidor e o
+ * navegador desenharem a mesma coisa. jsdom não tem `matchMedia`: o dublê
+ * abaixo é a única forma de o caso existir.
+ */
+describe("Enter no toque quebra linha; quem envia é o botão (F2)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function ponteiro(grosso: boolean) {
+    vi.stubGlobal(
+      "matchMedia",
+      (q: string) => ({ matches: grosso && q.includes("coarse"), media: q }) as MediaQueryList,
+    );
+  }
+
+  it("ponteiro grosso: Enter NÃO envia e não é cancelado (o navegador quebra a linha)", () => {
+    ponteiro(true);
+    renderComposer({ contactName: "Rafael Melgaço" });
+    const campo = screen.getByRole("textbox");
+    fireEvent.change(campo, { target: { value: "linha 1" } });
+    const naoCancelado = fireEvent.keyDown(campo, { key: "Enter" });
+    expect(naoCancelado).toBe(true);
+    expect(sendMutate).not.toHaveBeenCalled();
+  });
+
+  it("ponteiro grosso + Ctrl+Enter ou Cmd+Enter envia", () => {
+    ponteiro(true);
+    renderComposer({ contactName: "Rafael Melgaço" });
+    const campo = screen.getByRole("textbox");
+    fireEvent.change(campo, { target: { value: "oi" } });
+    fireEvent.keyDown(campo, { key: "Enter", ctrlKey: true });
+    fireEvent.change(campo, { target: { value: "de novo" } });
+    fireEvent.keyDown(campo, { key: "Enter", metaKey: true });
+    expect(sendMutate).toHaveBeenCalledTimes(2);
+  });
+
+  it("ponteiro fino: Enter continua enviando, como sempre", () => {
+    ponteiro(false);
+    renderComposer({ contactName: "Rafael Melgaço" });
+    const campo = screen.getByRole("textbox");
+    fireEvent.change(campo, { target: { value: "oi" } });
+    const naoCancelado = fireEvent.keyDown(campo, { key: "Enter" });
+    expect(naoCancelado).toBe(false);
+    expect(sendMutate).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * As medidas de verdade (px por `getComputedStyle`/`getBoundingClientRect`)
+ * vivem no e2e `atender-pelo-celular.spec.ts`; jsdom não aplica CSS. Aqui fica
+ * a guarda barata de que as classes que produzem essas medidas não voltaram.
+ */
+describe("campo e alvos pensados para o toque (F2)", () => {
+  it("o campo usa 16px abaixo do md (o iPhone não amplia a página) e 44px de altura", () => {
+    renderComposer({ contactName: "Rafael Melgaço" });
+    const campo = screen.getByRole("textbox");
+    expect(campo.className).toMatch(/(^|\s)text-base(\s|$)/);
+    expect(campo.className).toContain("md:text-sm");
+    expect(campo.className).toMatch(/(^|\s)min-h-11(\s|$)/);
+  });
+
+  it("o botão Enviar não fixa h-9: herda os 44px do size=icon abaixo do lg", () => {
+    renderComposer({ contactName: "Rafael Melgaço" });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "oi" } });
+    const enviar = screen.getByRole("button", { name: /enviar/i });
+    expect(enviar.className).not.toMatch(/(^|\s)h-9(\s|$)/);
+    expect(enviar.className).toContain("h-11");
   });
 });

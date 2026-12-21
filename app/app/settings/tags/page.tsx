@@ -25,20 +25,42 @@
  * as regras dos agentes. Mesmo gate do roteamento de filas — configuração, não
  * atendimento.
  */
+import { z } from "zod";
+import { PaginacaoDeTags } from "./_paginacao";
+import { janelaDeTags } from "./_janela";
+import { CabecalhoDaSubTela } from "@/components/settings/CabecalhoDaSubTela";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { tagsPageQuerySchema, tagsPageResultSchema } from "@/lib/schemas/tags";
 import { redirect } from "next/navigation";
 
 import { requireAuth, resolveActiveOrg } from "@/lib/auth/server";
 import { ROLE_RANK } from "@/lib/auth/types";
 import { traduzir } from "@/lib/i18n/dicionario";
+import { tagDeContatoNovoDaOrg, tagsDaEquipeDaOrg, tagsInternasDaOrg } from "@/lib/schemas/settings";
 import type { LinhaDeVocabulario } from "@/lib/schemas/tags";
 import { createClient } from "@/lib/supabase/server";
 
 import { PainelDeTags } from "./_painel";
+import { TagDeContatoNovoForm } from "./_tag-de-contato-novo-form";
+import { TagsInternasForm } from "./_tags-internas-form";
 
 export const metadata = { title: "Tags" };
 export const dynamic = "force-dynamic";
 
-export default async function TagsPage() {
+const queryDaTela = tagsPageQuerySchema.extend({
+  tamanho: z.coerce
+    .number()
+    .refine((v) => [20, 50, 100].includes(v))
+    .default(20),
+  ordem: z.enum(["asc", "desc"]).default("asc"),
+});
+export default async function TagsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ page?: string; busca?: string; tamanho?: string; ordem?: string }>;
+}) {
+  const query = queryDaTela.safeParse(await searchParams);
   const user = await requireAuth();
   const activeOrg = await resolveActiveOrg(user);
   if (!activeOrg) redirect("/app");
@@ -61,33 +83,125 @@ export default async function TagsPage() {
   // organização vem da RLS e do `p_org` da sessão. Ler com o admin client aqui
   // mostraria o vocabulário de qualquer tenant se alguém trocasse o id.
   const supabase = await createClient();
-  const { data, error } = await supabase.rpc("fn_vocabulario_de_tags", {
-    p_org: activeOrg.orgId,
-  });
+  // A função retorna a ordenação ascendente. Para Z→A, calculamos o corte do
+  // fim da lista e invertemos apenas a fatia, sem ordenar só a página atual.
+  const contagem = query.success
+    ? await supabase.rpc("fn_vocabulario_de_tags_pagina", {
+        p_org: activeOrg.orgId,
+        p_busca: query.data.busca,
+        p_offset: 0,
+        p_limit: 1,
+      })
+    : { data: null, error: { message: "invalid_query" } };
+  const primeira = tagsPageResultSchema.safeParse(contagem.data);
+  const total = primeira.success ? primeira.data.total : 0;
+  const tamanho = query.success ? query.data.tamanho : 20;
+  const ordem = query.success ? query.data.ordem : "asc";
+  const janela = janelaDeTags(total, query.success ? query.data.page : 1, tamanho, ordem);
+  const consulta =
+    query.success && !contagem.error && primeira.success && janela.quantidade > 0
+      ? await supabase.rpc("fn_vocabulario_de_tags_pagina", {
+          p_org: activeOrg.orgId,
+          p_busca: query.data.busca,
+          p_offset: janela.offset,
+          p_limit: janela.quantidade,
+        })
+      : { data: primeira.success ? { ...primeira.data, items: [] } : null, error: contagem.error };
+  const result = tagsPageResultSchema.safeParse(consulta.data);
+  const error = contagem.error ?? consulta.error;
+  const pageNumber = janela.pagina;
+  const search = query.success ? query.data.busca : "";
+  const linhas =
+    result.success && ordem === "desc"
+      ? [...result.data.items].reverse()
+      : result.success
+        ? result.data.items
+        : [];
+
+  // A lista de contato interno (#2353) lê o `settings` da própria organização
+  // pela SESSÃO: a policy `orgs_select` isola a linha, e o admin client aqui
+  // mostraria o settings de qualquer tenant se alguém trocasse o id.
+  const { data: linhaDaOrganizacao } = await supabase
+    .from("organizations")
+    .select("settings")
+    .eq("id", activeOrg.orgId)
+    .maybeSingle();
+  const tagsInternas = tagsInternasDaOrg(
+    (linhaDaOrganizacao as { settings?: unknown } | null)?.settings,
+  );
+  // #3534: a lista da equipe sai da MESMA leitura de `settings`, com a mesma
+  // régua de normalização — só muda a chave lida.
+  const tagsDaEquipe = tagsDaEquipeDaOrg(
+    (linhaDaOrganizacao as { settings?: unknown } | null)?.settings,
+  );
+  // Doc 436: a tag da ficha nova sai da MESMA leitura de `settings`.
+  const tagDeContatoNovo = tagDeContatoNovoDaOrg(
+    (linhaDaOrganizacao as { settings?: unknown } | null)?.settings,
+  );
 
   const idioma = user.idioma;
   const t = (texto: string) => traduzir(texto, idioma);
 
   return (
-    <div className="flex h-full flex-col gap-6 overflow-y-auto p-6">
-      <header>
-        <h1 className="text-2xl font-semibold tracking-tight">{t("Tags")}</h1>
+    <div className="flex h-full flex-col gap-6 overflow-y-auto md:p-6">
+      <CabecalhoDaSubTela titulo={t("Tags")} idioma={idioma}>
         <p className="max-w-2xl text-sm text-muted-foreground">
           {t(
             "As etiquetas que os agentes, o Inbox e o funil usam nesta organização. Renomear ou juntar corrige também as regras de agente que escrevem a etiqueta, na mesma operação.",
           )}
         </p>
-      </header>
+      </CabecalhoDaSubTela>
 
-      {error ? (
+      <form method="get" className="flex max-w-xl items-center gap-2">
+        <Input
+          name="busca"
+          aria-label={t("Buscar etiquetas")}
+          placeholder={t("Buscar etiquetas")}
+          defaultValue={search}
+          maxLength={60}
+        />
+        <input type="hidden" name="tamanho" value={tamanho} />
+        <input type="hidden" name="ordem" value={ordem} />
+        <Button type="submit">{t("Buscar")}</Button>
+      </form>
+      {error || !result.success ? (
         // A falha NÃO vira lista vazia: "nenhuma etiqueta" e "não consegui ler"
         // levam o operador a decisões opostas (uma convida a criar tudo de novo).
         <div className="rounded-md border border-destructive/40 bg-destructive/10 p-4 text-sm">
           {t("Não foi possível carregar as etiquetas agora. Recarregue a página.")}
         </div>
       ) : (
-        <PainelDeTags tags={(data ?? []) as LinhaDeVocabulario[]} idioma={idioma} />
+        <>
+          {total === 0 ? (
+            <p>{t("Nenhuma etiqueta encontrada.")}</p>
+          ) : (
+            <PainelDeTags
+              key={pageNumber + ":" + search + ":" + ordem + ":" + tamanho}
+              tags={linhas as LinhaDeVocabulario[]}
+              idioma={idioma}
+              paginado
+            />
+          )}
+          {total > 0 && (
+            <PaginacaoDeTags
+              pagina={pageNumber}
+              total={total}
+              tamanho={tamanho}
+              busca={search}
+              ordem={ordem}
+            />
+          )}
+        </>
       )}
+
+      {/* #2353: a lista de contato interno não depende do vocabulário (que pode
+          ter falhado acima) — vive em `settings` e é independente dele. */}
+      <TagsInternasForm tags={tagsInternas} idioma={idioma} />
+      {/* #3534: a lista da EQUIPE, ao lado e não no lugar da interna. Contato
+          aqui continua sendo atendido; o que ele não tem é repasse por clima. */}
+      <TagsInternasForm tags={tagsDaEquipe} idioma={idioma} variante="equipe" />
+      {/* Doc 436: a tag que a ficha NOVA recebe ao nascer. Desligada de fábrica. */}
+      <TagDeContatoNovoForm tag={tagDeContatoNovo} idioma={idioma} />
     </div>
   );
 }

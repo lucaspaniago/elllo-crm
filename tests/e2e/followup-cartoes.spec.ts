@@ -27,6 +27,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { expect, test, type Page } from "./helpers/test";
+import { conferirAlvoDoCanvas } from "./utils/alvo-do-canvas";
 
 import { zoomAte } from "./utils/canvas-do-fluxo";
 
@@ -125,21 +126,70 @@ async function moverNo(page: Page, nodeId: string, x: number, y: number): Promis
   expect(perto(box), `o nó ${nodeId} não chegou a (${x}, ${y}): está em ${JSON.stringify(box)}`).toBe(true);
 }
 
+/**
+ * Liga duas bolinhas por arrasto e CONFERE que a aresta NASCEU.
+ *
+ * Isto não é zelo: é a mesma conferência que `moverNo` faz para o nó, aplicada
+ * à ligação, e pela mesma razão medida. Um gesto de ponteiro que o React Flow
+ * não recebe (o runner engasga no meio do movimento) não falha onde aconteceu —
+ * falha 40 linhas adiante, no Publicar, porque o grafo ficou sem a aresta que o
+ * publish exige. No run 35380905636 (parte 3, 26 min de job) este arquivo foi o
+ * único vermelho, e a mensagem era "o toast «Fluxo publicado.» não apareceu":
+ * o sintoma de um problema que não existia no produto.
+ *
+ * ⚠️ A conferência já existiu e foi RETIRADA em `708027af5b`, junto com o resto
+ * de `d2be226759`, com o argumento de que a causa raiz — o salto de zoom do
+ * canvas — tinha sido consertada na main (`12d79edf0`). Só que o salto de zoom
+ * explica o NÓ parar no lugar errado, que é exatamente o que `moverNo` confere
+ * (e cujo comentário mede: alvo (1288, 679), parou em (1210, 405)). Ele não
+ * explica o ponteiro não entregar o último movimento antes do `mouseUp`: isso é
+ * taxa de eventos, outro fenômeno, com outro conserto. Enquanto a contagem de
+ * arestas não for conferida, um gesto perdido continua chegando como "o publish
+ * RECUSOU o fluxo", que acusa o produto por um defeito do instrumento. Foi por
+ * isso que a issue #1218 pediu a causa: um vermelho que mente custa a rodada
+ * inteira, e ensina a re-rodar.
+ *
+ * Duas tentativas, e a segunda com o dobro de passos. Duas é o TETO porque
+ * arrastar de novo numa aresta que já nasceu (devagar, depois do `mouseUp`)
+ * criaria uma aresta DUPLICADA e o teste reprovaria por excesso, dizendo o
+ * contrário do que aconteceu — daí a contagem ser conferida ANTES de cada
+ * tentativa, e não só depois da primeira.
+ */
 async function ligar(page: Page, origem: string, destino: string, ramo?: string): Promise<void> {
   const seletor = ramo
     ? `.react-flow__node[data-id="${origem}"] .react-flow__handle.source[data-handleid="${ramo}"]`
     : `.react-flow__node[data-id="${origem}"] .react-flow__handle.source`;
-  const source = page.locator(seletor).first();
-  const target = page.locator(`.react-flow__node[data-id="${destino}"] .react-flow__handle.target`);
-  const sBox = await source.boundingBox();
-  const tBox = await target.boundingBox();
-  if (!sBox || !tBox) throw new Error(`handle não encontrado: ${origem}[${ramo}] -> ${destino}`);
-  await page.mouse.move(sBox.x + sBox.width / 2, sBox.y + sBox.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(sBox.x + sBox.width / 2 + 5, sBox.y + sBox.height / 2 + 5, { steps: 3 });
-  await page.mouse.move(tBox.x + tBox.width / 2, tBox.y + tBox.height / 2, { steps: 12 });
-  await page.mouse.up();
-  await page.waitForTimeout(200);
+  const arestas = page.locator(".react-flow__edge");
+  const antes = await arestas.count();
+
+  for (const passos of [12, 24]) {
+    if ((await arestas.count()) > antes) return;
+    const source = page.locator(seletor).first();
+    const target = page.locator(`.react-flow__node[data-id="${destino}"] .react-flow__handle.target`);
+    const sBox = await source.boundingBox();
+    const tBox = await target.boundingBox();
+    if (!sBox || !tBox) throw new Error(`handle não encontrado: ${origem}[${ramo}] -> ${destino}`);
+    await page.mouse.move(sBox.x + sBox.width / 2, sBox.y + sBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(sBox.x + sBox.width / 2 + 5, sBox.y + sBox.height / 2 + 5, { steps: 3 });
+    await page.mouse.move(tBox.x + tBox.width / 2, tBox.y + tBox.height / 2, { steps: passos });
+    await page.mouse.up();
+    try {
+      await expect(
+        arestas,
+        `a ligação ${origem}[${ramo ?? "saída única"}] → ${destino} não virou aresta`,
+      ).toHaveCount(antes + 1, { timeout: 8_000 });
+      return;
+    } catch {
+      // segunda tentativa; se ela também não criar a aresta, o erro abaixo diz
+      // exatamente o que faltou, em vez de reaparecer como recusa do Publicar.
+    }
+  }
+  throw new Error(
+    `a ligação ${origem}[${ramo ?? "saída única"}] → ${destino} não virou aresta em duas ` +
+      `tentativas (o canvas continua com ${antes}) — o gesto não chegou ao React Flow, ` +
+      `e a falha do Publicar logo abaixo seria do instrumento, não do produto`,
+  );
 }
 
 /**
@@ -426,5 +476,105 @@ test.describe("o cartão do nó diz o que o motor faz", () => {
     await page.goto(`/app/ai/followups/${flowId}`);
     await expect(page.locator(".react-flow")).toBeVisible({ timeout: PRAZO });
     await page.screenshot({ path: path.join(ARTIFACTS_DIR, "cartoes-03-dois-leads-duas-saidas.png"), fullPage: true });
+  });
+});
+
+for (const largura of [1280, 375]) {
+  test.describe(`rascunho no canvas de ${largura}px`, () => {
+    test.use({ viewport: { width: largura, height: 812 }, hasTouch: largura === 375 });
+
+    test("arrastar, salvar e reabrir conserva a posição e o traçado é só do navegador", async ({ page }) => {
+      await login(page, creds.users.manager!.email);
+      const id = await novoFluxo(page, `E2E posição ${largura} ${Date.now()}`);
+      try {
+        // O rascunho exige pelo menos dois nós para ser salvo.
+        for (const tipo of ["trigger", "wait"]) {
+          if (largura === 375) await page.getByRole("button", { name: "Adicionar nó", exact: true }).click();
+          await page.getByTestId(`palette-add-${tipo}`).filter({ visible: true }).click();
+        }
+        const [gatilho] = await idPorPrefixo(page, "trigger");
+        if (!gatilho) throw new Error("O gatilho adicionado não apareceu.");
+        const no = page.locator(`.react-flow__node[data-id="${gatilho}"]`);
+        const caixa = await no.boundingBox();
+        if (!caixa) throw new Error("O gatilho não tem área na tela.");
+        const posicao = () => no.evaluate((el) => getComputedStyle(el).transform);
+        const antes = await posicao();
+        await moverNo(page, gatilho, caixa.x + caixa.width / 2 + 30, caixa.y + 65);
+        const movida = await posicao();
+        expect(movida).not.toEqual(antes);
+        const salvar = page.getByRole("button", { name: "Salvar", exact: true });
+        const [gravacao] = await Promise.all([
+          page.waitForResponse((res) =>
+            res.request().method() === "PATCH" && new URL(res.url()).pathname === `/api/v1/ai/followup-flows/${id}`,
+          ),
+          salvar.click(),
+        ]);
+        expect(gravacao.status(), "o servidor deve aceitar o rascunho antes de conferir o botão").toBe(200);
+        await expect(salvar).toBeDisabled();
+        const estilo = page.getByRole("button", { name: /Linhas do canvas/ });
+        await estilo.click();
+        await expect(estilo).toHaveAccessibleName(/Linhas do canvas: Curva suave/);
+        await expect(salvar).toBeDisabled();
+        await page.reload();
+        await expect(no).toBeVisible();
+        await expect.poll(posicao).toEqual(movida);
+        await expect(estilo).toHaveAccessibleName(/Linhas do canvas: Curva suave/);
+      } finally {
+        await page.request.delete(`/api/v1/ai/followup-flows/${id}`);
+      }
+    });
+  });
+}
+
+test.describe("barra e zoom do follow-up no celular", () => {
+  test.setTimeout(120_000);
+  test.use({ viewport: { width: 375, height: 667 }, hasTouch: true });
+
+  test("exibe Salvar e Publicar inteiros nas três larguras e mantém o zoom acessível ao girar", async ({ page }) => {
+    await login(page, creds.users.manager!.email);
+    const id = await novoFluxo(page, `E2E barra do follow-up ${Date.now()}`);
+    try {
+      const adicionar = page.getByRole("button", { name: "Adicionar nó", exact: true });
+      const salvar = page.getByRole("button", { name: "Salvar", exact: true });
+      const publicar = page.getByRole("button", { name: "Publicar", exact: true });
+      for (const tipo of ["trigger", "wait"]) {
+        await adicionar.click();
+        await page.getByTestId(`palette-add-${tipo}`).filter({ visible: true }).click();
+      }
+      await expect(salvar).toBeEnabled();
+
+      for (const [width, height] of [[320, 568], [360, 640], [375, 667]] as const) {
+        await test.step(`Barra em ${width} px`, async () => {
+          await page.setViewportSize({ width, height });
+          await conferirAlvoDoCanvas(salvar);
+          await conferirAlvoDoCanvas(publicar);
+          await expect.poll(() => publicar.evaluate((botao) => {
+            const barra = botao.parentElement!;
+            return barra.scrollWidth - barra.clientWidth;
+          }), { message: "A linha de publicação precisa caber na tela" }).toBeLessThanOrEqual(1);
+          await conferirAlvoDoCanvas(adicionar);
+          await expect.poll(() => page.evaluate(() =>
+            document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          )).toBeLessThanOrEqual(1);
+        });
+      }
+
+      await page.setViewportSize({ width: 568, height: 320 });
+      const ampliar = page.locator(".react-flow__controls-zoomin");
+      await conferirAlvoDoCanvas(ampliar);
+      await conferirAlvoDoCanvas(page.locator(".react-flow__controls-fitview"));
+      await ampliar.click();
+
+      await page.setViewportSize({ width: 1280, height: 720 });
+      const espera = page.locator('.react-flow__node[data-id^="wait-"]');
+      await conferirAlvoDoCanvas(espera);
+      await espera.click();
+      const painel = page.getByTestId("node-config-sheet");
+      await expect(painel).toBeInViewport({ ratio: 1 });
+      await conferirAlvoDoCanvas(painel.getByRole("button", { name: "Fechar", exact: true }));
+    } finally {
+      const remocao = await page.request.delete(`/api/v1/ai/followup-flows/${id}`);
+      expect(remocao.ok()).toBe(true);
+    }
   });
 });

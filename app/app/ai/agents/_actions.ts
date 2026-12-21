@@ -13,11 +13,16 @@ import { randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 
 import { audit } from "@/lib/audit";
-import { loadAuthUser, resolveActiveOrg } from "@/lib/auth/server";
+import { loadAuthUser, mfaEmDivida, resolveActiveOrg } from "@/lib/auth/server";
+import { supportWriteError } from "@/lib/impersonate/support";
 import { ROLE_RANK } from "@/lib/auth/types";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { Role } from "@/lib/auth/types";
 import { duplicateAgentWithVersion } from "@/lib/ai/agents/duplicate";
+import {
+  CODIGO_NOME_DE_AGENTE_EM_USO,
+  ehNomeDeAgenteRepetido,
+} from "@/lib/ai/agents/nome-repetido";
 
 const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -31,10 +36,18 @@ type AdminGuard =
 async function ensureAdmin(): Promise<AdminGuard> {
   const authUser = await loadAuthUser();
   if (!authUser) return { kind: "fail", result: { ok: false, error: "unauthenticated" } };
+  if (supportWriteError(authUser.support)) {
+    return { kind: "fail", result: { ok: false, error: "forbidden_role" } };
+  }
   const activeOrg = await resolveActiveOrg(authUser);
   if (!activeOrg) return { kind: "fail", result: { ok: false, error: "forbidden_tenant" } };
   if (ROLE_RANK[activeOrg.role] < ROLE_RANK.admin) {
     return { kind: "fail", result: { ok: false, error: "forbidden_role" } };
+  }
+  // Administração de agente é escrita de dono: o segundo fator cadastrado vale
+  // aqui como vale na chave da IA e nas settings.
+  if (await mfaEmDivida()) {
+    return { kind: "fail", result: { ok: false, error: "mfa_required" } };
   }
   return { kind: "ok", authUser, activeOrg };
 }
@@ -198,7 +211,13 @@ export async function renameAgentAction(id: string, name: string): Promise<Actio
     .update({ name: trimmed, updated_at: new Date().toISOString() })
     .eq("id", id)
     .eq("organization_id", activeOrg.orgId);
-  if (error) return { ok: false, error: "internal_error", message: error.message };
+  if (error) {
+    // Renomear para um nome já usado na organização fura o mesmo índice
+    // `ai_agents_name_unique` da criação (#3952): o diálogo marca o campo com a
+    // frase em vez de dizer "Falha: internal_error".
+    if (ehNomeDeAgenteRepetido(error)) return { ok: false, error: CODIGO_NOME_DE_AGENTE_EM_USO };
+    return { ok: false, error: "internal_error", message: error.message };
+  }
 
   void audit({
     action: "ai_agent.updated",

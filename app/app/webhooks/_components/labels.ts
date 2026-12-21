@@ -3,6 +3,8 @@
  * de atividade (UI-T4) importa os mesmos mapas, nunca redeclara os textos.
  */
 import type { TRIGGER_EVENTS } from "@/lib/schemas/webhooks";
+import type { ModuloOpcional } from "@/lib/instalacao/modulos";
+import type { CapacidadeDaOrganizacao } from "@/lib/organizacao/capacidades";
 
 export type TriggerEvent = (typeof TRIGGER_EVENTS)[number];
 export type ActionType =
@@ -11,11 +13,27 @@ export type ActionType =
   | "send_email"
   | "send_ai_message"
   | "add_tag"
+  | "remove_tag"
   | "assign_owner"
   | "call_webhook"
   | "start_message_flow"
   | "create_task"
-  | "apply_task_plan";
+  | "apply_task_plan"
+  // #3727 — grava a data do comparecimento num campo de data do negócio; quem
+  // conta os dias é a regra do gatilho de data do funil (#989).
+  | "set_lead_date_field"
+  // #2642 — o único destino que não é o lead: a EQUIPE.
+  | "notify_team"
+  // #3881 — a automação escolhe a FILA da conversa (módulo `setores`).
+  | "define_sector"
+  // A pesquisa de satisfação aberta por uma regra (o check-out do hotel, o
+  // fim da consulta): a resposta volta como o gatilho `satisfaction.rated`.
+  | "request_satisfaction"
+  // #5619 — arquiva a conversa do contato (o funil não é tocado).
+  | "archive_conversation"
+  // #5932 — a DM para quem comentou a palavra-chave no Instagram. Só o texto é
+  // configuração; a conta é a que recebeu o comentário.
+  | "reply_private_comment";
 
 export const TRIGGER_LABELS: Record<TriggerEvent, string> = {
   "lead.created": "Quando entrar um contato novo (webhook)",
@@ -62,6 +80,39 @@ export const TRIGGER_LABELS: Record<TriggerEvent, string> = {
   // funil) ficam embaixo, na configuração da regra.
   "lead.silent_for": "Quando ficar N dias sem mensagem",
   "lead.stage_stale": "Quando um lead ficar N dias na mesma etapa",
+  // #1749 — "negócio alterado". A frase diz o FATO (a edição do negócio) e não
+  // "negócio atualizado", que sugeriria qualquer escrita do sistema: o evento
+  // nasce só do PATCH de edição do negócio, e o detalhe do que mudou vai na
+  // condição, embaixo.
+  "lead.updated": "Quando um negócio for alterado",
+  // #4365 — a frase diz o DESFECHO para quem ligou ("não for atendida"), que é
+  // o fato que a regra escuta. "Recebida" separa da ligação FEITA que ninguém
+  // atendeu — essa não é perdida, e não dispara este gatilho.
+  "voice_call.missed": "Quando uma ligação recebida não for atendida",
+  // A nota da pesquisa de satisfação — a do encerramento ou a pedida por
+  // automação (`request_satisfaction`). O valor fica em `event.nota`.
+  "satisfaction.rated": "Quando o cliente responder a nota de 1 a 5",
+  // Hotelaria (T5): a frase diz o que aconteceu NA ESTADIA, do jeito que a
+  // recepção fala — o status canônico do PMS fica por trás.
+  "hotelaria.reserva_confirmada": "Quando uma reserva for confirmada",
+  "hotelaria.checkin": "Quando o hóspede fizer check-in",
+  "hotelaria.checkout": "Quando o hóspede fizer check-out",
+  "hotelaria.reserva_cancelada": "Quando uma reserva for cancelada",
+  "hotelaria.nao_compareceu": "Quando o hóspede não comparecer",
+  "hotelaria.datas_alteradas": "Quando as datas da reserva mudarem",
+  "hotelaria.data_da_estadia": "Alguns dias antes ou depois da chegada ou da saída",
+  // #4900 — o CASO da Central. A frase diz o FATO que o operador conhece ("um
+  // caso"), e não "escalação" nem "agent_case": quem monta a regra vê o caso na
+  // tela de atendimento. O desfecho (resolvido, cancelado, passado adiante) não
+  // entra na frase porque é CONDIÇÃO (`event.status`), e a mesma regra serve aos
+  // três se o operador não filtrar.
+  "ai.case_opened": "Quando a Central abrir um caso",
+  "ai.case_closed": "Quando a Central encerrar um caso",
+
+  // #4075 — o fato novo vem de FORA do CRM (comentário num post do Instagram):
+  // a frase diz o canal e o ato, e o post/palavra ficam na configuração logo
+  // abaixo. "Palavra-chave" é o termo que quem compra o produto usa.
+  "instagram.comment": "Quando alguém comentar uma palavra-chave num post do Instagram",
 };
 
 export const ACTION_LABELS: Record<ActionType, string> = {
@@ -72,6 +123,7 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   send_email: "Enviar e-mail",
   send_ai_message: "Mensagem escrita pela IA",
   add_tag: "Adicionar tag",
+  remove_tag: "Tirar tag",
   assign_owner: "Atribuir a um atendente",
   call_webhook: "Avisar outro sistema (webhook)",
   start_message_flow: "Iniciar fluxo de mensagem",
@@ -80,4 +132,82 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   // #1752 — a SEQUÊNCIA em vez do lembrete único: aplica um plano salvo em
   // Tarefas › Planos ao negócio, criando as N tarefas de uma vez e na ordem.
   apply_task_plan: "Aplicar um plano de tarefas ao negócio",
+  // #3727 — a ação que não fala com ninguém e não espera: ela GRAVA a data do
+  // atendimento, e quem conta os dias é a regra do gatilho de data do funil.
+  // A frase diz o dado e o destino, que é o que quem monta a regra escolhe.
+  set_lead_date_field: "Gravar a data do atendimento num campo do negócio",
+  // #2642 — o único destino que não é o lead. A frase diz "equipe" e não
+  // "WhatsApp" porque quem recebe é o WhatsApp cadastrado em Avisos, e quem
+  // lê a lista precisa saber que quem recebe é GENTE DA CASA, não o cliente.
+  notify_team: "Mensagem para a equipe (resumo do negócio ganho)",
+  // #3881 — a frase diz o que muda na operação (a conversa passa a ser
+  // distribuída para quem atende aquele setor) e não fala em "sector_id".
+  define_sector: "Definir o setor da conversa",
+  // A frase diz o que o CLIENTE recebe — uma pergunta de nota —, não "pesquisa".
+  request_satisfaction: "Pedir nota de 1 a 5 ao cliente",
+  // #5619 — a frase diz o GESTO e o alcance: arquiva a conversa, não o card.
+  archive_conversation: "Arquivar a conversa do cliente (o negócio não muda de etapa)",
+  // #5932 — "no privado" é o que separa esta ação da resposta pública no post,
+  // que a issue deixou de fora. A frase diz quem recebe ("quem comentou").
+  reply_private_comment: "Responder no privado a quem comentou",
 };
+
+/** O único gatilho que carrega os ids que a resposta privada precisa (#5932). */
+export const GATILHO_DA_RESPOSTA_PRIVADA: TriggerEvent = "instagram.comment";
+
+/**
+ * #3881 — ação que só existe com um módulo opcional ligado. O seletor
+ * "Adicionar ação" e a paleta do canvas não a oferecem com o módulo desligado
+ * (o padrão de toda instalação); uma regra que JÁ a grava continua mostrando a
+ * caixa, porque o que está salvo não some da tela.
+ */
+const MODULO_DA_ACAO: Partial<Record<ActionType, ModuloOpcional>> = { define_sector: "setores" };
+
+export function acaoOferecida(
+  tipo: ActionType,
+  modulosLigados: readonly string[] | undefined,
+  gatilho?: TriggerEvent | "",
+  capacidadesLigadas?: readonly string[],
+): boolean {
+  const modulo = MODULO_DA_ACAO[tipo];
+  if (modulo && !(modulosLigados ?? []).includes(modulo)) return false;
+  // #5932 — a resposta privada depende dos ids do comentário E de uma conta
+  // social conectada. Sem o gatilho certo (o canvas desta entrega não o passa,
+  // de propósito) ou sem a capacidade, ela não é oferecida. A regra JÁ salva
+  // continua abrindo: o que some é a opção de ADICIONAR.
+  if (tipo === "reply_private_comment") {
+    return gatilho === GATILHO_DA_RESPOSTA_PRIVADA && (capacidadesLigadas ?? []).includes("rede_social");
+  }
+  return true;
+}
+
+/**
+ * #4409 — o gatilho que só dispara com uma capacidade da organização ligada. A
+ * ligação perdida nasce do worker de voz, e quem não usa telefonia (o padrão)
+ * veria uma opção que nunca dispara. Mesmo desenho de `acaoOferecida`: o gatilho
+ * JÁ gravado na regra (`atual`) continua na lista, porque o que está salvo não
+ * some da tela.
+ */
+export const CAPACIDADE_DO_GATILHO: Partial<Record<TriggerEvent, CapacidadeDaOrganizacao>> = {
+  "voice_call.missed": "telefonia",
+  // #4075 — o comentário só chega por uma conta social conectada.
+  "instagram.comment": "rede_social",
+  // Hotelaria (T5): só quem é hotel (módulo instalado + a empresa ligou) vê os
+  // sete. A regra já salva continua aparecendo, como nos irmãos acima.
+  "hotelaria.reserva_confirmada": "hotelaria",
+  "hotelaria.checkin": "hotelaria",
+  "hotelaria.checkout": "hotelaria",
+  "hotelaria.reserva_cancelada": "hotelaria",
+  "hotelaria.nao_compareceu": "hotelaria",
+  "hotelaria.datas_alteradas": "hotelaria",
+  "hotelaria.data_da_estadia": "hotelaria",
+};
+
+export function gatilhoOferecido(
+  ev: TriggerEvent,
+  capacidadesLigadas: readonly string[] | undefined,
+  atual?: string,
+): boolean {
+  const capacidade = CAPACIDADE_DO_GATILHO[ev];
+  return !capacidade || ev === atual || (capacidadesLigadas ?? []).includes(capacidade);
+}

@@ -117,12 +117,43 @@ describe("isolamento entre organizações", () => {
 });
 
 describe("escrita por papel no banco (RLS por operação)", () => {
-  it("viewer e agent não criam empresa; manager cria", () => {
+  // Migration 9370: o piso do INSERT desceu de `manager` para `agent`, para o
+  // Atendente cadastrar o cliente novo sem passar por um Gerente. EXCLUIR segue `manager`.
+  it("viewer não cria empresa nem pessoa; agent e manager criam", () => {
     const criar = (nome: string) =>
       `insert into public.companies (organization_id, trade_name) values ('${GOV_ORG}', '${nome}')`;
+    const criarPessoa = (nome: string) =>
+      `insert into public.people (organization_id, full_name, normalized_name) values ('${GOV_ORG}', '${nome}', lower('${nome}'))`;
     expect(writeCountAs(GOV_VIEWER, criar("pelo viewer"))).toBe(0);
-    expect(writeCountAs(GOV_AGENT_A, criar("pelo agent"))).toBe(0);
+    expect(writeCountAs(GOV_AGENT_A, criar("pelo agent"))).toBe(1);
     expect(writeCountAs(GOV_MANAGER, criar("pelo manager"))).toBe(1);
+    expect(writeCountAs(GOV_VIEWER, criarPessoa("Pelo Viewer"))).toBe(0);
+    expect(writeCountAs(GOV_AGENT_A, criarPessoa("Pelo Agent"))).toBe(1);
+  });
+
+  it("agent não apaga empresa; manager apaga", () => {
+    const apagar = (nome: string) =>
+      `delete from public.companies where organization_id = '${GOV_ORG}' and trade_name = '${nome}'`;
+    expect(writeCountAs(GOV_AGENT_A, apagar("pelo agent"))).toBe(0);
+    expect(writeCountAs(GOV_MANAGER, apagar("pelo agent"))).toBe(1);
+  });
+
+  // Migration 9740 (#6415): o piso do DELETE do vínculo desceu de `manager` para `agent`.
+  // Desfazer o vínculo apaga só a linha da junção; a pessoa e a empresa ficam.
+  it("viewer e quem é de outra organização não desfazem o vínculo; agent desfaz, e pessoa e empresa ficam", () => {
+    const PESSOA_DO_VINCULO = "b2b00000-3333-4000-8000-000000000002";
+    sql(`
+      insert into public.people (id, organization_id, full_name)
+        values ('${PESSOA_DO_VINCULO}', '${GOV_ORG}', 'Ligada por Engano') on conflict (id) do nothing;
+      insert into public.company_people (organization_id, company_id, person_id)
+        values ('${GOV_ORG}', '${EMPRESA}', '${PESSOA_DO_VINCULO}');
+    `);
+    const desfazer = `delete from public.company_people where person_id = '${PESSOA_DO_VINCULO}'`;
+    expect(writeCountAs(GOV_VIEWER, desfazer)).toBe(0);
+    expect(writeCountAs(USER_B, desfazer)).toBe(0);
+    expect(writeCountAs(GOV_AGENT_A, desfazer)).toBe(1);
+    expect(lastLine(sql(`select count(*) from public.people where id = '${PESSOA_DO_VINCULO}';`))).toBe("1");
+    expect(lastLine(sql(`select count(*) from public.companies where id = '${EMPRESA}';`))).toBe("1");
   });
 
   it("viewer não edita a pessoa; agent edita (o PATCH da rota é agent)", () => {
@@ -131,10 +162,14 @@ describe("escrita por papel no banco (RLS por operação)", () => {
     expect(writeCountAs(GOV_AGENT_A, editar)).toBe(1);
   });
 
-  it("agent não escreve no importador; manager escreve", () => {
-    const lote = `insert into public.import_batches (organization_id, filename) values ('${GOV_ORG}', 'x.csv')`;
-    expect(writeCountAs(GOV_AGENT_A, lote)).toBe(0);
-    expect(writeCountAs(GOV_MANAGER, lote)).toBe(1);
+  it("viewer não escreve no importador; agent (A23 parte 2, migration 9635) e manager escrevem", () => {
+    // O lote nasce com o PRÓPRIO autor em `created_by` (a rota sempre grava assim; a policy de
+    // INSERT recusa autor de outra pessoa ou nulo na sessão — ver importacao-dono-e-atendente).
+    const lote = (autor: string) =>
+      `insert into public.import_batches (organization_id, filename, created_by) values ('${GOV_ORG}', 'x.csv', '${autor}')`;
+    expect(writeCountAs(GOV_VIEWER, lote(GOV_VIEWER))).toBe(0);
+    expect(writeCountAs(GOV_AGENT_A, lote(GOV_AGENT_A))).toBe(1);
+    expect(writeCountAs(GOV_MANAGER, lote(GOV_MANAGER))).toBe(1);
   });
 
   it("manager de B não cria empresa em A", () => {
@@ -184,5 +219,34 @@ describe("LGPD: anonimizar o contato alcança pessoa, vínculo e planilha", () =
     expect(
       lastLine(sql(`select legal_name || '|' || email from public.companies where id = '${EMPRESA}';`)),
     ).toBe("Globo LTDA|contato@globo.invariant.test");
+  });
+});
+
+/**
+ * O CNPJ alfanumérico da Receita na COLUNA (#3495). O código passou a aceitar as
+ * 12 posições de dígito ou letra + 2 dígitos verificadores; se o CHECK continuasse
+ * `^\d{14}$`, o documento legítimo morreria no INSERT com 500 — por isso a régua
+ * de banco entra nesta suíte, e não só no teste de texto do schema.
+ */
+describe("normalized_cnpj aceita o CNPJ alfanumérico da Receita (#3495)", () => {
+  const inserir = (nome: string, documento: string) =>
+    sql(`insert into public.companies (organization_id, trade_name, normalized_cnpj)
+           values ('${GOV_ORG}', '${nome}', '${documento}');`);
+
+  it("aceita as 12 posições alfanuméricas em MAIÚSCULA + os 2 dígitos", () => {
+    expect(() => inserir("Alfa", "12ABC34501DE35")).not.toThrow();
+    expect(
+      lastLine(sql(`select count(*) from public.companies where normalized_cnpj = '12ABC34501DE35';`)),
+    ).toBe("1");
+  });
+
+  it("recusa a forma minúscula: a coluna guarda a única forma canônica", () => {
+    expect(() => inserir("Alfa minúscula", "12abc34501de35")).toThrow(
+      /companies_normalized_cnpj_digits/,
+    );
+  });
+
+  it("continua recusando 13 posições — o CHECK segue sendo cerca de formato", () => {
+    expect(() => inserir("Curta", "12ABC34501DE3")).toThrow(/companies_normalized_cnpj_digits/);
   });
 });

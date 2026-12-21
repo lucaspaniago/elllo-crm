@@ -17,7 +17,11 @@
  * frase tem que dizer o que ele faz a respeito. "waha_error" não diz.
  */
 
-const FRASES: Record<string, string> = {
+/**
+ * Exportada para a bolha da conversa poder escrever `t(FRASES_DE_FALHA[codigo])`:
+ * é a forma que a cerca de i18n sabe resolver, e ela cobra o espanhol de cada frase.
+ */
+export const FRASES_DE_FALHA: Record<string, string> = {
   // Sessão do canal fora de WORKING — o número está desconectado.
   channel_session_not_working:
     "O número escolhido não está conectado no momento. Reconecte em Conexões — a mensagem sai sozinha quando ele voltar.",
@@ -35,6 +39,35 @@ const FRASES: Record<string, string> = {
   zernio_error: "O canal recusou o envio. Confira a conexão em Conexões.",
   // Falha do NOSSO Storage ao preparar a mídia — não é do canal.
   storage_sign_failed: "Não conseguimos preparar o arquivo para envio.",
+  // Áudio que chega por URL num canal `opus-only` (#3266): o envio baixa,
+  // converte e grava ANTES do envelope — e quando o link não baixa ou passa do
+  // teto, nada sai (a conversão que falha manda o original, como no Inbox). A frase diz o que aconteceu com o LINK, que é o que o operador pode
+  // corrigir (reenviar o arquivo, publicar de novo).
+  audio_url_indisponivel:
+    "Não conseguimos baixar o áudio deste link. Ele pode ter expirado ou estar fora do ar — o áudio não foi enviado.",
+  audio_url_grande: "O áudio deste link passa do limite de uma nota de voz — o áudio não foi enviado.",
+  // O watchdog desistiu de uma linha parada em `sending`: o canal pode ter
+  // aceitado sem confirmar, então a frase não promete que não saiu.
+  send_timeout: "O WhatsApp não confirmou o envio a tempo. Pode ser que a mensagem tenha chegado.",
+  // O canal aceitou a mensagem e DEPOIS devolveu erro no aviso de entrega
+  // (ack = -1). A frase não promete que não saiu: o aparelho pode ter recebido.
+  ack_error:
+    "O WhatsApp devolveu um erro para esta mensagem depois de aceitá-la. Pode ser que ela tenha chegado; confira na conversa antes de reenviar.",
+  // ─── O número restrito a CONTATOS NOVOS (#5891) ─────────────────────────
+  // 463 = Reachout Timelock, 475 = Message Capping. O status segue WORKING e as
+  // conversas em andamento continuam funcionando — por isso a frase NÃO diz que
+  // a conexão caiu, e não manda reconectar: reiniciar não desfaz a restrição e
+  // é justamente o gesto que piora o quadro.
+  envio_restrito_463:
+    "O WhatsApp bloqueou o envio deste número para contatos novos (código 463 — Reachout Timelock). A sessão segue conectada e as conversas em andamento continuam funcionando. Não reconecte: reiniciar não desfaz a restrição, que se desfaz sozinha.",
+  envio_restrito_475:
+    "A cota de contatos novos deste número acabou (código 475 — Message Capping). A sessão segue conectada e as conversas em andamento continuam funcionando. Não reconecte: reiniciar não devolve a cota, que volta sozinha no próximo ciclo.",
+  // Canal desativado pelo operador (o envio é recusado antes de sair).
+  channel_disabled: "Este número está desativado. Reative em Conexões para enviar.",
+  // Recusas assíncronas da plataforma oficial, gravadas pelo código numérico.
+  "131026": "Este número não tem WhatsApp.",
+  numero_sem_whatsapp: "Este número não tem WhatsApp.",
+  "131047": "A janela de 24 horas fechou. Envie um modelo aprovado ou aguarde o cliente escrever.",
 };
 
 /**
@@ -45,5 +78,5 @@ const FRASES: Record<string, string> = {
  */
 export function fraseDaFalhaDeCanal(codigo: string | null | undefined): string | null {
   if (!codigo) return null;
-  return FRASES[codigo] ?? null;
+  return Object.hasOwn(FRASES_DE_FALHA, codigo) ? FRASES_DE_FALHA[codigo]! : null;
 }

@@ -1,15 +1,18 @@
 "use client";
 import { TituloDaAgenda } from "@/components/agenda/TituloDaAgenda";
 import { AgendasConectadas } from "@/components/agenda/AgendasConectadas";
+import { AgendasDoOutlook } from "@/components/agenda/AgendasDoOutlook";
 import { PrazosDePresenca } from "@/components/agenda/PrazosDePresenca";
 import { AgendaDosColegas } from "@/components/agenda/AgendaDosColegas";
+import type { RegraDosColegasNaAgenda } from "@/lib/agenda/colegas-na-agenda";
 import { MeetComAcessoAberto } from "@/components/agenda/MeetComAcessoAberto";
 import { ClientePelaAgenda } from "@/components/agenda/ClientePelaAgenda";
 import { DiasBloqueados } from "@/components/agenda/DiasBloqueados";
 import { ConfiguracaoDoServico } from "@/components/agenda/ConfiguracaoDoServico";
 
+import { useMoedaDaOrgAtiva } from "@/hooks/auth/AuthProvider";
 import { useT } from "@/hooks/i18n/useT";
-import { parseReaisToCents } from "@/lib/money";
+import { MOEDA_PADRAO, parseReaisToCents } from "@/lib/money";
 
 import * as React from "react";
 import { useRouter } from "next/navigation";
@@ -46,11 +49,21 @@ export interface TipoRow {
   requires_confirmation: boolean;
   is_active: boolean;
   reminder_enabled: boolean;
+  /** Bloco do negócio na descrição do evento do Google (migration 9209). Desligado de fábrica. */
+  levar_dados_do_negocio?: boolean;
   reminder_channel_session_id?: string | null;
+  /** Modelo aprovado para quando a janela de 24 h do cliente fechou (migration 9092). */
+  reminder_meta_template_id?: string | null;
   reminder_minutes_before: number;
   reminder_extra_offsets_minutes: number[] | null;
   reminder_body: string | null;
   reminder_bodies: Record<string, string> | null;
+  /** Texto da entrega do link do Meet. null = a frase de fábrica (#5062). */
+  meeting_delivery_body?: string | null;
+  /** Texto da remarcação do Meet. null = a frase de fábrica (#5062). */
+  meeting_rescheduled_body?: string | null;
+  /** #5154: degraus (minutos) cujo aviso sai sem a linha do link. Vazio = todos levam. */
+  reminder_sem_link_offsets_minutes?: number[] | null;
   default_price_cents: number | null;
 }
 
@@ -118,9 +131,24 @@ type CartaoDeLembrete = {
   quantidade: number;
   unidade: UnidadeDeAntecedencia;
   body: string;
+  /**
+   * A opção por degrau (#5154). Vive no cartão, e não num mapa parallel, para
+   * acompanhar o degrau quando a pessoa muda os minutos ou apaga o aviso.
+   */
+  comLink: boolean;
 };
 
 export interface CanalParaLembrete {
+  id: string;
+  nome: string;
+}
+
+/**
+ * Um modelo aprovado que o lembrete consegue mandar — a página só passa os que
+ * `modeloServeAoLembrete` aceita, com o número dono no rótulo: o modelo só sai
+ * por ele (`lib/agenda/lembrete-por-modelo.ts`).
+ */
+export interface ModeloParaLembrete {
   id: string;
   nome: string;
 }
@@ -129,10 +157,14 @@ function LembreteDoCompromisso({
   tipo,
   canais,
   erroCanais,
+  modelos,
+  erroModelos,
 }: {
   tipo: TipoRow;
   canais: CanalParaLembrete[];
   erroCanais: string | null;
+  modelos: ModeloParaLembrete[];
+  erroModelos: string | null;
 }) {
   const t = useT();
   const [ligado, setLigado] = React.useState(tipo.reminder_enabled);
@@ -142,6 +174,7 @@ function LembreteDoCompromisso({
       reminder_extra_offsets_minutes: tipo.reminder_extra_offsets_minutes,
       reminder_body: tipo.reminder_body,
       reminder_bodies: tipo.reminder_bodies,
+      reminder_sem_link_offsets_minutes: tipo.reminder_sem_link_offsets_minutes,
     }).map((p, i) => {
       const u = deMinutos(p.minutes);
       return {
@@ -149,6 +182,7 @@ function LembreteDoCompromisso({
         quantidade: u.quantidade,
         unidade: u.unidade,
         body: p.body,
+        comLink: p.comLink,
       };
     }),
   );
@@ -182,7 +216,20 @@ function LembreteDoCompromisso({
   }
 
   const teto = 1 + TETO_DE_LEMBRETES_EXTRAS;
-  const passos = cartoes.map((c) => ({ minutes: minutosDe(c), body: c.body }));
+  /**
+   * Os dois tipos que têm "link da reunião" para (não) ir: o Meet pendente/
+   * pronto e a sala `video_link` que a equipe escreveu. Os demais nunca ganham
+   * a linha, e um interruptor ali não mudaria nada — por isso não aparece.
+   */
+  const temLinkDaReuniao =
+    tipo.location_kind === "google_meet" ||
+    tipo.location_kind === "microsoft_teams" ||
+    tipo.location_kind === "video_link";
+  const passos = cartoes.map((c) => ({
+    minutes: minutosDe(c),
+    body: c.body,
+    comLink: c.comLink,
+  }));
 
   return (
     <div className="grid gap-3 border-t border-border pt-3">
@@ -204,7 +251,7 @@ function LembreteDoCompromisso({
           disabled={!ligado || Boolean(erroCanais)}
           defaultValue={tipo.reminder_channel_session_id ?? ""}
           data-testid={`editar-lembrete-canal-${tipo.id}`}
-          className="rounded-md border border-border bg-surface p-2 text-sm text-text disabled:opacity-50"
+          className="w-full min-w-0 rounded-md border border-border bg-surface p-2 text-sm text-text disabled:opacity-50 max-md:min-h-11"
         >
           <option value="">
             {t("Automático — conversa da reserva ou único canal disponível")}
@@ -230,6 +277,56 @@ function LembreteDoCompromisso({
           <span role="alert">
             {t(
               "Não foi possível carregar os canais. A escolha guardada será preservada; tente novamente.",
+            )}
+          </span>
+        ) : null}
+      </label>
+      {/*
+        O MODELO PARA FORA DA JANELA. No número oficial, texto livre só chega a
+        quem escreveu nas últimas 24 h, e a reserva feita dias antes cai fora: sem
+        modelo, o cron pula o lembrete e avisa a equipe (#2595). Com ele, o
+        lembrete sai pelo modelo. Mesmo desenho do canal acima: desabilitado não
+        entra no FormData, então falha de leitura preserva a escolha guardada.
+      */}
+      <label className="grid gap-1 text-xs text-text-muted">
+        {t("Se a janela de 24 h do cliente já tiver fechado, mandar este modelo aprovado")}
+        <select
+          name="reminder_meta_template_id"
+          disabled={!ligado || Boolean(erroModelos)}
+          defaultValue={tipo.reminder_meta_template_id ?? ""}
+          data-testid={`editar-lembrete-modelo-${tipo.id}`}
+          className="w-full min-w-0 rounded-md border border-border bg-surface p-2 text-sm text-text disabled:opacity-50 max-md:min-h-11"
+        >
+          <option value="">
+            {t("Nenhum — fora da janela o lembrete não sai e a equipe recebe um aviso")}
+          </option>
+          {tipo.reminder_meta_template_id &&
+          !modelos.some((m) => m.id === tipo.reminder_meta_template_id) ? (
+            <option value={tipo.reminder_meta_template_id}>
+              {t("Modelo configurado indisponível — escolha outro")}
+            </option>
+          ) : null}
+          {modelos.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.nome}
+            </option>
+          ))}
+        </select>
+        <span>
+          {t(
+            "Vale só para o número oficial, que depois de 24 horas sem mensagem do cliente aceita apenas modelo aprovado. O modelo sai pelo número dono dele, e as variáveis recebem, nesta ordem: {{1}} primeiro nome, {{2}} dia e hora, {{3}} título, {{4}} endereço.",
+          )}
+        </span>
+        {erroModelos ? (
+          <span role="alert">
+            {t(
+              "Não foi possível carregar os modelos aprovados. A escolha guardada será preservada; tente novamente.",
+            )}
+          </span>
+        ) : modelos.length === 0 ? (
+          <span>
+            {t(
+              "Nenhum modelo aprovado no WhatsApp ainda. Crie um em Conexões → Modelos e ele aparece aqui quando for aprovado.",
             )}
           </span>
         ) : null}
@@ -318,6 +415,33 @@ function LembreteDoCompromisso({
                   className="rounded-md border border-border bg-surface p-2 text-sm text-text disabled:opacity-50"
                 />
               </label>
+              {/* #5154: só os tipos com link da reunião ganham o interruptor.
+                  Noutro tipo ele não mudaria nada, e controle que não muda nada
+                  ensina a não confiar nos que mudam. */}
+              {temLinkDaReuniao ? (
+                <label className="flex items-start gap-2 text-xs text-text-muted">
+                  <input
+                    type="checkbox"
+                    checked={c.comLink}
+                    disabled={!ligado}
+                    onChange={(e) => atualizar(c.id, { comLink: e.target.checked })}
+                    data-testid={
+                      i === 0
+                        ? `editar-lembrete-link-${tipo.id}`
+                        : `editar-lembrete-link-${tipo.id}-${i}`
+                    }
+                    className="mt-0.5 size-4 shrink-0 rounded-sm border-border accent-accent disabled:opacity-50"
+                  />
+                  <span className="grid gap-0.5">
+                    <span>{t("Incluir o link da reunião neste lembrete")}</span>
+                    <span className="text-[11px]">
+                      {t(
+                        "Desligado, este aviso sai sem a linha do link e sem a frase de que ele chega pela conversa.",
+                      )}
+                    </span>
+                  </span>
+                </label>
+              ) : null}
             </li>
           );
         })}
@@ -338,6 +462,7 @@ function LembreteDoCompromisso({
                 quantidade: u.quantidade,
                 unidade: u.unidade,
                 body: "",
+                comLink: true,
               },
             ]);
           }}
@@ -347,7 +472,7 @@ function LembreteDoCompromisso({
       ) : null}
       <p className="text-[11px] text-text-muted">
         {t(
-          "Deixe a mensagem em branco para o texto padrão. Variáveis: {{nome}}, {{titulo}}, {{dia}}, {{hora}}, {{endereco}}.",
+          "Deixe a mensagem em branco para o texto padrão. Variáveis: {{nome}}, {{titulo}}, {{dia}}, {{hora}}, {{endereco}}, {{lugar}}.",
         )}
       </p>
     </div>
@@ -358,15 +483,20 @@ export function TiposDeAgendamentoClient({
   tiposIniciais,
   canais = [],
   erroCanais = null,
+  modelos = [],
+  erroModelos = null,
   tituloDaAgenda = null,
   pessoas,
   podeEditar,
   usuarioAtualId,
   podeConfigurarGoogle,
+  outlook,
   erroDeLeitura = null,
   clientePelaAgendaLigado,
   podeLigarClientePelaAgenda,
   colegasPodemMexerNaAgendaLigado,
+  regraDosColegas,
+  setoresDaOrg = [],
   podeMudarAgendaDosColegas,
   meetAbertoLigado,
   podeMudarMeetAberto,
@@ -374,11 +504,16 @@ export function TiposDeAgendamentoClient({
   tiposIniciais: TipoRow[];
   canais?: CanalParaLembrete[];
   erroCanais?: string | null;
+  /** Modelos aprovados que o lembrete consegue mandar fora da janela de 24 h. */
+  modelos?: ModeloParaLembrete[];
+  erroModelos?: string | null;
   tituloDaAgenda?: string | null;
   pessoas: Array<{ id: string; papel: string; nome: string }>;
   podeEditar: boolean;
   usuarioAtualId: string;
   podeConfigurarGoogle: boolean;
+  /** Ausente = a instalação não tem Outlook e a pessoa não tem conta conectada. */
+  outlook?: { configurado: boolean };
   /** Mensagem do banco quando a consulta FALHOU. `null` = a consulta rodou. */
   erroDeLeitura?: string | null;
   /** `organizations.settings.crm.cliente_pela_agenda`, lido pela página. */
@@ -386,6 +521,10 @@ export function TiposDeAgendamentoClient({
   podeLigarClientePelaAgenda: boolean;
   /** `organizations.settings.colegas_podem_mexer_na_agenda` (migration 0343). */
   colegasPodemMexerNaAgendaLigado: boolean;
+  /** A regra inteira (#5304), já lida da organização pela página. */
+  regraDosColegas?: RegraDosColegasNaAgenda;
+  /** Setores de Equipe → Atendimento, para o modo por setor. */
+  setoresDaOrg?: Array<{ id: string; nome: string }>;
   podeMudarAgendaDosColegas: boolean;
   /** `organizations.settings.google_meet_acesso_aberto` (migration 0648, issue #2063). */
   meetAbertoLigado: boolean;
@@ -393,6 +532,11 @@ export function TiposDeAgendamentoClient({
 }) {
   const t = useT();
   const router = useRouter();
+  // A moeda da organização é a régua do preço padrão digitado aqui (#3367).
+  // O leitor de sessão devolve a MESMA coluna que `moedaDaOrganizacao` lê no
+  // servidor (`organizations.currency`), e cai no padrão fora do provider —
+  // mesma degradação das outras telas de dinheiro.
+  const moeda = useMoedaDaOrgAtiva() ?? MOEDA_PADRAO;
   const [criando, setCriando] = React.useState(false);
   const [serviceDraft, setServiceDraft] = React.useState(false);
   /**
@@ -413,10 +557,11 @@ export function TiposDeAgendamentoClient({
    * transformaria "Definir depois" num controle decorativo, e deixar um tipo sem
    * dono continua sendo escolha legítima de quem opera.
    */
-  const [rascunho, setRascunho] = React.useState<Rascunho>(() => ({
+  const novoRascunho = (): Rascunho => ({
     ...VAZIO,
     default_owner_user_id: usuarioAtualId,
-  }));
+  });
+  const [rascunho, setRascunho] = React.useState(novoRascunho);
   const [salvando, setSalvando] = React.useState(false);
   const [editandoId, setEditandoId] = React.useState<string | null>(null);
   const [servicoId, setServicoId] = React.useState<string | null>(null);
@@ -464,7 +609,8 @@ export function TiposDeAgendamentoClient({
                 );
                 if (feito) {
                   setCriando(false);
-                  setRascunho(VAZIO);
+                  setRascunho(novoRascunho());
+                  setServiceDraft(false);
                 }
               }}
             >
@@ -477,7 +623,7 @@ export function TiposDeAgendamentoClient({
                   value={rascunho.name}
                   onChange={(e) => setRascunho((r) => ({ ...r, name: e.target.value }))}
                   placeholder={t("Retorno")}
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 />
               </label>
               <label className="flex flex-col gap-1 text-xs font-medium text-text-muted">
@@ -486,7 +632,7 @@ export function TiposDeAgendamentoClient({
                   data-testid="novo-tipo-categoria"
                   value={rascunho.category}
                   onChange={(e) => setRascunho((r) => ({ ...r, category: e.target.value }))}
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 >
                   {CATEGORIAS.map((c) => (
                     <option key={c.valor} value={c.valor}>
@@ -506,7 +652,7 @@ export function TiposDeAgendamentoClient({
                   onChange={(e) =>
                     setRascunho((r) => ({ ...r, duration_minutes: Number(e.target.value) }))
                   }
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 />
               </label>
               <label className="flex flex-col gap-1 text-xs font-medium text-text-muted">
@@ -515,7 +661,7 @@ export function TiposDeAgendamentoClient({
                   data-testid="novo-tipo-local"
                   value={rascunho.location_kind}
                   onChange={(e) => setRascunho((r) => ({ ...r, location_kind: e.target.value }))}
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 >
                   {LOCAIS.map((l) => (
                     <option key={l.valor} value={l.valor}>
@@ -536,7 +682,7 @@ export function TiposDeAgendamentoClient({
                   onChange={(e) =>
                     setRascunho((r) => ({ ...r, default_owner_user_id: e.target.value }))
                   }
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 >
                   <option value="">{t("Definir depois")}</option>
                   {pessoas.map((p) => (
@@ -758,10 +904,22 @@ export function TiposDeAgendamentoClient({
                         default_price_cents: (() => {
                           const bruto = String(dados.get("default_price_cents") ?? "").trim();
                           if (bruto === "") return null;
-                          const cents = parseReaisToCents(bruto);
+                          // Lido pela régua da moeda da organização (#3367): em
+                          // dólar `1,300` é mil e trezentos, e o preço sugerido
+                          // que a comanda recebe nasce no mesmo centavo.
+                          const cents = parseReaisToCents(bruto, moeda);
                           return cents === null ? null : cents;
                         })(),
                         reminder_enabled: dados.get("reminder_enabled") === "on",
+                        // Vazio vira `null` para o tipo VOLTAR à frase de
+                        // fábrica — o mesmo contrato de `reminder_body`. Se o
+                        // campo sumisse do corpo, apagar o texto não teria
+                        // efeito e a tela mentiria.
+                        meeting_delivery_body:
+                          String(dados.get("meeting_delivery_body") ?? "").trim() || null,
+                        meeting_rescheduled_body:
+                          String(dados.get("meeting_rescheduled_body") ?? "").trim() || null,
+                        levar_dados_do_negocio: dados.get("levar_dados_do_negocio") === "on",
                         // O campo desabilitado também não aparece, e omitir é o
                         // certo: desligar o aviso não pode apagar a lista que
                         // alguém escolheu (ver `LembreteDoCompromisso`).
@@ -778,10 +936,18 @@ export function TiposDeAgendamentoClient({
                                         null,
                                     }
                                   : {}),
+                                ...(dados.has("reminder_meta_template_id")
+                                  ? {
+                                      reminder_meta_template_id:
+                                        String(dados.get("reminder_meta_template_id") || "") ||
+                                        null,
+                                    }
+                                  : {}),
                                 reminder_minutes_before: emp.principal,
                                 reminder_extra_offsets_minutes: emp.extras,
                                 reminder_body: emp.corpoPrincipal,
                                 reminder_bodies: emp.corposExtras,
+                                reminder_sem_link_offsets_minutes: emp.degrausSemLink,
                               };
                             })()
                           : {}),
@@ -849,7 +1015,68 @@ export function TiposDeAgendamentoClient({
                     </span>
                   </label>
                 </div>
-                <LembreteDoCompromisso tipo={tipo} canais={canais} erroCanais={erroCanais} />
+                {/* Doc 272 = B: desligado de fábrica. No Google todo convidado lê
+                    a descrição — inclusive o cliente com e-mail na ficha. */}
+                <label className="flex items-start gap-2 border-t border-border pt-3 text-xs text-text-muted">
+                  <input
+                    type="checkbox"
+                    name="levar_dados_do_negocio"
+                    defaultChecked={tipo.levar_dados_do_negocio === true}
+                    data-testid={`editar-levar-negocio-${tipo.id}`}
+                    className="mt-0.5 size-4 shrink-0 rounded-sm border-border accent-accent"
+                  />
+                  <span className="grid gap-0.5">
+                    <span>{t("Levar os dados do negócio para o Google")}</span>
+                    <span className="text-[11px]">
+                      {t("Negócio, etapa, produtos, cliente e telefone entram na descrição do evento. Todo convidado lê, inclusive o cliente.")}
+                    </span>
+                  </span>
+                </label>
+                {/* A mensagem que acompanha o link do Meet (#5062). Fica fora
+                    da grade de identidade de propósito: é texto ao CLIENTE,
+                    como os cartões de lembrete logo abaixo. */}
+                <div
+                  data-testid={`form-meet-${tipo.id}`}
+                  className="flex flex-col gap-3 border-t border-border pt-3"
+                >
+                  <span className="text-xs font-medium text-text">
+                    {t("Mensagem do link do Google Meet")}
+                  </span>
+                  <label className="flex flex-col gap-1 text-xs text-text-muted">
+                    {t("Quando o compromisso é marcado")}
+                    <textarea
+                      name="meeting_delivery_body"
+                      rows={2}
+                      defaultValue={tipo.meeting_delivery_body ?? ""}
+                      placeholder={t("Vazio = a mensagem padrão")}
+                      data-testid={`editar-meet-entrega-${tipo.id}`}
+                      className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-xs text-text-muted">
+                    {t("Quando o horário muda")}
+                    <textarea
+                      name="meeting_rescheduled_body"
+                      rows={2}
+                      defaultValue={tipo.meeting_rescheduled_body ?? ""}
+                      placeholder={t("Vazio = a mensagem padrão")}
+                      data-testid={`editar-meet-remarcacao-${tipo.id}`}
+                      className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text"
+                    />
+                  </label>
+                  <span className="text-[11px] text-text-muted">
+                    {t(
+                      "Vazio usa a mensagem padrão. Variáveis: {{data}}, {{hora}}, {{dia_da_semana}}, {{quando}}, {{link}}, {{fuso}}.",
+                    )}
+                  </span>
+                </div>
+                <LembreteDoCompromisso
+                  tipo={tipo}
+                  canais={canais}
+                  erroCanais={erroCanais}
+                  modelos={modelos}
+                  erroModelos={erroModelos}
+                />
                 <div className="flex justify-end">
                   <Button
                     type="submit"
@@ -866,6 +1093,7 @@ export function TiposDeAgendamentoClient({
         ))}
       </ul>
       {podeConfigurarGoogle && <details className="rounded-lg border border-border bg-surface p-4"><summary className="cursor-pointer font-semibold">{t("Contas e calendários Google")}</summary><div className="mt-4"><AgendasConectadas /></div></details>}
+      {podeConfigurarGoogle && outlook && <details className="rounded-lg border border-border bg-surface p-4"><summary className="cursor-pointer font-semibold">{t("Contas e calendários do Outlook")}</summary><div className="mt-4"><AgendasDoOutlook configurado={outlook.configurado} /></div></details>}
       <details className="rounded-lg border border-border bg-surface p-4"><summary className="cursor-pointer font-semibold">{t("Regras gerais da agenda")}</summary><div className="mt-4 space-y-4">
         <TituloDaAgenda tituloInicial={tituloDaAgenda} podeEditar={podeEditar}/>
       <PrazosDePresenca podeEditar={podeEditar}/>
@@ -879,10 +1107,12 @@ export function TiposDeAgendamentoClient({
           ela existe. */}
       <AgendaDosColegas
         ligadoInicial={colegasPodemMexerNaAgendaLigado}
+        regraInicial={regraDosColegas}
+        setoresDisponiveis={setoresDaOrg}
         podeMudar={podeMudarAgendaDosColegas}
       />
       <MeetComAcessoAberto ligadoInicial={meetAbertoLigado} podeMudar={podeMudarMeetAberto}/>
-      <DiasBloqueados podeEditar={podeEditar}/>
+      <DiasBloqueados podeEditar={podeEditar} usuarioAtualId={usuarioAtualId} pessoas={pessoas} />
       </div></details>
     </div>
   );

@@ -14,7 +14,14 @@
  */
 import { describe, expect, it, vi } from "vitest";
 
+import { encryptKey } from "@/lib/crypto/aes_gcm";
+import { pontosDoAssistente } from "@/lib/assistente-gerencial/pontos";
 import { runModelCall } from "@/lib/agent-engine/edge/llm/run-model-call";
+
+vi.mock(import("@/lib/env"), async (importOriginal) => {
+  const original = await importOriginal();
+  return { ...original, env: { ...original.env, AI_CRED_AES_KEY: Buffer.alloc(32, 1).toString("base64") } };
+});
 
 const ORG = "11111111-1111-4111-8111-111111111111";
 
@@ -36,6 +43,7 @@ function poolFalso(opts: {
   binding?: LinhaBinding | null;
   llmSettings?: Record<string, unknown>;
   erroNoBinding?: boolean;
+  credencialOpenai?: boolean;
 }) {
   const inserts: Array<{ sql: string; params: unknown[] }> = [];
   const query = vi.fn(async (sql: string, params: unknown[] = []) => {
@@ -59,6 +67,10 @@ function poolFalso(opts: {
       return { rows: opts.binding ? [opts.binding] : [] };
     }
     if (sql.includes("from ai_provider_credentials")) {
+      if (opts.credencialOpenai && params[0] === ORG && params[1] === "openai") {
+        const chave = encryptKey("chave-da-empresa");
+        return { rows: [{ api_key_encrypted: chave.ciphertext, api_key_iv: chave.iv, api_key_tag: chave.tag }] };
+      }
       return { rows: [] }; // sem BYOK → cai na chave de plataforma
     }
     if (sql.includes("insert into llm_calls")) {
@@ -256,5 +268,105 @@ describe("o custo é atribuído ao ponto certo", () => {
     expect(params).toContain("flywheel_judge");
     expect(params).toContain("openai");
     expect(params).toContain("gpt-5-mini");
+  });
+});
+
+/**
+ * A RESERVA DE FORMATO DO FECHAMENTO (`fecharOTurno`): depois de duas recusas no
+ * modelo do ponto, a 3ª chamada tem de ir ao modelo do AGENTE. Sem a flag, o
+ * binding do `checkpoint` venceria de novo e a reserva repetiria o modelo que
+ * acabou de errar. A flag só existe para o fechamento: em qualquer outro ponto
+ * ela seria uma porta para ignorar em silêncio a escolha do operador.
+ */
+describe("a reserva de formato do fechamento passa por cima do binding do ponto — e só dele", () => {
+  const BINDING_DO_CHECKPOINT: LinhaBinding = {
+    provider: "openai",
+    credential_id: null,
+    model_id: "gpt-5-mini",
+    base_url: null,
+    is_enabled: true,
+  };
+
+  async function fechamento(opts: { purpose?: string; reservaDeFormato?: true; semOverride?: boolean }) {
+    const { pool, inserts } = poolFalso({ binding: BINDING_DO_CHECKPOINT });
+    const { registry, chamadas } = registrySpiao();
+    const chamada = runModelCall(
+      pool,
+      cfg,
+      {
+        tenantId: ORG,
+        purpose: opts.purpose ?? "checkpoint",
+        model: "claude-do-agente",
+        ...(opts.semOverride ? {} : { llmOverride: { provider: "anthropic", credentialId: null } }),
+        ...(opts.reservaDeFormato ? { reservaDeFormato: opts.reservaDeFormato } : {}),
+        messages: [{ role: "user", content: "oi" }],
+      },
+      { registry },
+    );
+    return { chamada, chamadas, inserts };
+  }
+
+  it("⭐ com a flag, a chamada vai ao modelo e ao provedor do agente, e a linha grava a origem reserva_de_formato", async () => {
+    const { chamada, chamadas, inserts } = await fechamento({ reservaDeFormato: true });
+    const resultado = await chamada;
+    expect(chamadas).toHaveLength(1);
+    expect(chamadas[0]).toMatchObject({ provider: "anthropic", modelId: "claude-do-agente", apiKey: "chave-anthropic" });
+    expect(resultado.origem).toBe("reserva_de_formato");
+    expect(resultado.model).toBe("claude-do-agente");
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0]!.params).toContain("reserva_de_formato");
+  });
+
+  it("cerca: sem a flag, o binding do fechamento continua vencendo", async () => {
+    const { chamada, chamadas } = await fechamento({});
+    const resultado = await chamada;
+    expect(chamadas[0]).toMatchObject({ provider: "openai", modelId: "gpt-5-mini" });
+    expect(resultado.origem).toBe("binding");
+  });
+
+  it("cerca: a flag fora do fechamento LANÇA antes de qualquer chamada ao provedor", async () => {
+    const { chamada, chamadas } = await fechamento({ purpose: "stage_classifier", reservaDeFormato: true });
+    await expect(chamada).rejects.toThrow("reservaDeFormato só existe para o fechamento do turno");
+    expect(chamadas).toHaveLength(0);
+  });
+
+  it("cerca: a flag sem o override do agente LANÇA antes de qualquer chamada ao provedor", async () => {
+    const { chamada, chamadas } = await fechamento({ reservaDeFormato: true, semOverride: true });
+    await expect(chamada).rejects.toThrow("reservaDeFormato só existe para o fechamento do turno");
+    expect(chamadas).toHaveLength(0);
+  });
+});
+
+describe.each(pontosDoAssistente)("modelo do assistente em %s", (purpose) => {
+  const binding = {
+    provider: "openai", credential_id: null, model_id: "gpt-4o-mini", base_url: null, is_enabled: true,
+  };
+
+  it("usa a chave do provedor escolhido mesmo sem chave da empresa no provedor padrão", async () => {
+    const { chamadas, inserts, resultado } = await rodar({ purpose, binding, credencialOpenai: true });
+    expect(chamadas).toEqual([{ provider: "openai", modelId: "gpt-4o-mini", apiKey: "chave-da-empresa" }]);
+    expect(resultado.origem).toBe("binding");
+    expect(inserts).toHaveLength(1);
+    const valores = inserts[0]!.params;
+    expect(valores[0]).toBe(ORG);
+    expect(valores.slice(4, 9)).toEqual([purpose, "openai", "gpt-4o-mini", 1, 1]);
+    expect(valores[11]).toBeCloseTo(0.000075, 8);
+  });
+
+  it("registra o consumo sem preço quando ambos os catálogos desconhecem o modelo", async () => {
+    const { inserts } = await rodar({
+      purpose, binding: { ...binding, model_id: "gpt-sem-preco-de-teste" }, credencialOpenai: true,
+    });
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0]!.params[11]).toBeNull();
+  });
+
+  it("recusa antes de chamar o provedor quando só a instalação tem chaves", async () => {
+    const { pool, inserts } = poolFalso({ binding });
+    const { registry, chamadas } = registrySpiao();
+    await expect(runModelCall(pool, cfg, { tenantId: ORG, purpose, messages: [] }, { registry }))
+      .rejects.toMatchObject({ name: "llm_not_configured", message: expect.stringContaining("da empresa") });
+    expect(chamadas).toEqual([]);
+    expect(inserts).toEqual([]);
   });
 });

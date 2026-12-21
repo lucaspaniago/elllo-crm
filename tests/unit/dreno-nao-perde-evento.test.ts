@@ -31,7 +31,11 @@ vi.mock("@/lib/event-log/dispatcher", () => ({
   dispatchEvent: (row: unknown) => dispatch(row),
 }));
 
-import { DETALHE_TECNICO, IA_QUE_NAO_RESPONDEU } from "@/lib/event-log/aviso-de-evento-morto";
+import {
+  DETALHE_TECNICO,
+  IA_QUE_NAO_RESPONDEU,
+  MENSAGEM_DO_NUMERO_OFICIAL_INTERROMPIDA,
+} from "@/lib/event-log/aviso-de-evento-morto";
 import { drainEventLog } from "@/lib/event-log/drain";
 
 interface Chamada {
@@ -275,6 +279,42 @@ describe("drainEventLog — evento preso volta para a fila, e a volta conta", ()
     expect(iSeleciona).toBeGreaterThan(iReclama);
   });
 
+  it("varredura desligada num tick não deixa o preso fora da fila para sempre (#3693)", async () => {
+    // O laço do worker passou a varrer `processing` no MÁXIMO 1×/min: a consulta
+    // procura linhas de 10 min atrás, e repeti-la a cada 2s era tráfego ao
+    // PostgREST sem chance de achar nada novo. O risco do atalho é o oposto —
+    // o evento preso nunca mais ser procurado. Este caso mede os dois lados.
+    dispatch.mockResolvedValue([{ consumer_key: "k", status: "ok" }]);
+
+    function buscaDeProcessing(chamadas: Chamada[]) {
+      return chamadas.filter(
+        (c) =>
+          c.tabela === "event_log" &&
+          c.op === "select" &&
+          c.filtros.some(([tipo, col, val]) => tipo === "eq" && col === "status" && val === "processing"),
+      );
+    }
+
+    const semVarredura = dublarAdmin([], null, [PRESO]);
+    const resumo = await drainEventLog(semVarredura.admin as never, { varrerPresos: false });
+
+    expect(
+      buscaDeProcessing(semVarredura.chamadas),
+      "o tick que pulou a varredura consultou `processing` mesmo assim",
+    ).toHaveLength(0);
+    expect(reclamacoes(semVarredura.chamadas)).toHaveLength(0);
+    expect(resumo.dead).toBe(0);
+
+    // O tick seguinte, com a varredura de volta (o default é varrer), recupera o
+    // MESMO evento — varredura menos frequente é atraso, não abandono.
+    const depois = dublarAdmin([], null, [PRESO]);
+    await drainEventLog(depois.admin as never);
+
+    const [volta] = reclamacoes(depois.chamadas);
+    expect(volta, "o preso nunca mais foi procurado depois de um tick sem varredura").toBeDefined();
+    expect(volta!.filtros).toContainEqual(["eq", "id", "p1"]);
+  });
+
   it("sem evento preso, nada é reclamado (controle)", async () => {
     dispatch.mockResolvedValue([{ consumer_key: "k", status: "ok" }]);
     const { admin, chamadas } = dublarAdmin([]);
@@ -412,6 +452,27 @@ describe("drainEventLog — evento morto abre aviso na Central", () => {
     expect(String(aviso!.payload?.title)).not.toContain(MORIBUNDO.event_type);
     expect(String(aviso!.payload?.body)).toContain(MORIBUNDO.event_type);
     expect(String(aviso!.payload?.body)).toContain("abre o seu próprio");
+  });
+
+  it("o aviso aberto da mensagem do número oficial interrompida NÃO cala o de outro processamento (#6301)", async () => {
+    // Mesmo molde do caso da IA: a Central tem aberto só o aviso da entrega da
+    // Meta que caiu no meio. Sem excluir esse título, a morte da mídia some.
+    dispatch.mockResolvedValue([{ consumer_key: "media-derive.v1", status: "error", detail: "timeout" }]);
+    const soOAvisoDaInterrompidaAberto = (feitas: Chamada[]) => {
+      const consulta = [...feitas]
+        .reverse()
+        .find((c) => c.tabela === "agent_inbox_items" && c.op === "select");
+      const exclui = consulta?.filtros.some(
+        ([op, coluna, valor]) =>
+          op === "neq" && coluna === "title" && valor === MENSAGEM_DO_NUMERO_OFICIAL_INTERROMPIDA.titulo,
+      );
+      return exclui ? null : { id: "aviso-da-interrompida" };
+    };
+    const { admin, chamadas } = dublarAdmin([MORIBUNDO], soOAvisoDaInterrompidaAberto);
+
+    await drainEventLog(admin as never);
+
+    expect(avisos(chamadas), "o aviso da mensagem interrompida engoliu a morte de outro processamento").toHaveLength(1);
   });
 
   it("mil eventos mortos na mesma rodada abrem UM aviso, não mil", async () => {

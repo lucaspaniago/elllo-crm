@@ -6,17 +6,26 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import { z } from "zod";
 
 import { desconectarLoginCodex, guardarLoginCodex, lerLoginCodex } from "@/lib/ai/credenciais/login-codex";
+import { fecharAvisoDaAssinatura } from "@/lib/ai/credenciais/aviso-da-assinatura";
+import {
+  FalhaAoListarModelosDaAssinatura,
+  listarModelosDaAssinatura,
+} from "@/lib/ai/catalogo/modelos-da-assinatura";
+import { logger } from "@/lib/logger";
 import { lerOuCriarHostIdSiwc } from "@/lib/ai/credenciais/host-siwc";
 import {
   CLIENTE_DINAMICO_SIWC,
   ENDPOINT_DE_JWKS,
+  ErroDeToken,
+  criarSessaoPkce,
+  gerarNonceSiwc,
   lerRetornoColado,
   trocarCodigoPorTokens,
 } from "@/lib/ai/pontos/pkce-da-assinatura";
-import { verificarEstado } from "@/lib/agenda/google/estado";
+import { VALIDADE_DO_ESTADO_MS, emitirEstado, verificarEstado } from "@/lib/agenda/google/estado";
 import { audit } from "@/lib/audit";
 import { podeAdministrarEmpresa } from "@/lib/auth/pode-administrar-empresa";
-import { loadAuthUser, resolveActiveOrg } from "@/lib/auth/server";
+import { loadAuthUser, mfaEmDivida, resolveActiveOrg } from "@/lib/auth/server";
 import { env } from "@/lib/env";
 import { ipDoCliente } from "@/lib/http/ip-do-cliente";
 import { supportWriteError } from "@/lib/impersonate/support";
@@ -53,9 +62,65 @@ import { createAdminClient } from "@/lib/supabase/admin";
 const entradaSchema = z.object({
   codigo: z.string().min(1).max(4096),
   codeVerifier: z.string().min(43).max(128),
+  // Fork elllo (pkce1): só para o log — o verifier veio do storage do navegador?
+  verifierDoStorage: z.boolean().optional(),
+  entradaNoStorage: z.enum(["usada", "vencida", "ausente", "sem_storage", "sem_state"]).optional(),
 });
 
-export type ConectarLoginCodexResult = { ok: true } | { ok: false; error: string };
+/**
+ * Fork elllo (pkce2): o link novo, já com o client_id que a OpenAI emitiu,
+ * para a tela trocar o link mostrado (ver `linkDeReautorizacao`).
+ */
+export interface LinkDeReautorizacao {
+  url: string;
+  codeVerifier: string;
+}
+
+export type ConectarLoginCodexResult =
+  | { ok: true }
+  | { ok: false; error: string; novoLink?: LinkDeReautorizacao };
+
+/**
+ * Fork elllo (pkce2) — DEPOIS DE UM `invalid_grant`, O LINK NOVO USA O
+ * CLIENT_ID EMITIDO.
+ *
+ * A doc da OpenAI (developers.openai.com/siwc/token-sharing-open-source/
+ * sign-in.md, conferida em 28/11/2026): "If code exchange returns
+ * `invalid_grant`, discard that code and start a fresh authorization with the
+ * issued client ID retained for this attempt."
+ *
+ * Antes, a tela recarregada voltava ao `dynamic_agent_client`: cada tentativa
+ * registrava um cliente `oaiapp_` novo e a primeira troca dele era recusada de
+ * novo. Na Martinica foram várias seguidas (log `[login-codex]`, 28/11/2026).
+ * Agora a action devolve, junto com a recusa, um link novo com o `oaiapp_`
+ * desta tentativa (sem `agent_name_hint`, como a doc pede na reautorização) e
+ * um `state` novo, assinado com esse client_id. O verifier vai ao navegador do
+ * mesmo jeito que o da página (é de uso único e já viaja no HTML).
+ */
+function linkDeReautorizacao(entrada: {
+  organizationId: string;
+  userId: string;
+  clientId: string;
+  extAgentHostId: string;
+}): LinkDeReautorizacao | null {
+  if (!entrada.clientId || entrada.clientId === CLIENTE_DINAMICO_SIWC) return null;
+  try {
+    const nonce = gerarNonceSiwc();
+    const state = emitirEstado(
+      { organizationId: entrada.organizationId, userId: entrada.userId, authSessionId: entrada.clientId },
+      { segredo: env.INTERNAL_SECRET, agora: new Date(), nonce },
+    );
+    const sessao = criarSessaoPkce(state, {
+      nonce,
+      clientId: entrada.clientId,
+      extAgentHostId: entrada.extAgentHostId,
+    });
+    return { url: sessao.url, codeVerifier: sessao.codeVerifier };
+  } catch {
+    // Sem segredo utilizável não há state conferível: fica a recusa simples.
+    return null;
+  }
+}
 
 export async function conectarLoginCodex(
   input: z.infer<typeof entradaSchema>,
@@ -67,6 +132,7 @@ export async function conectarLoginCodex(
   if (!podeAdministrarEmpresa(authUser, activeOrg)) return { ok: false, error: "forbidden_role" };
   // Suporte em leitura (ou já encerrado) não grava nem apaga a conta da empresa.
   if (supportWriteError(authUser.support)) return { ok: false, error: "somente_leitura" };
+  if (await mfaEmDivida()) return { ok: false, error: "mfa_required" };
 
   const parsed = entradaSchema.safeParse(input);
   if (!parsed.success) return { ok: false, error: "invalid_input" };
@@ -110,6 +176,10 @@ export async function conectarLoginCodex(
   });
   if (erroDoNonce) return { ok: false, error: erroDoNonce.code === "23505" ? "estado_invalido" : "banco" };
 
+  // Fork elllo (pkce1): segundos entre a emissão do link e a troca (o `state`
+  // vence `VALIDADE_DO_ESTADO_MS` depois de emitido) — só para o log.
+  const segundosDesdeOLink = Math.round((Date.now() - (estado.expiraEmMs - VALIDADE_DO_ESTADO_MS)) / 1000);
+
   let tokens: Awaited<ReturnType<typeof trocarCodigoPorTokens>>;
   try {
     tokens = await trocarCodigoPorTokens({
@@ -117,16 +187,66 @@ export async function conectarLoginCodex(
       codeVerifier: parsed.data.codeVerifier,
       clientId,
     });
-  } catch {
+  } catch (erro) {
     // Sem detalhe na resposta: o corpo do provedor pode carregar material da
     // credencial, e a tela só precisa saber que a troca não deu.
+    //
+    // Fork elllo (pkce1): o log do servidor diz o PORQUÊ, sem segredo nenhum:
+    // nada de code, verifier, state nem token — só o que a OpenAI respondeu
+    // (`error`/`error_description`, ou os NOMES dos campos de um 200
+    // incompleto), o tamanho do verifier, de onde ele veio e o client_id
+    // (público). Um 200 sem `refresh_token` vira erro próprio (`sem_refresh`).
+    const fala = erro instanceof ErroDeToken ? erro.fala : {};
+    console.warn(
+      "[login-codex] a troca do código foi recusada",
+      JSON.stringify({
+        organizationId: activeOrg.orgId,
+        motivo: erro instanceof ErroDeToken ? erro.motivo : "excecao",
+        status: erro instanceof ErroDeToken ? erro.status : null,
+        ...(erro instanceof ErroDeToken && erro.motivo === "rede" ? { rede: erro.message.slice(0, 200) } : {}),
+        ...(erro instanceof ErroDeToken ? {} : { excecao: erro instanceof Error ? erro.name : typeof erro }),
+        error: fala.error ?? null,
+        error_description: fala.errorDescription ?? null,
+        sem_access_token: fala.semAccess ?? null,
+        sem_refresh_token: fala.semRefresh ?? null,
+        campos_recebidos: fala.camposRecebidos ?? null,
+        tamanho_do_verifier: parsed.data.codeVerifier.length,
+        verifier_do_storage: parsed.data.verifierDoStorage ?? null,
+        entrada_no_storage: parsed.data.entradaNoStorage ?? null,
+        segundos_desde_o_link: segundosDesdeOLink,
+        client_id: clientId,
+        client_id_da_autorizacao: clientIdEsperado,
+      }),
+    );
+    if (fala.semRefresh) return { ok: false, error: "sem_refresh" };
+    // Fork elllo (pkce2): a doc manda reautorizar com o client_id emitido.
+    if (fala.error === "invalid_grant") {
+      const novoLink = linkDeReautorizacao({
+        organizationId: activeOrg.orgId,
+        userId: authUser.id,
+        clientId,
+        extAgentHostId,
+      });
+      if (novoLink) return { ok: false, error: "refazer_com_cliente_emitido", novoLink };
+    }
     return { ok: false, error: "troca_recusada" };
   }
 
-  if (!tokens.id_token || !tokens.scopes?.includes("chatgpt.tokens.use.direct")) {
-    return { ok: false, error: "plano_nao_autorizado" };
-  }
-  if (!tokens.scopes.includes("resource.invoke")) {
+  if (
+    !tokens.id_token ||
+    !tokens.scopes?.includes("chatgpt.tokens.use.direct") ||
+    !tokens.scopes.includes("resource.invoke")
+  ) {
+    // Fork elllo (pkce1): os escopos concedidos são nomes públicos, sem segredo.
+    console.warn(
+      "[login-codex] a troca deu certo, mas sem os escopos do plano",
+      JSON.stringify({
+        organizationId: activeOrg.orgId,
+        tem_id_token: Boolean(tokens.id_token),
+        escopos: tokens.scopes ?? null,
+        client_id: clientId,
+      }),
+    );
     return { ok: false, error: "plano_nao_autorizado" };
   }
 
@@ -172,6 +292,25 @@ export async function conectarLoginCodex(
   });
   if (!gravado.ok) return { ok: false, error: gravado.motivo };
 
+  // ─── A CONTA VOLTOU: O AVISO FECHA E O PUBLISH NÃO QUEBRA (#3371, 2 e 6) ──
+  //
+  // Este é o caminho do botão "Reconectar" — o mesmo da Central de avisos. Duas
+  // coisas acontecem aqui, e as duas são best-effort: o login JÁ está gravado, e
+  // falhar depois dele não pode transformar um sucesso em erro na tela.
+  //
+  //   * o aviso `assinatura_desconectada` fecha sozinho, sem clique de ninguém;
+  //   * `models_available` é preenchido JÁ, com a listagem que o seletor usa —
+  //     sem isso o primeiro "Publicar" respondia `422 model_not_found`, que foi
+  //     o que o cliente Obralivre viu logo depois de religar a conta.
+  await fecharAvisoDaAssinatura(admin, activeOrg.orgId).catch(() => "falhou");
+  await listarModelosDaAssinatura(activeOrg.orgId).catch((erro) => {
+    logger.warn("[ai.credentials] a conta voltou, mas a listagem de modelos falhou", {
+      organizationId: activeOrg.orgId,
+      motivo: erro instanceof FalhaAoListarModelosDaAssinatura ? erro.motivo : "desconhecido",
+    });
+    return null;
+  });
+
   const hdrs = await headers();
   await audit({
     action: "ai.login_codex_conectado",
@@ -202,6 +341,7 @@ export async function desconectarLoginCodexAgora(): Promise<DesconectarLoginCode
   if (!podeAdministrarEmpresa(authUser, activeOrg)) return { ok: false, error: "forbidden_role" };
   // Suporte em leitura (ou já encerrado) não grava nem apaga a conta da empresa.
   if (supportWriteError(authUser.support)) return { ok: false, error: "somente_leitura" };
+  if (await mfaEmDivida()) return { ok: false, error: "mfa_required" };
 
   const admin = createAdminClient();
   const { data: linha } = await admin

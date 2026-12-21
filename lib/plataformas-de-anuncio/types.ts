@@ -1,3 +1,5 @@
+import type { DadosDoContato } from "@/lib/conversoes/identificadores-do-envio";
+
 import type { IdentificadoresGoogle } from "./google/identificadores";
 
 /**
@@ -54,10 +56,7 @@ export type PlataformaDeAnuncio = "meta_ads" | "google_ads";
  * (0436) e `MetaEtapa:<uuid>` das da Meta (0524).
  */
 export type NomeDoEvento =
-  | "Purchase"
-  | "QualifiedLead"
-  | `Etapa:${string}`
-  | `MetaEtapa:${string}`;
+  "Purchase" | "LeadSubmitted" | "QualifiedLead" | `Etapa:${string}` | `MetaEtapa:${string}`;
 
 /**
  * Uma conversão pronta para sair — no formato da CASA, não no da plataforma.
@@ -67,10 +66,12 @@ export type NomeDoEvento =
  */
 export interface ConversaoOffline {
   organizationId: string;
-  leadId: string;
+  /** Nulo apenas no LeadSubmitted por clique quando nenhum card foi criado. */
+  leadId: string | null;
   evento: NomeDoEvento;
   /**
-   * Deduplicação, determinística: `<leadId>:<evento>`.
+   * Deduplicação determinística: por lead nos eventos antigos, por clique no
+   * LeadSubmitted causal. O transporte nunca deriva esta identidade.
    *
    * A plataforma descarta a segunda cópia com o mesmo par (id, evento). É a
    * SEGUNDA camada — a primeira é o índice único do livro-razão. Duas porque
@@ -90,9 +91,32 @@ export interface ConversaoOffline {
    * é só o telefone, e o transporte declara a origem de acordo.
    */
   cliqueDeOrigem: string;
+  /**
+   * A identidade do NAVEGADOR, quando o clique foi capturado na PÁGINA
+   * (formulário, #2317): o `fbc`/`fbp` que a landing page mandou. Só existe
+   * junto com `cliqueDeOrigem` vazio — é o outro lado da mesma troca: quem tem
+   * `ctwa_clid` não tem cookie de página, e quem tem cookie de página não veio
+   * de uma conversa. Quem lê `cliqueDeOrigem` para decidir a origem declarada
+   * não precisa olhar este campo; o transporte, sim, para montar o
+   * `user_data`.
+   */
+  identidadeDoNavegador?: { fbc: string | null; fbp: string | null };
   identificadoresGoogle?: IdentificadoresGoogle;
   /** E.164 sem `+`, ainda EM CLARO: o hash é responsabilidade do transporte. */
   telefone: string | null;
+  /**
+   * Os identificadores que a REGRA DA ETAPA escolheu (#5391), no vocabulário
+   * de `lib/conversoes/identificadores-do-envio.ts`. Ausente = padrão de hoje,
+   * não lista vazia: é o que permite este transporte entrar antes da fatia da
+   * configuração sem mudar um único byte do que já sai.
+   */
+  identificadores?: readonly string[];
+  /**
+   * Os dados do contato que os identificadores escolhidos podem usar. Vem em
+   * claro do CRM; quem decide o FORMATO (hash, normalização, em claro) é o
+   * transporte de cada plataforma.
+   */
+  dadosDoContato?: DadosDoContato;
   valorCentavos: number | null;
   moeda: string;
   /**
@@ -174,6 +198,24 @@ export interface TransporteDeConversao {
   plataforma: PlataformaDeAnuncio;
   consultar?(credencial: CredencialDeConversao, protocolo: string): Promise<ResultadoDeEnvio>;
   enviar(credencial: CredencialDeConversao, conversao: ConversaoOffline): Promise<ResultadoDeEnvio>;
+  /**
+   * QUAIS campos de identificador este evento leva DE FATO no payload (#5391),
+   * com o nome que o vocabulário usa (`ph`, `fbc`, `em`…).
+   *
+   * Existe para a conferência do MÍNIMO da etapa não ter lista própria: quem
+   * responde é o MESMO código que monta o payload, então um dado que o
+   * transporte deixe de mandar (ou passe a mandar) muda a resposta no mesmo
+   * commit. Uma lista paralela no chamador continuaria dizendo "presente" para
+   * um campo que a normalização do transporte descartou — e o evento sairia
+   * sem o identificador que a etapa exige, com `sent` no livro-razão.
+   *
+   * Devolve os campos do payload, não só os do vocabulário: filtrar pelo
+   * vocabulário é do chamador, que é quem conhece a plataforma da regra.
+   */
+  identificadoresNoEvento(
+    credencial: CredencialDeConversao,
+    conversao: ConversaoOffline,
+  ): string[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -297,6 +339,16 @@ export interface LinhaDeCampanha {
   /** `effective_status` — a veiculação real, que difere do status quando o pai está pausado. */
   veiculacao: string | null;
   objetivo: string | null;
+  /**
+   * `created_time` da campanha, como a plataforma manda (`…+0000`).
+   *
+   * Nulo quando a linha veio SÓ de insights — campanha apagada entre as duas
+   * chamadas, ou payload sem o campo. A ordenação trata nulo como "sem data" e
+   * joga a linha para o fim, em vez de tratá-la como 1970 (#3911).
+   */
+  criadaEm: string | null;
+  /** `start_time` da campanha. Desempata `criadaEm` igual, e serve de data quando ela falta. */
+  iniciadaEm: string | null;
   resultado: ResultadoDaCampanha;
   gasto: number | null;
   impressoes: number | null;

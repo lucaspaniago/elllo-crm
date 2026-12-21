@@ -1,5 +1,9 @@
 /**
- * GET /api/v1/leads/[id]/contatos-relacionados — a F1 da #1506.
+ * /api/v1/leads/[id]/contatos-relacionados — as outras pessoas do negócio.
+ *
+ *   GET    — o leitor (a F1 da #1506).
+ *   POST   — o escritor: liga um contato ao negócio, com papel.
+ *   DELETE — desliga o vínculo.
  *
  * POR QUE ESTA ROTA EXISTE: o negócio guarda UM contato (`crm_leads.contact_id`)
  * e as outras pessoas viram texto na descrição. O schema já prevê o vínculo —
@@ -8,63 +12,74 @@
  * responsável), clínica (paciente + quem paga) e imobiliária (casal + corretor)
  * cabem todos aqui, sem tabela nova e sem migration.
  *
- * TRÊS DECISÕES QUE O TESTE PRENDE:
+ * O ESCRITOR É A FATIA 1 DA #3083. Antes dele a lista do dossiê só sabia LER:
+ * `INSERT` em `crm_lead_links` com `target_kind='contact'` não existia em lugar
+ * nenhum do produto (o escritor da Agenda grava `appointment`; ver o
+ * `_handler.ts` de `agenda/agendamentos`), então adicionar, remover ou dar
+ * papel a um participante era impossível pela tela.
  *
- *  1. DEFESA ALÉM DA RLS. `target_id` não é FK para `contacts` — é o preço do
- *     `target_kind` polimórfico — então um link forjado pode apontar para
- *     contato de outra organização. A RLS derruba isso na consulta; a checagem
- *     de org aqui embaixo derruba mesmo se um dia a consulta rodar sem RLS.
- *     Os dois níveis precisam existir: é o segundo que sobrevive quando o
- *     primeiro falha.
- *  2. LÁPIDE DE FUSÃO APARECE PELO VENCEDOR. `is_merged_into` é o mapa que a
- *     fusão de contatos já reponta (baseline) — quem lê tem que subir o
- *     ponteiro, senão a tela exibe um contato que a fusão aposentou.
- *  3. ANONIMIZADO APARECE COMO ANONIMIZADO. A cascata LGPD já redigiu nome e
- *     telefone; a rota só não mente sobre o estado — daí o flag `anonimizado`
- *     no payload, para a tela marcar a pessoa.
+ * AS REGRAS (vocabulário, defesas e trilha) MORAM FORA DAQUI desde a F3 da
+ * #1506: `lib/leads/contatos-relacionados.ts` é o módulo que o MCP também usa,
+ * para que a ferramenta do agente e a rota não divirjam em nenhuma das três
+ * defesas — organização do ALVO além da RLS, lápide de fusão resolvida pelo
+ * vencedor e anonimizado exibido como anonimizado. O comentário longo de lá é a
+ * fonte; aqui fica só a tradução de recusa para status HTTP e o payload.
  */
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { randomUUID } from "node:crypto";
 import { type NextRequest } from "next/server";
+import { z } from "zod";
 
 import { ok, fail } from "@/lib/api/wrappers";
-import { nomeDoContato } from "@/lib/contacts/rotulo-do-contato";
-import { loadAuthUser } from "@/lib/auth/server";
 import { traduzir } from "@/lib/i18n/dicionario";
+import { loadAuthUser } from "@/lib/auth/server";
+import { extractBearer } from "@/lib/mcp/auth";
+import { requireSupportWrite } from "@/lib/impersonate/support";
 import { createClient } from "@/lib/supabase/server";
+import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
+import {
+  desligarContatoDoNegocio,
+  ErroDeContatoRelacionado,
+  lerContatosRelacionados,
+  ligarContatoAoNegocio,
+  type ContatoRelacionado,
+  type ResultadoDoVinculo,
+} from "@/lib/leads/contatos-relacionados";
+import { IDIOMA_PADRAO, type Idioma } from "@/lib/i18n/idiomas";
 
 export const dynamic = "force-dynamic";
 
+/**
+ * O VOCABULÁRIO DESTE VÍNCULO, reexportado do módulo para os outros leitores
+ * (`contacts/[id]/crm-summary` e `leads/[id]/conversas-e-ligacoes` importam
+ * daqui). O valor existe UMA vez, em `lib/leads/contatos-relacionados.ts`.
+ */
+export { ALVO_DE_CONTATO, VINCULO_DE_CONTATO } from "@/lib/leads/contatos-relacionados";
+export type { ContatoRelacionado } from "@/lib/leads/contatos-relacionados";
+
 interface RouteCtx {
   params: Promise<{ id: string }>;
-}
-
-interface LinhaDeContato {
-  id: string;
-  organization_id: string;
-  name: string | null;
-  display_name: string | null;
-  is_merged_into: string | null;
-  is_anonymized: boolean;
-}
-
-/** O que a tela recebe por pessoa: a âncora, o nome, o papel e o estado LGPD. */
-export interface ContatoRelacionado {
-  contact_id: string;
-  nome: string | null;
-  papel: string | null;
-  anonimizado: boolean;
-}
-
-/** `metadata.papel` é texto livre (F2 limita a 40); aqui só lemos o que veio. */
-function papelDo(metadata: unknown): string | null {
-  const bruto = (metadata as { papel?: unknown } | null | undefined)?.papel;
-  return typeof bruto === "string" && bruto.trim() !== "" ? bruto.trim() : null;
 }
 
 export async function GET(_req: NextRequest, ctx: RouteCtx): Promise<Response> {
   const requestId = randomUUID();
   const { id: leadId } = await ctx.params;
 
+  const authHeader = _req.headers.get("authorization");
+  if (extractBearer(authHeader)) {
+    const authz = await resolveAuthDual(_req, {
+      requestId,
+      resource: "crm_leads",
+      role: "viewer",
+      scope: "mcp:read",
+    });
+    if (!authz.ok) return authz.response;
+    const teto = await tetoDeEscritaDoToken(authz, "leads_contatos_relacionados", requestId);
+    if (teto) return teto;
+    return responder(authz.supabase, authz.organizationId, authz.idioma ?? IDIOMA_PADRAO, leadId, requestId);
+  }
+
+  // Sessão do navegador
   const supabase = await createClient();
   const {
     data: { user },
@@ -74,92 +89,154 @@ export async function GET(_req: NextRequest, ctx: RouteCtx): Promise<Response> {
     return fail("unauthenticated", "Auth required.", 401, { requestId });
   }
   const authUser = await loadAuthUser();
-  const t = (texto: string) => traduzir(texto, authUser?.idioma ?? "pt-BR");
+  return responder(supabase, null, authUser?.idioma ?? "pt-BR", leadId, requestId);
+}
 
-  // O lead vem pela RLS do caller — é ele que prova a org, nunca o body.
-  const { data: lead, error: leadErr } = await supabase
-    .from("crm_leads")
-    .select("id, organization_id")
-    .eq("id", leadId)
-    .maybeSingle();
-  if (leadErr) return fail("internal_error", leadErr.message, 500, { requestId });
-  if (!lead) return fail("not_found", t("Negócio não encontrado."), 404, { requestId });
-  const orgId = (lead as { organization_id: string }).organization_id;
-
-  // Filtro de tenant EXPLÍCITO na tabela (doutrina multi-tenancy da CLAUDE.md),
-  // não só RLS: o lead prova a org na linha acima, e o vínculo é da mesma org.
-  // A checagem de org dos CONTATOS continua embaixo, porque `target_id` não é FK
-  // e nenhuma consulta por id resolve sozinha de quem é o dono da linha.
-  const { data: links, error: linksErr } = await supabase
-    .from("crm_lead_links")
-    .select("target_id, metadata")
-    .eq("lead_id", leadId)
-    .eq("organization_id", orgId)
-    .eq("target_kind", "contact")
-    .eq("link_kind", "related")
-    // Ordem explícita: sem ela, a ordem da lista e o papel que vence na
-    // deduplicação ficariam por conta da ordem física da tabela.
-    .order("created_at", { ascending: true });
-  if (linksErr) return fail("internal_error", linksErr.message, 500, { requestId });
-
-  const linhasDeLink = (links ?? []) as unknown as { target_id: string; metadata: unknown }[];
-  const alvos = [...new Set(linhasDeLink.map((l) => l.target_id))];
-  if (alvos.length === 0) return ok([], { requestId });
-
-  const { data: contatos, error: contatosErr } = await supabase
-    .from("contacts")
-    .select("id, organization_id, name, display_name, is_merged_into, is_anonymized")
-    .in("id", alvos);
-  if (contatosErr) return fail("internal_error", contatosErr.message, 500, { requestId });
-
-  const porId = new Map<string, LinhaDeContato>();
-  for (const c of (contatos ?? []) as unknown as LinhaDeContato[]) porId.set(c.id, c);
-
-  // Sobe a cadeia de lápides até o ponteiro parar. 5 voltas de teto: fusão
-  // encadeada não deveria existir, mas o laço não pode ser infinito — e se o
-  // vencedor não vier do banco (linha inexistente), o `break` abaixo segura.
-  for (let volta = 0; volta < 5; volta++) {
-    const ponteiros = [
-      ...new Set(
-        [...porId.values()]
-          .map((c) => c.is_merged_into)
-          .filter((id): id is string => !!id && !porId.has(id)),
-      ),
-    ];
-    if (ponteiros.length === 0) break;
-    const { data: vencedores, error: vencedoresErr } = await supabase
-      .from("contacts")
-      .select("id, organization_id, name, display_name, is_merged_into, is_anonymized")
-      .in("id", ponteiros);
-    if (vencedoresErr) return fail("internal_error", vencedoresErr.message, 500, { requestId });
-    const novos = (vencedores ?? []) as unknown as LinhaDeContato[];
-    if (novos.length === 0) break;
-    for (const v of novos) porId.set(v.id, v);
-  }
-
-  const resultado: ContatoRelacionado[] = [];
-  const vistos = new Set<string>();
-  for (const link of linhasDeLink) {
-    let contato = porId.get(link.target_id) ?? null;
-    const seguidos = new Set<string>();
-    while (contato?.is_merged_into && !seguidos.has(contato.id)) {
-      seguidos.add(contato.id);
-      contato = porId.get(contato.is_merged_into) ?? null;
+async function responder(
+  supabase: SupabaseClient,
+  organizationId: string | null,
+  idioma: Idioma,
+  leadId: string,
+  requestId: string,
+): Promise<Response> {
+  const t = (texto: string) => traduzir(texto, idioma);
+  let relacionados: ContatoRelacionado[];
+  try {
+    relacionados = await lerContatosRelacionados(supabase, { organizationId, leadId });
+  } catch (e: unknown) {
+    if (e instanceof ErroDeContatoRelacionado) {
+      if (e.codigo === "negocio_nao_encontrado") {
+        return fail("not_found", t("Negócio não encontrado."), 404, { requestId });
+      }
+      return fail("internal_error", e.message, 500, { requestId });
     }
-    if (!contato) continue; // alvo apagado e sem vencedor resolvível: sem tela.
-    // DEFESA EM PROFUNDIDADE ALÉM DA RLS — `target_id` não é FK. Um link
-    // forjado de outra org não passa daqui mesmo que a RLS falhe. É esta
-    // linha que o teste da #1506 prende: sabote ela e o teste fica vermelho.
-    if (contato.organization_id !== orgId) continue;
-    if (vistos.has(contato.id)) continue;
-    vistos.add(contato.id);
-    resultado.push({
-      contact_id: contato.id,
-      nome: nomeDoContato(contato),
-      papel: papelDo(link.metadata),
-      anonimizado: contato.is_anonymized === true,
+    throw e;
+  }
+  return ok(relacionados, { requestId });
+}
+
+/**
+ * O corpo do POST: quem entra, e com que papel.
+ *
+ * Texto livre do operador ("pagante", "passageiro", "responsável financeiro"),
+ * com teto de 40. Ausente ou em branco LIMPA o papel — é assim que a tela tira
+ * um papel sem tirar a pessoa.
+ */
+const CorpoDoParticipante = z.object({
+  contact_id: z.string().uuid(),
+  papel: z.string().trim().max(40).nullish(),
+});
+
+/** O alvo do DELETE — na query, porque DELETE com corpo não é portátil. */
+const AlvoDoVinculo = z.object({ contact_id: z.string().uuid() });
+
+/** A recusa nomeada do módulo → o status e o código que a rota sempre devolveu. */
+function recusaComoResposta(
+  r: Extract<ResultadoDoVinculo, { ok: false }>,
+  t: (texto: string) => string,
+  requestId: string,
+): Response {
+  switch (r.codigo) {
+    case "negocio_nao_encontrado":
+      return fail("not_found", t("Negócio não encontrado."), 404, { requestId });
+    case "contato_nao_encontrado":
+      return fail("not_found", t("Contato não encontrado."), 404, { requestId });
+    case "contato_e_o_principal":
+      return fail(
+        "contact_is_principal",
+        t("Este contato já é o contato principal do negócio."),
+        409,
+        { requestId },
+      );
+    case "conflito":
+      return fail("conflict", r.mensagem, 409, { requestId });
+    default:
+      return fail("internal_error", r.mensagem, 500, { requestId });
+  }
+}
+
+export async function POST(req: NextRequest, ctx: RouteCtx): Promise<Response> {
+  const supportDenied = await requireSupportWrite();
+  if (supportDenied) return supportDenied;
+
+  const requestId = randomUUID();
+  const { id: leadId } = await ctx.params;
+
+  // Escrita é `agent`+ (spec 13 §4): `viewer` lê a lista e não a escreve.
+  // A guarda de suporte não substitui o papel — as duas valem.
+  const authz = await resolveAuthDual(req, {
+    requestId,
+    resource: "crm_lead_links",
+    role: "agent",
+    scope: "mcp:write",
+  });
+  if (!authz.ok) return authz.response;
+  const teto = await tetoDeEscritaDoToken(authz, "leads_contatos_relacionados", requestId);
+  if (teto) return teto;
+  const { supabase, organizationId, actor, idioma } = authz;
+  const t = (texto: string) => traduzir(texto, idioma ?? IDIOMA_PADRAO);
+
+  const parsed = CorpoDoParticipante.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) {
+    return fail("validation_failed", t("Corpo inválido."), 422, {
+      requestId,
+      details: { issues: parsed.error.issues },
+    });
+  }
+  const { contact_id: contactId, papel } = parsed.data;
+
+  const r = await ligarContatoAoNegocio(supabase, {
+    organizationId,
+    leadId,
+    contactId,
+    papel: papel ?? null,
+    requestId,
+    actorUserId: actor.type === "user" ? actor.id : null,
+    actorApiTokenId: authz.apiTokenId ?? null,
+  });
+  if (!r.ok) return recusaComoResposta(r, t, requestId);
+
+  return ok({ contact_id: r.contact_id, papel: r.papel }, { status: 201, requestId });
+}
+
+export async function DELETE(req: NextRequest, ctx: RouteCtx): Promise<Response> {
+  const supportDenied = await requireSupportWrite();
+  if (supportDenied) return supportDenied;
+
+  const requestId = randomUUID();
+  const { id: leadId } = await ctx.params;
+
+  const authz = await resolveAuthDual(req, {
+    requestId,
+    resource: "crm_lead_links",
+    role: "agent",
+    scope: "mcp:write",
+  });
+  if (!authz.ok) return authz.response;
+  const teto = await tetoDeEscritaDoToken(authz, "leads_contatos_relacionados", requestId);
+  if (teto) return teto;
+  const { supabase, organizationId, actor, idioma } = authz;
+  const t = (texto: string) => traduzir(texto, idioma ?? IDIOMA_PADRAO);
+
+  const parsed = AlvoDoVinculo.safeParse({
+    contact_id: req.nextUrl.searchParams.get("contact_id"),
+  });
+  if (!parsed.success) {
+    return fail("validation_failed", t("Corpo inválido."), 422, {
+      requestId,
+      details: { issues: parsed.error.issues },
     });
   }
 
-  return ok(resultado, { requestId });
+  const r = await desligarContatoDoNegocio(supabase, {
+    organizationId,
+    leadId,
+    contactId: parsed.data.contact_id,
+    requestId,
+    actorUserId: actor.type === "user" ? actor.id : null,
+    actorApiTokenId: authz.apiTokenId ?? null,
+  });
+  if (!r.ok) return recusaComoResposta(r, t, requestId);
+
+  return ok({ contact_id: r.contact_id, removido: r.removido }, { requestId });
 }

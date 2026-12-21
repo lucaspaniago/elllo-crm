@@ -9,6 +9,16 @@ import { requireRole } from "@/lib/auth/require-role";
 import type { AuthUser } from "@/lib/auth/types";
 import { createClient } from "@/lib/supabase/server";
 
+
+// #5178 — a rota pergunta pela EMPRESA (instalação E empresa) antes de tocar na
+// tabela do módulo. O gate tem teste próprio, com banco de verdade:
+// `tests/unit/modulos-por-empresa-5178.test.ts`. Aqui ele responde "pode", para o
+// caso sob teste continuar sendo o que o nome do arquivo diz.
+vi.mock("@/lib/organizacao/capacidades", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/organizacao/capacidades")>()),
+  moduloDaEmpresaLigado: vi.fn(async () => true),
+}));
+
 vi.mock("@/lib/auth/require-role", () => ({ requireRole: vi.fn() }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: vi.fn() }));
 vi.mock("@/lib/impersonate/support", () => ({ requireSupportWrite: vi.fn(async () => null) }));
@@ -46,15 +56,33 @@ function negado(): void {
   } as never);
 }
 
-function fakeSupabase(resultado: { data: unknown; error: { code?: string } | null }) {
-  const builder: Record<string, unknown> = {
-    select: () => builder,
-    order: () => Promise.resolve(resultado),
-    eq: () => builder,
-    insert: () => builder,
-    single: () => Promise.resolve(resultado),
+/**
+ * Dublê do PostgREST.
+ *
+ * `organizations` responde `currency` porque o POST resolve a moeda da parcela
+ * no SERVIDOR desde o #3379 (`moedaDaOrganizacao` lê `organizations.currency`
+ * com `maybeSingle`). As outras tabelas devolvem o `resultado` do caso — é o
+ * mesmo dublê de antes, com a leitura que a rota passou a fazer.
+ */
+function fakeSupabase(
+  resultado: { data: unknown; error: { code?: string } | null },
+  moeda = "BRL",
+) {
+  const builderPara = (tabela: string): Record<string, unknown> => {
+    const builder: Record<string, unknown> = {
+      select: () => builder,
+      order: () => Promise.resolve(resultado),
+      eq: () => builder,
+      insert: () => builder,
+      single: () => Promise.resolve(resultado),
+      maybeSingle: () =>
+        Promise.resolve(
+          tabela === "organizations" ? { data: { currency: moeda }, error: null } : resultado,
+        ),
+    };
+    return builder;
   };
-  return { from: () => builder };
+  return { from: (tabela: string) => builderPara(tabela) };
 }
 
 beforeEach(() => {

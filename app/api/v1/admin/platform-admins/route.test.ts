@@ -14,7 +14,8 @@ import { createAdminClient } from "@/lib/supabase/admin";
  * estado real. Só 404/user_not_found é ausência de verdade (grant órfão).
  */
 
-vi.mock("@/lib/auth/requirePlatformAdmin", () => ({
+vi.mock("@/lib/auth/requirePlatformAdmin", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/auth/requirePlatformAdmin")>()),
   requirePlatformAdmin: vi.fn(),
 }));
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: vi.fn() }));
@@ -64,11 +65,14 @@ function makeAdminStub(cfg: Cfg) {
     };
   });
 
+  // A rota ordena por duas colunas e lê em fatias (`range`); as linhas do
+  // dublê cabem numa fatia só, e é o `range` que encerra a consulta.
   const builder = {
     select: () => builder,
-    order: () =>
+    order: () => builder,
+    range: (inicio: number, fim: number) =>
       Promise.resolve({
-        data: cfg.rowsError ? null : (cfg.rows ?? []),
+        data: cfg.rowsError ? null : (cfg.rows ?? []).slice(inicio, fim + 1),
         error: cfg.rowsError ?? null,
       }),
   };

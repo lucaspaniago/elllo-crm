@@ -104,10 +104,17 @@ describe("montarAvisoDeCaso", () => {
     expect(texto).toContain(BASE.link);
   });
 
-  it("ensina a equipe a responder com o id do caso e a IA retoma o cliente", () => {
+  it("ensina a responder SEM o id do caso — o corpo não carrega UUID (#5377)", () => {
     const texto = montarAvisoDeCaso(BASE);
-    expect(texto).toContain(`RESPONDER ${BASE.caseId} <resposta ou decisão>`);
-    expect(texto).toContain(`PERGUNTAR ${BASE.caseId} <pergunta ao cliente>`);
+    // O UUID sobrevive só na linha do link (`?caso=<uuid>`): o texto que a
+    // equipe lê e digita não carrega mais 36 caracteres.
+    expect(texto.split("\n").filter((l) => !l.startsWith("Abrir:")).join("\n")).not.toContain(
+      BASE.caseId,
+    );
+    expect(texto).toContain("Caso: #0B1F");
+    expect(texto).toContain(
+      "Sem citação, envie RESPONDER #0B1F e a orientação, ou PERGUNTAR #0B1F e a pergunta ao cliente.",
+    );
     expect(texto).toContain("A IA usa sua orientação e o histórico para continuar o atendimento.");
   });
 
@@ -158,7 +165,7 @@ describe("montarAvisoDeCaso", () => {
     });
     expect(texto).toContain("Assunto: A IA prometeu algo e travou");
     expect(texto).not.toContain("Promessa não cumprida");
-    expect(texto).toContain("(resumo escrito pela IA a partir da conversa)");
+    expect(texto).toContain("(montado automaticamente; confira na conversa)");
   });
 
   it("espanhol: as frases fixas são traduzidas", () => {
@@ -174,4 +181,32 @@ describe("montarAvisoDeCaso", () => {
     // puro de propósito, e `tests/unit/branding.test.ts` varre /deskcomm/i aqui.
     expect(montarAvisoDeCaso({ ...BASE, marca: "Zap do João" })).toContain("Zap do João");
   });
+});
+
+
+it("o retorno mostra a resposta sanitizada e os comandos do ciclo, preservando o Caso", () => {
+  const eventId = "88888888-8888-4888-8888-888888888888";
+  const texto = montarAvisoDeCaso({ ...BASE, atualizacao: { eventId, ask: "Qual opção?", info: "Primeira https://mal.example" } });
+  expect(texto).toContain("atualização do caso esperando você");
+  expect(texto).toContain("Pergunta da equipe: Qual opção?");
+  expect(texto).toContain("Nova informação do cliente: Primeira");
+  expect(texto).not.toContain("mal.example");
+  // O ciclo do aviso de atualização vem da ENTREGA (`update_event_id`), não de
+  // um id digitado: o texto não repete nem o do caso nem o do evento (#5377).
+  expect(texto).not.toContain(eventId);
+  expect(texto.split("\n").filter((l) => !l.startsWith("Abrir:")).join("\n")).not.toContain(
+    BASE.caseId,
+  );
+  expect(texto).toContain("Caso: #0B1F");
+  expect(montarAvisoDeCaso({ ...BASE, respostaWhatsappHabilitada: false, atualizacao: { eventId, ask: "Pergunta", info: "Resposta" } })).not.toContain("RESPONDER");
+});
+
+it("só ensina a citar o aviso quando a conexão lê a citação (#5257)", () => {
+  // Nas conexões cuja ingestão ainda não repassa a citação, a resposta citada
+  // seria ignorada sem confirmação: ensinar o gesto ali é deixar a equipe falando sozinha.
+  const linha = "Responda citando esta mensagem, só com a orientação.";
+  expect(montarAvisoDeCaso({ ...BASE, citacaoHabilitada: true })).toContain(linha);
+  expect(montarAvisoDeCaso({ ...BASE, citacaoHabilitada: false })).not.toContain(linha);
+  expect(montarAvisoDeCaso({ ...BASE })).not.toContain(linha);
+  expect(montarAvisoDeCaso({ ...BASE, respostaWhatsappHabilitada: false, citacaoHabilitada: true })).not.toContain(linha);
 });

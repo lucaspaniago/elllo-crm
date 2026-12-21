@@ -87,6 +87,7 @@ IMAGE="${TEST_DB_IMAGE:-pgvector/pgvector:pg15}"
 # arquivos, não por defeito do produto. Gate que sorteia não prova o isolamento
 # multi-tenant que ele carrega.
 TEMPLATE="inv_baseline"
+TEMPLATE_UMA_APLICACAO="inv_baseline_uma_aplicacao"
 
 [ -f "$BASELINE" ] || { echo "FATAL: $BASELINE não encontrado" >&2; exit 1; }
 
@@ -114,6 +115,109 @@ MEDIDOS=("$BASELINE" "$ROOT/tests/invariants" "$ROOT/scripts/test-db.sh" "$ROOT/
 arvore_mexeu() {
   find "${MEDIDOS[@]}" -type f -newer "$CARIMBO" 2>/dev/null | head -20
 }
+
+# A RECUSA. Chamada depois do vitest e ANTES da palavra "verde", porque o que se
+# recusa aqui é o próprio resultado — inclusive um resultado que passou.
+recusar_se_a_arvore_mexeu() {
+  mexidos="$(arvore_mexeu)"
+  if [ -n "$mexidos" ]; then
+    echo "" >&2
+    echo "FATAL: a árvore mudou DURANTE a corrida — este resultado não vale, tenha ele passado ou não." >&2
+    echo "       Arquivos tocados depois do início:" >&2
+    echo "$mexidos" | sed 's/^/         /' >&2
+    echo "       O veredito acima mediu uma mistura: parte do run viu o arquivo antigo," >&2
+    echo "       parte viu o novo, e nenhuma árvore que existe hoje foi medida inteira." >&2
+    echo "       Rode de novo com a árvore parada." >&2
+    exit 1
+  fi
+}
+
+# O PARALELO: `TEST_DB_WORKERS=N` (padrão 1, que é o caminho de sempre).
+#
+# Com N > 1, este processo não sobe container nenhum. Ele chama N vezes este
+# mesmo script como PREPARADOR (cada um sobe o SEU container e faz o preparo
+# inteiro de sempre, com todas as conferências) e roda UM vitest com N workers.
+# O setupFile (tests/db/banco-limpo-por-arquivo.ts) aponta cada worker para um
+# container pelo `VITEST_POOL_ID`: cada arquivo continua com banco próprio, e
+# dois workers nunca dividem um container — o isolamento da issue #207 por
+# construção, sem mudar teste nenhum.
+#
+# A ordem do encerramento é a que não deixa container para trás:
+#   1. escreve "parar" e manda TERM aos preparadores (o trap de cada um remove
+#      o seu container);
+#   2. ESPERA todos saírem;
+#   3. só então remove o que ainda tiver o label desta rodada — o container de
+#      um preparador morto por kill -9, que não rodou trap nenhum.
+# Varrer antes de esperar perderia o container que um preparador ainda lento
+# cria depois da varredura.
+WORKERS="${TEST_DB_WORKERS:-1}"
+case "$WORKERS" in
+  ''|*[!0-9]*|0) echo "FATAL: TEST_DB_WORKERS precisa ser um inteiro maior que zero (veio '$WORKERS')" >&2; exit 1;;
+esac
+if [ -z "${TEST_DB_PREPARO:-}" ] && [ "$WORKERS" -gt 1 ]; then
+  if [ -n "$PORT_PEDIDA" ]; then
+    echo "FATAL: TEST_DB_PORT=$PORT_PEDIDA com TEST_DB_WORKERS=$WORKERS: N containers não publicam a mesma porta." >&2
+    exit 1
+  fi
+  RODADA="test-db-$$-$(date +%s)"
+  DIR_RODADA="$(mktemp -d "${TMPDIR:-/tmp}/deskcomm-test-db-rodada.XXXXXX")"
+  PREPARADORES=()
+  encerrar_rodada() {
+    touch "$DIR_RODADA/parar"
+    for p in ${PREPARADORES[@]+"${PREPARADORES[@]}"}; do kill -TERM "$p" 2>/dev/null || true; done
+    for p in ${PREPARADORES[@]+"${PREPARADORES[@]}"}; do wait "$p" 2>/dev/null || true; done
+    sobras="$(docker ps -aq --filter "label=deskcomm.rodada=$RODADA" 2>/dev/null || true)"
+    if [ -n "$sobras" ]; then
+      echo "==> teardown: removendo container de preparador que não saiu sozinho"
+      # shellcheck disable=SC2086
+      docker rm -fv $sobras >/dev/null 2>&1 || true
+    fi
+    rm -rf "$DIR_RODADA"
+    rm -f "$CARIMBO"
+  }
+  trap encerrar_rodada EXIT
+
+  echo "==> $WORKERS containers, um por worker do vitest (rodada $RODADA)"
+  for i in $(seq 1 "$WORKERS"); do
+    TEST_DB_PREPARO="$DIR_RODADA/$i" TEST_DB_RODADA="$RODADA" TEST_DB_PAI="$$" \
+      bash "$0" > "$DIR_RODADA/$i.log" 2>&1 &
+    PREPARADORES+=("$!")
+  done
+
+  # Espera os N. Um preparador que sai antes de ficar pronto derruba a rodada:
+  # rodar com menos containers do que workers poria dois workers no mesmo banco.
+  while :; do
+    prontos=0
+    for i in $(seq 1 "$WORKERS"); do
+      if [ -f "$DIR_RODADA/$i.pronto" ]; then
+        prontos=$((prontos + 1))
+      elif ! kill -0 "${PREPARADORES[$((i - 1))]}" 2>/dev/null; then
+        echo "FATAL: o preparo do container $i de $WORKERS falhou. O log dele:" >&2
+        cat "$DIR_RODADA/$i.log" >&2
+        exit 1
+      fi
+    done
+    [ "$prontos" -eq "$WORKERS" ] && break
+    sleep 1
+  done
+
+  # O preparo é o mesmo nos N: mostrar um basta, e um vermelho de schema
+  # aparece acima, no log de quem falhou, sem N cópias intercaladas.
+  cat "$DIR_RODADA/1.log"
+  echo "    ✓ os outros $((WORKERS - 1)) containers passaram pelo mesmo preparo"
+  POOL=""
+  for i in $(seq 1 "$WORKERS"); do POOL="$POOL $(cat "$DIR_RODADA/$i.pronto")"; done
+
+  echo "==> invariantes: vitest com $WORKERS workers, um container cada — banco novo por ARQUIVO, ordem sorteada"
+  TEST_DB_POOL="${POOL# }" TEST_DB_TEMPLATE="$TEMPLATE" \
+    TEST_DB_TEMPLATE_UMA_APLICACAO="$TEMPLATE_UMA_APLICACAO" \
+    vitest run --config vitest.db.config.ts --sequence.shuffle.files=true \
+      --fileParallelism --maxWorkers="$WORKERS" "$@"
+
+  recusar_se_a_arvore_mexeu
+  echo "==> test:db verde"
+  exit 0
+fi
 
 cleanup() {
   echo "==> teardown: removendo container $CONTAINER"
@@ -144,6 +248,7 @@ echo "==> subindo $IMAGE como $CONTAINER (worktree $DONO_WORKTREE, branch $DONO_
 docker run -d --rm --name "$CONTAINER" \
   -p "$PUBLICACAO" \
   --label "deskcomm.harness=test-db" \
+  --label "deskcomm.rodada=${TEST_DB_RODADA:-$$}" \
   --label "deskcomm.worktree=$DONO_WORKTREE" \
   --label "deskcomm.branch=$DONO_BRANCH" \
   -e POSTGRES_PASSWORD=postgres \
@@ -273,6 +378,25 @@ alter default privileges for role postgres in schema public grant all on tables 
 alter default privileges for role postgres in schema public grant all on tables to authenticated;
 alter default privileges for role postgres in schema public grant all on tables to service_role;
 
+-- PERFIL LEGADO DO BOOTSTRAP, TAMBÉM PARA SEQUENCES (Refs #887).
+--
+-- O harness reproduz o perfil ALL observado nas imagens Supabase legadas, para
+-- que um REVOKE do produto seja testado contra uma origem realmente concedida.
+-- Isso NÃO obriga tabelas finais a manter ALL nem desfaz o fechamento escolhido
+-- pelo provedor (decisão219A). É uma régua do instrumento, não uma migration.
+-- Em sequence, ALL concede SELECT, UPDATE e USAGE. nextval aceita USAGE OU
+-- UPDATE; currval/lastval aceitam USAGE OU SELECT. Sem a concessão de sequence,
+-- o modelo fica mais restritivo que o perfil legado e uma negação pode passar
+-- no gate enquanto o papel conseguiria usar a sequence no produto modelado.
+--
+-- Perfil medido em supabase/postgres:15.19.0.004 (26/10/2026):
+-- postgres/public: TABLES arwdDxt, SEQUENCES rwU, FUNCTIONS X nos três papéis.
+-- No PG17, ALL de tabela inclui também MAINTAIN. A sonda abaixo registra o
+-- conjunto inteiro da major, antes de qualquer SQL do baseline.
+alter default privileges for role postgres in schema public grant all on sequences to anon;
+alter default privileges for role postgres in schema public grant all on sequences to authenticated;
+alter default privileges for role postgres in schema public grant all on sequences to service_role;
+
 create schema if not exists auth;
 create schema if not exists extensions;
 
@@ -383,6 +507,25 @@ echo "==> conferindo que o banco efêmero é o do PRODUTO (antes do baseline)"
 # `-q` é obrigatório: sem ele o stdout leva "CREATE FUNCTION"/"DROP FUNCTION"
 # junto do resultado e a comparação com "t" falha sempre — sonda que reprova o
 # banco certo é tão inútil quanto sonda que aprova o errado.
+# Recibo próprio do harness, anterior ao baseline. O schema test_db já é usado
+# pelos marcadores; sua ACL compartilhada permanece intacta. Só esta tabela nova
+# é fechada aos papéis da API. Os moldes copiam o recibo, não os objetos de sonda.
+psql_install <<'SQL'
+create schema if not exists test_db;
+create table test_db.acl_do_bootstrap (
+  familia text not null,
+  papel text not null,
+  major integer not null,
+  perfil text not null,
+  antes_do_baseline boolean not null,
+  sondas_removidas_antes_do_baseline boolean not null default false,
+  diretos text[] not null,
+  efetivos text[] not null,
+  primary key (familia, papel)
+);
+revoke all on table test_db.acl_do_bootstrap from public, anon, authenticated, service_role;
+SQL
+
 fidelidade="$(docker exec -i "$CONTAINER" psql -U postgres -d "$TEMPLATE" -v ON_ERROR_STOP=1 -q -tA -f - <<'SQL'
 create function public.fn_sonda_fidelidade_do_harness() returns int
   language sql security definer as $fn$ select 1 $fn$;
@@ -391,6 +534,21 @@ select exists (
    where p.proname = 'fn_sonda_fidelidade_do_harness'
      and split_part(a::text, '=', 1) = 'anon'
 );
+
+-- A ACL direta registra a origem; a efetiva também pode vir de herança/PUBLIC.
+insert into test_db.acl_do_bootstrap
+  (familia, papel, major, perfil, antes_do_baseline, diretos, efetivos)
+select 'functions', papel, current_setting('server_version_num')::integer / 10000,
+       'supabase-public-legado-all',
+       to_regclass('public.organizations') is null
+         and to_regclass('test_db.aplicacoes_do_baseline') is null,
+       coalesce((select array_agg(distinct a.privilege_type order by a.privilege_type)
+                   from pg_proc objeto, aclexplode(objeto.proacl) a
+                  where objeto.oid = 'public.fn_sonda_fidelidade_do_harness()'::regprocedure and a.grantee = papel::regrole), '{}'::text[]),
+       coalesce((select array_agg(privilegio order by privilegio)
+                   from unnest(array['EXECUTE']::text[]) privilegios(privilegio)
+                  where has_function_privilege(papel, 'public.fn_sonda_fidelidade_do_harness()', privilegio)), '{}'::text[])
+  from (values ('anon'), ('authenticated'), ('service_role')) papeis(papel);
 drop function public.fn_sonda_fidelidade_do_harness();
 SQL
 )"
@@ -425,6 +583,21 @@ select count(distinct a.grantee)
  where c.oid = 'public.sonda_fidelidade_do_harness'::regclass
    and a.privilege_type = 'DELETE'
    and a.grantee in ('anon'::regrole, 'authenticated'::regrole, 'service_role'::regrole);
+
+-- A ACL direta registra a origem; a efetiva também pode vir de herança/PUBLIC.
+insert into test_db.acl_do_bootstrap
+  (familia, papel, major, perfil, antes_do_baseline, diretos, efetivos)
+select 'tables', papel, current_setting('server_version_num')::integer / 10000,
+       'supabase-public-legado-all',
+       to_regclass('public.organizations') is null
+         and to_regclass('test_db.aplicacoes_do_baseline') is null,
+       coalesce((select array_agg(distinct a.privilege_type order by a.privilege_type)
+                   from pg_class objeto, aclexplode(objeto.relacl) a
+                  where objeto.oid = 'public.sonda_fidelidade_do_harness'::regclass and a.grantee = papel::regrole), '{}'::text[]),
+       coalesce((select array_agg(privilegio order by privilegio)
+                   from unnest(array['DELETE','INSERT','REFERENCES','SELECT','TRIGGER','TRUNCATE','UPDATE']::text[] || case when current_setting('server_version_num')::integer >= 170000 then array['MAINTAIN']::text[] else '{}'::text[] end) privilegios(privilegio)
+                  where has_table_privilege(papel, 'public.sonda_fidelidade_do_harness', privilegio)), '{}'::text[])
+  from (values ('anon'), ('authenticated'), ('service_role')) papeis(papel);
 drop table public.sonda_fidelidade_do_harness;
 SQL
 )"
@@ -440,6 +613,55 @@ if [ "$fidelidade_tabelas" != "3" ]; then
 fi
 echo "    ✓ tabela nova nasce com DELETE direto para anon, authenticated e service_role"
 
+# A terceira família é medida também antes do baseline, em objeto próprio.
+# USAGE direto nos três papéis identifica a concessão do perfil legado. Não é a
+# única forma de autorizar nextval: UPDATE também basta. O recibo guarda SELECT,
+# UPDATE e USAGE, por papel, para não confundir essa sonda com prova de uso.
+fidelidade_sequences="$(docker exec -i "$CONTAINER" psql -U postgres -d "$TEMPLATE" -v ON_ERROR_STOP=1 -q -tA -f - <<'SQL'
+create sequence public.sonda_fidelidade_do_harness_seq;
+select count(distinct a.grantee)
+  from pg_class c, aclexplode(c.relacl) a
+ where c.oid = 'public.sonda_fidelidade_do_harness_seq'::regclass
+   and a.privilege_type = 'USAGE'
+   and a.grantee in ('anon'::regrole, 'authenticated'::regrole, 'service_role'::regrole);
+
+-- A ACL direta registra a origem; a efetiva também pode vir de herança/PUBLIC.
+insert into test_db.acl_do_bootstrap
+  (familia, papel, major, perfil, antes_do_baseline, diretos, efetivos)
+select 'sequences', papel, current_setting('server_version_num')::integer / 10000,
+       'supabase-public-legado-all',
+       to_regclass('public.organizations') is null
+         and to_regclass('test_db.aplicacoes_do_baseline') is null,
+       coalesce((select array_agg(distinct a.privilege_type order by a.privilege_type)
+                   from pg_class objeto, aclexplode(objeto.relacl) a
+                  where objeto.oid = 'public.sonda_fidelidade_do_harness_seq'::regclass and a.grantee = papel::regrole), '{}'::text[]),
+       coalesce((select array_agg(privilegio order by privilegio)
+                   from unnest(array['SELECT','UPDATE','USAGE']::text[]) privilegios(privilegio)
+                  where has_sequence_privilege(papel, 'public.sonda_fidelidade_do_harness_seq', privilegio)), '{}'::text[])
+  from (values ('anon'), ('authenticated'), ('service_role')) papeis(papel);
+drop sequence public.sonda_fidelidade_do_harness_seq;
+SQL
+)"
+if [ "$fidelidade_sequences" != "3" ]; then
+  echo "FATAL: o bootstrap de teste não reproduziu USAGE direto em sequence nos três papéis." >&2
+  echo "       Perfil legado ALL: sem essa origem, o modelo é mais restritivo e pode aprovar" >&2
+  echo "       uma negação que não valeria no produto modelado. Confira as três concessões" >&2
+  echo "       on sequences do prelude; nextval admite USAGE OU UPDATE." >&2
+  exit 1
+fi
+echo "    ✓ sequence nova nasce com USAGE direto para anon, authenticated e service_role"
+
+# A prova de remoção também é anterior ao produto, não apenas ao Vitest.
+psql_install <<'SQL'
+update test_db.acl_do_bootstrap
+   set sondas_removidas_antes_do_baseline =
+       to_regclass('public.sonda_fidelidade_do_harness') is null
+       and to_regclass('public.sonda_fidelidade_do_harness_seq') is null
+       and to_regprocedure('public.fn_sonda_fidelidade_do_harness()') is null
+       and to_regclass('public.organizations') is null
+       and to_regclass('test_db.aplicacoes_do_baseline') is null;
+SQL
+
 echo "==> modo INSTALL: aplicando baseline.sql com ON_ERROR_STOP=1"
 aplicar_baseline
 echo "    ✓ install ok"
@@ -451,7 +673,6 @@ echo "    ✓ install ok"
 # passada deixou de fazer por ordem dentro do arquivo, a segunda faz. Invariante
 # que precisa medir a instalação nova lê `$TEST_DB_TEMPLATE_UMA_APLICACAO` e confere
 # em `test_db.aplicacoes_do_baseline` que ela é de fato de UMA aplicação.
-TEMPLATE_UMA_APLICACAO="inv_baseline_uma_aplicacao"
 docker exec "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 \
   -c "create database $TEMPLATE_UMA_APLICACAO template $TEMPLATE" >/dev/null
 echo "    ✓ molde de aplicação única: $TEMPLATE_UMA_APLICACAO"
@@ -493,6 +714,20 @@ drop database if exists postgres with (force);
 create database postgres template $TEMPLATE;
 SQL
 
+# O PREPARADOR (TEST_DB_WORKERS > 1): quem chamou este processo foi o bloco
+# "O PARALELO", lá em cima, e quem roda o vitest é ele. Aqui o container está
+# pronto: avisa, e fica de pé até o pai escrever "parar" ou morrer. O `kill -0`
+# é o que impede um pai morto por kill -9 de deixar este container de pé para
+# sempre; a saída passa pelo trap, que remove o container.
+if [ -n "${TEST_DB_PREPARO:-}" ]; then
+  printf '%s:%s\n' "$CONTAINER" "$PORT" > "$TEST_DB_PREPARO.escrevendo"
+  mv "$TEST_DB_PREPARO.escrevendo" "$TEST_DB_PREPARO.pronto"
+  while [ ! -e "$(dirname "$TEST_DB_PREPARO")/parar" ] && kill -0 "$TEST_DB_PAI" 2>/dev/null; do
+    sleep 1
+  done
+  exit 0
+fi
+
 echo "==> invariantes: vitest (tests/invariants) — banco novo por ARQUIVO, ordem sorteada"
 # `--sequence.shuffle.files`: com o isolamento por arquivo a ordem deixa de ser
 # variável escondida, e sortear é o que impede a próxima colisão de fixture de
@@ -501,18 +736,6 @@ TEST_DB_CONTAINER="$CONTAINER" TEST_DB_TEMPLATE="$TEMPLATE" TEST_DB_PORT="$PORT"
   TEST_DB_TEMPLATE_UMA_APLICACAO="$TEMPLATE_UMA_APLICACAO" \
   vitest run --config vitest.db.config.ts --sequence.shuffle.files=true "$@"
 
-# A RECUSA. Vem depois do vitest e ANTES da palavra "verde", porque o que se
-# recusa aqui é o próprio resultado — inclusive um resultado que passou.
-mexidos="$(arvore_mexeu)"
-if [ -n "$mexidos" ]; then
-  echo "" >&2
-  echo "FATAL: a árvore mudou DURANTE a corrida — este resultado não vale, tenha ele passado ou não." >&2
-  echo "       Arquivos tocados depois do início:" >&2
-  echo "$mexidos" | sed 's/^/         /' >&2
-  echo "       O veredito acima mediu uma mistura: parte do run viu o arquivo antigo," >&2
-  echo "       parte viu o novo, e nenhuma árvore que existe hoje foi medida inteira." >&2
-  echo "       Rode de novo com a árvore parada." >&2
-  exit 1
-fi
+recusar_se_a_arvore_mexeu
 
 echo "==> test:db verde"

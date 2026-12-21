@@ -39,6 +39,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { NotificationPrefsClient as NotificationPrefsClientType } from "./_client";
+import type { ResultadoDaInscricao } from "@/lib/notifications/push_client";
 import type * as Prefs from "@/lib/notifications/prefs";
 
 vi.mock("@/hooks/i18n/useT", () => ({ useT: () => (chave: string) => chave }));
@@ -54,9 +55,28 @@ vi.mock("@/hooks/notifications/useNotificationPermission", () => ({
 
 const pushClient = vi.hoisted(() => ({
   encerrarPushDesteAparelho: vi.fn(async () => {}),
-  syncPushSubscription: vi.fn(async () => {}),
+  // O retorno é tipado com o CONTRATO de propósito (#3116): sem a anotação o
+  // `mockResolvedValueOnce` estreita para `{ situacao: string; motivo: string }`
+  // e o `status`/`codigo` da recusa reprovam no typecheck do CI com o vitest
+  // verde — a armadilha que já custou PR neste repo.
+  syncPushSubscription: vi.fn(
+    async (): Promise<ResultadoDaInscricao> => ({ situacao: "ativo", motivo: "" }),
+  ),
 }));
-vi.mock("@/lib/notifications/push_client", () => pushClient);
+/**
+ * ⚠️ `importOriginal`, E NÃO UM OBJETO SÓ COM OS DOIS DUBLÊS.
+ *
+ * `_client.tsx` chama `pushNaoEntrega` (a tabela causa × interruptor) e
+ * `ehMotivoDoAparelho`, além do `syncPushSubscription`. Um dublê que só traz os
+ * dois de sempre deixa as outras DUAS `undefined`, a tela lança ao clicar e o
+ * teste morre com "expected null not to be null" — que parece defeito do
+ * componente e não é. Aqui só a ida à rede é dublada; a decisão é a de produção,
+ * que é justamente o que este arquivo mede.
+ */
+vi.mock("@/lib/notifications/push_client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/notifications/push_client")>()),
+  ...pushClient,
+}));
 
 const CHAVE = "notify.prefs.v1";
 
@@ -171,9 +191,23 @@ describe("o interruptor de Push de mensagem liga e desliga a inscrição do apar
     });
   }
 
-  it("desligar encerra o push deste aparelho", async () => {
+  it("desligar só o de mensagem NÃO encerra o aparelho: regrava a inscrição com o tipo calado", async () => {
     const container = montar();
     await clicar(container, "Nova mensagem via push");
+    expect(pushClient.encerrarPushDesteAparelho).not.toHaveBeenCalled();
+    expect(pushClient.syncPushSubscription).toHaveBeenCalledTimes(1);
+    expect(prefs.tiposCalados(prefs.lerPrefs())).toEqual(["message"]);
+  });
+
+  it("desligar o ÚLTIMO push ligado encerra o push deste aparelho", async () => {
+    window.localStorage.setItem(
+      CHAVE,
+      JSON.stringify(
+        Object.fromEntries(prefs.NOTIFY_UI_CATEGORIES.map((c) => [c, { in_app: true, push: c === "lead_assigned" }])),
+      ),
+    );
+    const container = montar();
+    await clicar(container, "Lead atribuído a você via push");
     expect(pushClient.encerrarPushDesteAparelho).toHaveBeenCalledTimes(1);
     expect(pushClient.syncPushSubscription).not.toHaveBeenCalled();
   });
@@ -186,25 +220,259 @@ describe("o interruptor de Push de mensagem liga e desliga a inscrição do apar
     expect(pushClient.encerrarPushDesteAparelho).not.toHaveBeenCalled();
   });
 
-  it("outras categorias e o in-app não mexem na inscrição", async () => {
+  /**
+   * ISSUE #3116 — a recusa tem de CHEGAR À TELA, e o interruptor não mente.
+   *
+   * O servidor recusou (422) a inscrição; `syncPushSubscription` reporta
+   * `recusado`. A tela mostra a frase e o interruptor volta a desligar, porque
+   * nenhum aviso chegaria com o site fechado. No código antigo nada disso
+   * acontecia: o interruptor ficava ligado em silêncio.
+   */
+  it("inscrição recusada pelo servidor: a mensagem aparece e o interruptor NÃO fica ligado", async () => {
+    window.localStorage.setItem(CHAVE, JSON.stringify({ message: { in_app: true, push: false } }));
+    pushClient.syncPushSubscription.mockResolvedValueOnce({
+      situacao: "recusado",
+      motivo: "Campos inválidos.",
+      status: 422,
+      codigo: "validation_failed",
+    });
     const container = montar();
-    await clicar(container, "Lead ganho via push");
-    await clicar(container, "Nova mensagem via in_app");
-    expect(pushClient.encerrarPushDesteAparelho).not.toHaveBeenCalled();
-    expect(pushClient.syncPushSubscription).not.toHaveBeenCalled();
+
+    await clicar(container, "Nova mensagem via push");
+
+    expect(container.querySelector('[data-testid="push-recusado"]')).not.toBeNull();
+    expect(container.textContent).toContain(
+      "O servidor recusou a inscrição deste aparelho, então os avisos não vão chegar: o interruptor de Push voltou a ficar desligado.",
+    );
+    // A frase do servidor também chega — é o que a rota já devolve.
+    expect(container.textContent).toContain("Campos inválidos.");
+    // E o interruptor voltou a desligar: `alerts-enable`, nunca `alerts-toggle`.
+    expect(container.innerHTML).toContain('data-testid="alerts-enable"');
+    expect(container.innerHTML).not.toContain('data-testid="alerts-toggle"');
   });
 
-  // A inscrição é do aparelho e o servidor não separa categorias: sem ela,
-  // nenhum push chega. A tela não pode mostrar os outros como ligados.
-  it("com o push de mensagem desligado, os outros pushes aparecem desligados e travados, com o porquê", () => {
+  /**
+   * ISSUE #3116, O CAMINHO DE AÇÃO: serviço de push fora da lista.
+   *
+   * A recusa é DEFINITIVA — este navegador não é aceito aqui —, então o
+   * interruptor cai e a tela diz o motivo real (não "Campos inválidos."). Mas
+   * a inscrição que o navegador guarda pode ser antiga: o botão desfaz e refaz,
+   * e é o único jeito de a pessoa voltar a receber aviso sem trocar de navegador.
+   */
+  it("serviço de push fora da lista: motivo real na tela e o botão de refazer a inscrição", async () => {
+    window.localStorage.setItem(CHAVE, JSON.stringify({ message: { in_app: true, push: false } }));
+    const frase =
+      "O serviço de push deste navegador não está entre os que esta instalação entrega — atualize o navegador e refaça a inscrição.";
+    pushClient.syncPushSubscription
+      .mockResolvedValueOnce({
+        situacao: "recusado",
+        motivo: frase,
+        status: 422,
+        codigo: "push_service_unsupported",
+      })
+      // O caminho de ação: refazer pede a inscrição NOVA e, aceita, religa.
+      .mockResolvedValueOnce({ situacao: "ativo", motivo: "" });
+    const container = montar();
+
+    await clicar(container, "Nova mensagem via push");
+
+    const aviso = container.querySelector('[data-testid="push-recusado"]') as HTMLElement;
+    expect(aviso.textContent).toContain(frase);
+    expect(aviso.getAttribute("data-codigo")).toBe("push_service_unsupported");
+    expect(container.innerHTML).toContain('data-testid="alerts-enable"');
+
+    const refazer = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refazer a inscrição deste aparelho"),
+    ) as HTMLButtonElement;
+    expect(refazer).toBeTruthy();
+    await act(async () => {
+      refazer.click();
+    });
+
+    expect(pushClient.syncPushSubscription).toHaveBeenLastCalledWith({ refazer: true });
+    expect(container.querySelector('[data-testid="push-recusado"]')).toBeNull();
+    expect(container.innerHTML).toContain('data-testid="alerts-toggle"');
+  });
+
+  /**
+   * ISSUE #3116, O OUTRO LADO: 502 do proxy não é recusa da inscrição.
+   *
+   * O servidor respondeu que não conseguiu AGORA. A inscrição anterior segue
+   * gravada, os avisos continuam chegando, e derrubar o interruptor aqui tirava
+   * da pessoa um interruptor que funciona — sem conseguir religar enquanto a
+   * falha durasse.
+   */
+  it("servidor indisponível (5xx): pede para tentar de novo e o interruptor FICA ligado", async () => {
+    window.localStorage.setItem(CHAVE, JSON.stringify({ message: { in_app: true, push: false } }));
+    pushClient.syncPushSubscription.mockResolvedValueOnce({
+      situacao: "indisponivel",
+      motivo: "upstream timeout",
+    });
+    const container = montar();
+
+    await clicar(container, "Nova mensagem via push");
+
+    const aviso = container.querySelector('[data-testid="push-recusado"]') as HTMLElement;
+    expect(aviso).not.toBeNull();
+    expect(aviso.getAttribute("data-motivo")).toBe("indisponivel");
+    // `status`, não `alert`: não é uma recusa, é um aviso de tentativa.
+    expect(aviso.getAttribute("role")).toBe("status");
+    expect(aviso.textContent).toContain("tente de novo em instantes");
+    expect(aviso.textContent).toContain("upstream timeout");
+    // O interruptor continua ligado, e a preferência também.
+    expect(container.innerHTML).toContain('data-testid="alerts-toggle"');
+    expect(prefs.lerPrefs().message.push).toBe(true);
+  });
+
+  // Sem rede, a causa dita é a rede — nunca "o servidor recusou", e o
+  // interruptor NÃO cai: a inscrição anterior não foi tocada por isso (#3116).
+  it("sem rede: diz que não sabe se inscreveu, não afirma recusa, e não derruba a inscrição", async () => {
+    window.localStorage.setItem(CHAVE, JSON.stringify({ message: { in_app: true, push: false } }));
+    pushClient.syncPushSubscription.mockResolvedValueOnce({ situacao: "sem_rede", motivo: "" });
+    const container = montar();
+
+    await clicar(container, "Nova mensagem via push");
+
+    expect(container.querySelector('[data-testid="push-recusado"]')).not.toBeNull();
+    expect(container.textContent).toContain("Não consegui falar com o servidor");
+    expect(container.textContent).toContain("não sei se este aparelho ficou inscrito");
+    expect(container.textContent).not.toContain("O servidor recusou");
+    expect(container.innerHTML).toContain('data-testid="alerts-toggle"');
+    expect(prefs.lerPrefs().message.push).toBe(true);
+  });
+
+  /**
+   * ISSUE #3164 — OS CAMINHOS QUE NÃO INSCREVEM NADA E NÃO ERAM TRATADOS.
+   *
+   * O navegador que não registra o service worker e a instalação sem o par VAPID
+   * devolvem `ignorado`; a tela só olhava `recusado`/`sem_rede`, então o
+   * interruptor ficava LIGADO e nenhum aviso chegava, sem uma palavra. Cada
+   * causa tem a sua frase — a pessoa precisa saber de quem é o problema.
+   */
+  it("navegador sem service worker (`ignorado`): frase própria e o interruptor continua ligado (#3157)", async () => {
+    window.localStorage.setItem(CHAVE, JSON.stringify({ message: { in_app: true, push: false } }));
+    pushClient.syncPushSubscription.mockResolvedValueOnce({
+      situacao: "ignorado",
+      motivo: "sem_service_worker",
+    });
+    const container = montar();
+
+    await clicar(container, "Nova mensagem via push");
+
+    const aviso = container.querySelector('[data-testid="push-recusado"]');
+    expect(aviso, "o interruptor ficou ligado em silêncio — o defeito da #3164").not.toBeNull();
+    expect(aviso?.getAttribute("data-motivo")).toBe("sem_service_worker");
+    expect(container.textContent).toContain(
+      "Este navegador não registrou o service worker dos avisos: com o site fechado, este aparelho não recebe aviso.",
+    );
+    expect(container.innerHTML).toContain('data-testid="alerts-toggle"');
+    expect(container.innerHTML).not.toContain('data-testid="alerts-enable"');
+  });
+
+  // Sem VAPID quem fala é o cartão de `page.tsx`; o interruptor fica ligado
+  // porque o aviso com a aba aberta funciona sem as chaves (#3157).
+  it("instalação sem o par VAPID (`ignorado`): o interruptor continua ligado e nada é repetido aqui", async () => {
+    window.localStorage.setItem(CHAVE, JSON.stringify({ message: { in_app: true, push: false } }));
+    pushClient.syncPushSubscription.mockResolvedValueOnce({ situacao: "ignorado", motivo: "sem_vapid" });
+    const container = montar();
+
+    await clicar(container, "Nova mensagem via push");
+
+    expect(container.querySelector('[data-testid="push-recusado"]')).toBeNull();
+    expect(container.innerHTML).toContain('data-testid="alerts-toggle"');
+    expect(container.innerHTML).not.toContain('data-testid="alerts-enable"');
+  });
+
+  /**
+   * ESTA É A PROPRIEDADE QUE IMPEDE O CONSERTO PREGUIÇOSO: um texto só para as
+   * causas. Duas causas com a mesma frase significam que uma delas está
+   * dizendo a causa errada — e é o defeito de novo, com outra roupa.
+   */
+  it("as causas com frase: uma frase DIFERENTE para cada, e só as do navegador desligam o interruptor", async () => {
+    // `sem_vapid` não está aqui: a frase dele é o cartão da página (caso acima).
+    const desliga = { sem_service_worker: false, inscricao_incompleta: true, navegador_recusou: true } as const;
+    const motivos = Object.keys(desliga) as (keyof typeof desliga)[];
+    const frases = new Map<string, string>();
+
+    for (const motivo of motivos) {
+      // Pela store, e não só pelo storage: `sem_service_worker` deixa o
+      // interruptor LIGADO, e o cache da store sobreviveria à volta seguinte.
+      prefs.gravarCanal("message", "push", false);
+      pushClient.syncPushSubscription.mockResolvedValueOnce({ situacao: "ignorado", motivo });
+      const container = montar();
+
+      await clicar(container, "Nova mensagem via push");
+
+      const aviso = container.querySelector('[data-testid="push-recusado"]');
+      expect(aviso?.getAttribute("data-motivo"), motivo).toBe(motivo);
+      expect(container.innerHTML, motivo).toContain(
+        desliga[motivo] ? 'data-testid="alerts-enable"' : 'data-testid="alerts-toggle"',
+      );
+      frases.set(motivo, aviso?.textContent ?? "");
+    }
+
+    expect(frases.size).toBe(motivos.length);
+    expect(new Set(frases.values()).size, "duas causas mostram a MESMA frase").toBe(motivos.length);
+    for (const [motivo, frase] of frases) expect(frase.length, motivo).toBeGreaterThan(40);
+  });
+
+  // CONTROLE: `ignorado` que é só preferência da pessoa NÃO desliga o
+  // interruptor. Ali ele diz uma escolha dela; desfazê-la sozinho seria tirar a
+  // escolha da mão de quem clicou — e o remédio seria pior que a doença.
+  it("`ignorado` que é só preferência da pessoa: NÃO desliga o interruptor nem avisa (controle)", async () => {
+    window.localStorage.setItem(CHAVE, JSON.stringify({ message: { in_app: true, push: false } }));
+    pushClient.syncPushSubscription.mockResolvedValueOnce({
+      situacao: "ignorado",
+      motivo: "preferencia_do_usuario",
+    });
+    const container = montar();
+
+    await clicar(container, "Nova mensagem via push");
+
+    expect(container.querySelector('[data-testid="push-recusado"]')).toBeNull();
+    expect(container.innerHTML).toContain('data-testid="alerts-toggle"');
+    expect(container.innerHTML).not.toContain('data-testid="alerts-enable"');
+  });
+
+  // CONTROLE: aceita (ativo), o interruptor segue ligado e nada é dito.
+  it("inscrição aceita: o interruptor fica ligado e nenhuma recusa aparece (controle)", async () => {
     window.localStorage.setItem(CHAVE, JSON.stringify({ message: { in_app: true, push: false } }));
     const container = montar();
-    const lead = container.querySelector('[aria-label="Lead ganho via push"]') as HTMLButtonElement;
-    expect(lead.getAttribute("aria-checked")).toBe("false");
-    expect(lead.disabled).toBe(true);
+
+    await clicar(container, "Nova mensagem via push");
+
+    expect(container.querySelector('[data-testid="push-recusado"]')).toBeNull();
+    expect(container.innerHTML).toContain('data-testid="alerts-toggle"');
+  });
+
+  it("o in-app não mexe na inscrição; o push de outro tipo regrava os tipos calados", async () => {
+    const container = montar();
+    await clicar(container, "Nova mensagem via in_app");
+    expect(pushClient.syncPushSubscription).not.toHaveBeenCalled();
+    await clicar(container, "Lead ganho via push");
+    expect(pushClient.encerrarPushDesteAparelho).not.toHaveBeenCalled();
+    expect(pushClient.syncPushSubscription).toHaveBeenCalledTimes(1);
+  });
+
+  // Até 09/11/2026 o push de mensagem era o interruptor do aparelho, e quem só
+  // queria "Lead atribuído a você" não conseguia: desligar mensagem travava os outros.
+  it("com o push de mensagem desligado, os outros pushes seguem ligados e mexíveis, com o porquê", () => {
+    window.localStorage.setItem(CHAVE, JSON.stringify({ message: { in_app: true, push: false } }));
+    const container = montar();
+    const lead = container.querySelector('[aria-label="Lead atribuído a você via push"]') as HTMLButtonElement;
+    expect(lead.getAttribute("aria-checked")).toBe("true");
+    expect(lead.disabled).toBe(false);
     expect(container.textContent).toContain(
-      "Desligar o push de mensagem desliga todos os avisos deste aparelho fora do app.",
+      "Cada aviso liga e desliga sozinho no Push. Desligar todos encerra os avisos deste aparelho fora do app.",
     );
+  });
+
+  it("passagem e etapa que avisa têm Push próprio e nenhum interruptor In-app", () => {
+    const container = montar();
+    for (const rotulo of ["A IA passou uma conversa para a equipe", "Negócio entrou numa etapa que avisa"]) {
+      expect(container.querySelector(`[aria-label="${rotulo} via push"]`)).not.toBeNull();
+      expect(container.querySelector(`[aria-label="${rotulo} via in_app"]`)).toBeNull();
+    }
   });
 
   it("com o push de mensagem ligado, os outros pushes seguem a própria preferência (controle)", () => {

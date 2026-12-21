@@ -108,8 +108,14 @@ export const NEUTROS_DE_SAIDA = {
   texto: stop(REGUA_DO_PRODUTO.claro.neutros, 9),
   /** Rodapé, legenda, aviso — o que não é a mensagem principal. */
   suave: stop(REGUA_DO_PRODUTO.claro.neutros, 5),
+  /** Texto pequeno de e-mail sobre papel claro, com contraste de leitura. */
+  secundario: stop(REGUA_DO_PRODUTO.claro.neutros, 6),
   /** Fundo da página do e-mail. */
   fundo: stop(REGUA_DO_PRODUTO.claro.neutros, 0),
+  /** Papel sobre o fundo, com a mesma superfície clara da interface. */
+  superficie:
+    REGUA_DO_PRODUTO.claro.base.find((token) => token.chave === "--color-surface")?.hex ??
+    stop(REGUA_DO_PRODUTO.claro.neutros, 0),
   /** Régua e borda. */
   linha: stop(REGUA_DO_PRODUTO.claro.neutros, 2),
 } as const;
@@ -180,10 +186,15 @@ async function settingsDaOrganizacao(organizationId: string): Promise<unknown> {
  * `lib/event-log/register-handlers.ts:12` é importado só por
  * `app/api/v1/cron/event-log-drain/route.ts:21`; `Dockerfile.worker` roda
  * `workers/agent-worker/main.ts`, que não importa e-mail nenhum).
+ *
+ * `semMemo` é só de quem envia: a fachada mantém seu memo de leitura.
  */
-export async function marcaDaSaida(organizationId: string | null): Promise<MarcaDeSaida> {
+export async function marcaDaSaida(
+  organizationId: string | null,
+  opcoes: { semMemo?: boolean } = {},
+): Promise<MarcaDeSaida> {
   try {
-    const linha = await marcaDaInstalacao();
+    const linha = await marcaDaInstalacao({ semMemo: opcoes.semMemo });
     const marca =
       organizationId === null
         ? resolverMarca([camadaDaInstalacao(linha), camadaDoAmbiente(env)], REGUA_DO_PRODUTO)
@@ -216,9 +227,13 @@ export async function marcaDaSaida(organizationId: string | null): Promise<Marca
       },
     };
   } catch (erro) {
-    avisarUmaVez("resolucao|excecao", "marca de saída: resolução falhou; vale o padrão do produto", {
-      detalhe: erro instanceof Error ? erro.message : String(erro),
-    });
+    avisarUmaVez(
+      "resolucao|excecao",
+      "marca de saída: resolução falhou; vale o padrão do produto",
+      {
+        detalhe: erro instanceof Error ? erro.message : String(erro),
+      },
+    );
     return padraoDoProduto();
   }
 }

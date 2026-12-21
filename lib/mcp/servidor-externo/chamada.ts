@@ -31,6 +31,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 
 import { assertSafeOutboundUrl } from "@/lib/automation/outbound-url";
+import type { LookupAddress } from "node:dns";
+
+import { fetchNoEnderecoConferido } from "@/lib/automation/outbound-fetch";
 import { assertDestinoResolvidoSeguro } from "@/lib/automation/outbound-ip";
 import {
   EgressBlockedError,
@@ -39,7 +42,16 @@ import {
   hostOf,
 } from "@/lib/agent-engine/edge/egress";
 
-import type { ServidorMcpExterno } from "./registro";
+/**
+ * O que a chamada precisa saber do servidor: o endereço e, quando há, a
+ * credencial Bearer. `chave` ausente/`null` = modo `nenhuma` (sem cabeçalho de
+ * autenticação). Num servidor `oauth_por_contato`, a "chave" é o access token
+ * DO CONTATO do turno, lido do banco por `credencial.ts` — nunca de argumento.
+ */
+export interface ServidorChamavel {
+  endpoint: string;
+  chave?: string | null;
+}
 
 /** Uma ferramenta como o servidor a anuncia (`tools/list`). */
 export interface FerramentaRemota {
@@ -84,6 +96,12 @@ export interface OpcoesDeChamada {
    * `tools/call`, e por isso não sobrescreve, remove nem acrescenta cabeçalho.
    */
   cabecalhos?: Readonly<Record<string, string>>;
+  /**
+   * Recebe toda resposta 401/403 do servidor ANTES de o SDK transformá-la em
+   * erro — é daqui que sai o `WWW-Authenticate` (`insufficient_scope`, o
+   * `resource_metadata` da descoberta). O SDK não o expõe no erro.
+   */
+  aoRecusar?: (status: number, desafio: string | null) => void;
 }
 
 /**
@@ -99,6 +117,9 @@ export const CABECALHOS_DO_CONTATO = {
 
 const TIMEOUT_PADRAO_MS = 15_000;
 
+/** O `clientInfo.name` que o cliente MCP declara no `initialize` (identificador técnico). */
+export const NOME_DO_CLIENTE_MCP = "deskcomm-crm";
+
 /**
  * O que a saída do processo confere antes de sair byte — injetável para o
  * teste provar o FILO sem depender de DNS nem de rede.
@@ -106,9 +127,13 @@ const TIMEOUT_PADRAO_MS = 15_000;
 export interface GuardaDeSaida {
   /** Pedaço textual (`assertSafeOutboundUrl`). */
   conferirUrl?: (url: string) => void;
-  /** Pedaço de DNS (`assertDestinoResolvidoSeguro`) — reduz a janela do rebinding. */
-  conferirIp?: (host: string) => Promise<void>;
-  /** Fetch nativo por baixo (teste); default = `fetch` global. */
+  /**
+   * Pedaço de DNS (`assertDestinoResolvidoSeguro`). Devolve os endereços
+   * conferidos, e é neles que a conexão sai. Sem devolução (guarda de teste),
+   * só IP literal conecta.
+   */
+  conferirIp?: (host: string) => Promise<LookupAddress[] | void>;
+  /** Fetch por baixo (teste); default = `fetchNoEnderecoConferido`. */
   fetchImpl?: typeof fetch;
 }
 
@@ -119,8 +144,8 @@ export interface GuardaDeSaida {
  * 1. `assertSafeOutboundUrl` — esquema, literal privado, IPv6 literal, `http://`
  *    em produção. Recusa barata, sem rede.
  * 2. `assertDestinoResolvidoSeguro` — resolve o host e recusa se QUALQUER
- *    endereço cair em faixa especial (é o que reduz a janela do DNS rebinding;
- *    a janela residual está declarada em `outbound-ip.ts`).
+ *    endereço cair em faixa especial. A conexão sai pelos endereços que ele
+ *    devolveu (`fetchNoEnderecoConferido`), sem resolver o nome de novo.
  * 3. `redirect: "manual"` — dentro de `allowlistedFetch`, que segue um 3xx só
  *    se o `Location` também estiver na allowlist.
  *
@@ -133,8 +158,10 @@ export interface GuardaDeSaida {
  * `endpoint` nunca sai daqui para log: o guard trabalha com a URL da chamada e
  * o host só aparece em evento de segurança, que loga host e nunca querystring.
  */
-export function fetchDeSaida(endpoint: string, guarda?: GuardaDeSaida): FetchLike {
-  const allowlist = buildAllowlist([endpoint]);
+export function fetchDeSaida(endpoint: string | readonly string[], guarda?: GuardaDeSaida): FetchLike {
+  // Uma lista quando o OAuth entra: o host do endpoint MCP E os hosts do
+  // authorization server descobertos — nunca um host que a descoberta não viu.
+  const allowlist = buildAllowlist(typeof endpoint === "string" ? [endpoint] : [...endpoint]);
   const conferirUrl = guarda?.conferirUrl ?? assertSafeOutboundUrl;
   const conferirIp = guarda?.conferirIp ?? assertDestinoResolvidoSeguro;
 
@@ -147,10 +174,12 @@ export function fetchDeSaida(endpoint: string, guarda?: GuardaDeSaida): FetchLik
     // recusa é a mesma `EgressBlockedError` (fail closed) do resto do runtime.
     if (host === null || !allowlist.has(host)) throw new EgressBlockedError(host ?? "unparseable");
     // `hostOf` traz a PORTA (é o que a allowlist usa); o DNS quer só o nome.
-    await conferirIp(new URL(url).hostname);
+    const enderecos = (await conferirIp(new URL(url).hostname)) ?? [];
     return allowlistedFetch(url, { ...init, redirect: "manual" }, {
       allowlist,
-      ...(guarda?.fetchImpl ? { fetchImpl: guarda.fetchImpl } : {}),
+      fetchImpl:
+        guarda?.fetchImpl ??
+        ((alvo, opcoes) => fetchNoEnderecoConferido(alvo as string | URL, opcoes ?? {}, enderecos)),
     });
   };
 }
@@ -160,29 +189,47 @@ function nomeValido(nome: unknown): nome is string {
   return typeof nome === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(nome);
 }
 
+/** Embrulha o `fetch` para entregar 401/403 a `aoRecusar` sem alterar a resposta. */
+function observandoRecusas(
+  base: FetchLike,
+  aoRecusar?: (status: number, desafio: string | null) => void,
+): FetchLike {
+  if (!aoRecusar) return base;
+  return async (input, init) => {
+    const resposta = await base(input, init);
+    if (resposta.status === 401 || resposta.status === 403) {
+      aoRecusar(resposta.status, resposta.headers.get("www-authenticate"));
+    }
+    return resposta;
+  };
+}
+
 async function comOCliente<T>(
-  servidor: ServidorMcpExterno,
+  servidor: ServidorChamavel,
   timeoutMs: number,
   oQueFazer: (cliente: Client) => Promise<T>,
   fetch?: FetchLike,
   cabecalhos?: Readonly<Record<string, string>>,
+  aoRecusar?: (status: number, desafio: string | null) => void,
 ): Promise<T> {
-  // Concatenação em vez de interpolação: o cabeçalho é montado num lugar só,
-  // e a chave não aparece literal em nenhuma template string deste arquivo.
-  const cabecalho = "Bearer" + " " + servidor.chave;
   // O nome do cabeçalho em constante: o valor é montado uma vez só, e nenhum
   // dos dois aparece colado numa string literal de cabeçalho.
   const nomeDoCabecalho = "Authorization";
+  // Concatenação em vez de interpolação: o cabeçalho é montado num lugar só,
+  // e a chave não aparece literal em nenhuma template string deste arquivo.
+  const autenticacao: Record<string, string> = servidor.chave
+    ? { [nomeDoCabecalho]: "Bearer" + " " + servidor.chave }
+    : {};
   const transporte = new StreamableHTTPClientTransport(new URL(servidor.endpoint), {
     // Identidade do contato antes, autenticação por último: nada do executor troca a chave.
     // ponytail: sem HMAC extra — a chave Bearer do cadastro já autentica o Deskcomm perante o servidor.
-    requestInit: { headers: { ...cabecalhos, [nomeDoCabecalho]: cabecalho } },
+    requestInit: { headers: { ...cabecalhos, ...autenticacao } },
     // O guard anti-SSRF entra POR AQUI (item 4): o SDK aceita `fetch` próprio e
     // é por ele que toda requisição deste transporte passa. Sem opção nenhuma o
     // default é `fetchDeSaida` — protegido, e não o fetch global.
-    fetch: fetch ?? fetchDeSaida(servidor.endpoint),
+    fetch: observandoRecusas(fetch ?? fetchDeSaida(servidor.endpoint), aoRecusar),
   });
-  const cliente = new Client({ name: "deskcomm-crm", version: "0.1.0" });
+  const cliente = new Client({ name: NOME_DO_CLIENTE_MCP, version: "0.1.0" });
   try {
     await cliente.connect(transporte, { timeout: timeoutMs });
     return await oQueFazer(cliente);
@@ -193,12 +240,26 @@ async function comOCliente<T>(
 }
 
 /**
+ * A ÚNICA leitura de `annotations.readOnlyHint` do repositório (#3575).
+ *
+ * `=== true` EXATAMENTE: ausente, `false` ou string são "não declarado como
+ * leitura". A declaração do servidor é metade da prova (a outra é a marca de
+ * quem administra, em `tool_ids`), então ela não pode ser afrouxada — e não
+ * pode ser reescrita em outro lugar: quem precisa da regra chama esta função.
+ */
+export function declarouSomenteLeitura(
+  annotations: { readOnlyHint?: unknown } | null | undefined,
+): boolean {
+  return annotations?.readOnlyHint === true;
+}
+
+/**
  * As ferramentas que o servidor anuncia. Nome fora do formato do protocolo é
  * descartado ali, antes de virar tool no modelo — um nome com espaço ou emoji
  * não sobreviveria ao montador de ferramentas do runtime.
  */
 export async function listarFerramentasDoServidor(
-  servidor: ServidorMcpExterno,
+  servidor: ServidorChamavel,
   opcoes?: OpcoesDeChamada,
 ): Promise<FerramentaRemota[]> {
   const timeoutMs = opcoes?.timeoutMs ?? TIMEOUT_PADRAO_MS;
@@ -208,6 +269,7 @@ export async function listarFerramentasDoServidor(
     (cliente) => cliente.listTools(undefined, { timeout: timeoutMs }),
     opcoes?.fetch,
     opcoes?.cabecalhos,
+    opcoes?.aoRecusar,
   );
   const ferramentas = Array.isArray(resposta?.tools) ? resposta.tools : [];
   return ferramentas
@@ -217,10 +279,11 @@ export async function listarFerramentasDoServidor(
       ...(typeof ferramenta.description === "string"
         ? { description: ferramenta.description }
         : {}),
-      // `annotations.readOnlyHint === true` EXATAMENTE: ausente, `false` ou
-      // outro valor é "não declarado como leitura", que vira escrita na
-      // classificação (item 8) — a declaração do servidor não é garantia.
-      ...(ferramenta.annotations?.readOnlyHint === true ? { somenteLeitura: true } : {}),
+      // `readOnlyHint === true` EXATAMENTE (ver `declarouSomenteLeitura`):
+      // ausente, `false` ou outro valor é "não declarado como leitura", que
+      // vira escrita na classificação (item 8) — a declaração do servidor não
+      // é garantia.
+      ...(declarouSomenteLeitura(ferramenta.annotations) ? { somenteLeitura: true } : {}),
       ...(ferramenta.inputSchema ? { inputSchema: ferramenta.inputSchema } : {}),
     })) as FerramentaRemota[];
 }
@@ -234,7 +297,7 @@ export async function listarFerramentasDoServidor(
  * tentamos replicá-la aqui, que é justamente o que a issue pede.
  */
 export async function chamarFerramentaRemota(
-  servidor: ServidorMcpExterno,
+  servidor: ServidorChamavel,
   nome: string,
   argumentos: Record<string, unknown>,
   opcoes?: OpcoesDeChamada,
@@ -246,6 +309,7 @@ export async function chamarFerramentaRemota(
     (cliente) => cliente.callTool({ name: nome, arguments: argumentos }, undefined, { timeout: timeoutMs }),
     opcoes?.fetch,
     opcoes?.cabecalhos,
+    opcoes?.aoRecusar,
   )) as {
     content?: Array<{ type?: string; text?: unknown }>;
     isError?: boolean;

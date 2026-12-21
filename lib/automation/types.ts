@@ -32,6 +32,14 @@ export interface ActionCtx {
    * id. Opcional pelo mesmo motivo de `actionIndex`.
    */
   ruleActions?: ReadonlyArray<{ type: string; config?: Record<string, unknown> }>;
+  /**
+   * Na pré-checagem: o envio avisa que a agenda o faria PULAR (`nao_enviar`
+   * com compromisso). O motor congela essa decisão se outra regra adiar o
+   * evento — ver `registrarAdiamento` em engine.ts.
+   */
+  anotarPuloPelaAgenda?: (appointmentId: string | null) => void;
+  /** Na execução: a decisão de pular congelada na primeira avaliação do evento. */
+  puloCongeladoPelaAgenda?: { appointment_id: string | null };
 }
 
 export interface ActionExecutor {
@@ -40,5 +48,15 @@ export interface ActionExecutor {
    *  adiado para essa hora ANTES de qualquer ação executar (all-or-nothing —
    *  evita reexecução parcial no retry). Usada pelo throttle do WhatsApp. */
   postponeUntil?(ctx: ActionCtx, config: Record<string, unknown>): Promise<string | null>;
+  /**
+   * POR QUE esta ação adiou o evento — a frase que a aba Atividade mostra.
+   *
+   * Até a #6168 todo adiamento era o da janela de envio, e o motor escrevia o
+   * motivo dele (`fora_da_janela_de_envio`) em qualquer espera. A ação que
+   * espera por outro motivo declarava a espera errada na cara de quem montou a
+   * regra. Quem não declara nada continua caindo no motivo da janela, que é o
+   * caso de sempre (`send_whatsapp_message`, `request_satisfaction`, ...).
+   */
+  espera?: { reason: string; explicacao: string };
   execute(ctx: ActionCtx, config: Record<string, unknown>): Promise<ActionResultDetail>;
 }

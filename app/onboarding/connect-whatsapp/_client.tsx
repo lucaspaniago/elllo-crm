@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { useT } from "@/hooks/i18n/useT";
 
 import { PairingOptions } from "@/components/connections/PairingOptions";
+import type { AceiteDoRiscoNoQrNaTela } from "@/lib/instalacao/aceite-do-risco-no-qr";
 import { Button } from "@/components/ui/button";
 import { skipWhatsapp, markWhatsappConfigured } from "@/app/actions/onboarding/skipWhatsapp";
 import { CanalOficialClient } from "@/components/connections/CanalOficialClient";
@@ -21,6 +22,12 @@ interface Props {
    * isso é ANTES de a pessoa buscar três credenciais no painel, não depois.
    */
   oficialPodeReceber: boolean;
+  /**
+   * O exemplo do telefone do pareamento, do país da organização. O onboarding não tem o
+   * `AuthProvider`, então o país vem da página, não do contexto (ausente = o leitor tolerante, o Brasil).
+   */
+  telefoneExemplo?: string;
+  aceiteDoRiscoNoQr?: AceiteDoRiscoNoQrNaTela;
 }
 
 /**
@@ -220,6 +227,8 @@ export function ConnectWhatsappClient({
   wahaConfigured,
   sessionName,
   oficialPodeReceber,
+  telefoneExemplo,
+  aceiteDoRiscoNoQr,
 }: Props) {
   const t = useT();
   const [pending, startTransition] = useTransition();
@@ -459,7 +468,7 @@ export function ConnectWhatsappClient({
             recarregaria a imagem quando o WAHA girasse o QR por trás.
           */}
           {showQr && info.channel_session_id && (
-            <PairingOptions key={info.channel_session_id} sessionId={info.channel_session_id} qr={
+            <PairingOptions key={info.channel_session_id} sessionId={info.channel_session_id} telefoneExemplo={telefoneExemplo} aceiteDoRiscoNoQr={aceiteDoRiscoNoQr} onCancelar={() => setForma(null)} qr={
             <div className="mt-3 flex flex-col items-center gap-2">
               {qrFailed ? (
                 <p className="text-xs text-muted-foreground">

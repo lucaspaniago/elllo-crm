@@ -15,7 +15,14 @@ import { describe, expect, it } from "vitest";
 
 import { preferenciaPadraoDeLembrete } from "@/lib/tarefas/preferencia-de-lembrete";
 import { phoneLookupVariants } from "@/lib/channels/phone-variants";
-import { avisoDaCentral, chaveDoAviso, janelaDaVarredura, lembretesDaRodada, type TarefaLida } from "./route";
+import {
+  avisoDaCentral,
+  chaveDoAviso,
+  janelaDaVarredura,
+  lembretesDaRodada,
+  ocasiaoDaTarefa,
+  type TarefaLida,
+} from "./route";
 
 const AGORA = new Date("2026-10-13T12:00:00.000Z");
 const MIN = 60_000;
@@ -153,9 +160,9 @@ describe("lembretesDaRodada — o que nunca vira aviso", () => {
     expect(r).toEqual([]);
   });
 
-  it("o par já avisado não repete — é a trava que o item da Central grava", () => {
+  it("a ocasião já avisada não repete — é a trava que o item da Central grava", () => {
     const t = tarefa({ due_date: new Date(AGORA.getTime() + 5 * MIN).toISOString() });
-    const jaAvisados = new Set([chaveDoAviso("task_due", t.id)]);
+    const jaAvisados = new Set([chaveDoAviso(ocasiaoDaTarefa(t, "task_due"))]);
     expect(lembretesDaRodada({ membrosAtivos: EQUIPE, tarefas: [t], preferencias: SEM_PREF, jaAvisados }, AGORA)).toEqual([]);
   });
 
@@ -167,7 +174,7 @@ describe("lembretesDaRodada — o que nunca vira aviso", () => {
       { membrosAtivos: EQUIPE,
         tarefas: [t],
         preferencias: new Map([["pessoa-1", pref({ task_overdue: true })]]),
-        jaAvisados: new Set([chaveDoAviso("task_due", t.id)]),
+        jaAvisados: new Set([chaveDoAviso(ocasiaoDaTarefa(t, "task_due"))]),
       },
       AGORA,
     );
@@ -203,16 +210,23 @@ describe("a rota escreve na ORGANIZAÇÃO DA TAREFA, e com o par que a trava lê
     expect(fonte).toContain("ref_id: tarefa.id");
   });
 
-  it("a trava lê o MESMO par que a escrita grava (kind + ref_id)", () => {
-    // Sem esta asserção, trocar `chaveDoAviso` na escrita e não na leitura
-    // faria a rodada reenviar para sempre sem erro nenhum — o defeito que a
-    // trava existe para impedir, nascendo calado.
+  it("a trava lê a MESMA ocasião que a escrita grava (categoria + tarefa + responsável + prazo)", () => {
+    // Sem esta asserção, trocar a chave na escrita e não na leitura faria a
+    // rodada reenviar para sempre sem erro nenhum — o defeito que a trava
+    // existe para impedir, nascendo calado. Desde a #3639 a chave é a OCASIÃO,
+    // e a conta mora numa função só (`chaveDoAviso`), usada pelos dois lados.
     expect(fonte).toContain("chaveDoAviso(");
     expect(fonte.match(/chaveDoAviso\(/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+    expect(fonte).toContain("para_user_id, task_reminder_due_at");
+    expect(fonte).toContain("task_reminder_due_at: prazoDaOcasiao(tarefa.due_date)");
   });
 
   it("o push vai ao RESPONSÁVEL, e não à organização", () => {
     expect(fonte).toContain("enviarPushAoUsuario(tarefa.organization_id, responsavel");
+  });
+
+  it("o toque no push abre as tarefas do responsável", () => {
+    expect(fonte).toContain("href: HREF_MINHAS_TAREFAS");
   });
 
   it("audit só quando houve efeito", () => {
@@ -226,9 +240,9 @@ describe("a porta do WhatsApp é decidida ANTES de qualquer consulta", () => {
   it("sem opt-in a rodada nem busca canal da organização", () => {
     // A guarda da issue: quem não escolheu WhatsApp não gera consulta de canal,
     // não gera consulta de contato, não abre conversa. O `if (pref.whatsapp)`
-    // é a porta, e ele vem antes de `sessaoProntaParaEnvio`.
+    // é a porta, e ele vem antes de `escolherSessaoParaEnvio`.
     const optIn = fonte.indexOf("if (pref.whatsapp)");
-    const canal = fonte.indexOf("sessaoProntaParaEnvio(");
+    const canal = fonte.indexOf("escolherSessaoParaEnvio(");
     expect(optIn).toBeGreaterThan(-1);
     expect(canal).toBeGreaterThan(-1);
     expect(optIn).toBeLessThan(canal);
@@ -337,5 +351,50 @@ describe("avisoDaCentral — o aviso de prazo é do RESPONSÁVEL (doc 162, migra
   it("a rodada grava pela função, e não por um insert à mão que perderia o dono", () => {
     const fonte = readFileSync(join(__dirname, "route.ts"), "utf8");
     expect(fonte).toMatch(/\.from\("agent_inbox_items"\)\s*\.insert\(avisoDaCentral\(/);
+  });
+});
+
+describe("o lembrete por telefone pede o canal que alcança o aparelho (#3358)", () => {
+  const fonte = readFileSync(join(__dirname, "route.ts"), "utf8");
+
+  it("a porta que escolhe a sessão recebe a preferência por telefone", () => {
+    // O destino DESTE envio é um TELEFONE: o número que a pessoa deixou, casado
+    // com `contacts.phone_number`. Sem a preferência, a porta devolvia a sessão
+    // WORKING mais ANTIGA da organização — e numa organização que conectou o
+    // Instagram antes do WhatsApp essa é a social, que não alcança telefone
+    // nenhum: o lembrete ia para o Instagram e era recusado pela janela de 24h.
+    const chamada = fonte.slice(fonte.indexOf("escolherSessaoParaEnvio("));
+    expect(chamada.slice(0, 200)).toContain("preferirTelefone: true");
+  });
+
+  it("o aviso é TEXTO LIVRE: a porta recebe a preferência pelo canal que fala a qualquer hora", () => {
+    // Dois números de WhatsApp: o de janela regulatória aceita a chamada e a
+    // plataforma recusa a ENTREGA com 131047 quando o cliente não escreveu nas
+    // últimas 24h — e a conversa deste lembrete quase sempre nasce agora.
+    const chamada = fonte.slice(fonte.indexOf("escolherSessaoParaEnvio("));
+    expect(chamada.slice(0, 200)).toContain("preferirTextoLivre: true");
+  });
+
+  it("a decisão sabe se o canal escolhido ALCANÇA o telefone e se ele pode falar agora", () => {
+    // Sem estes dois campos a decisão dizia "envia" para um canal que não disca
+    // número, e a falha aparecia longe da causa ("O canal recusou o envio").
+    expect(fonte).toContain("canalAlcancaTelefone: escolha.atendeuOPedido");
+    expect(fonte).toContain("canalAceitaTextoLivre: aceitaTextoLivreAgora");
+  });
+
+  it("a janela é a do contato NAQUELE canal, pela régua única do produto", () => {
+    // `canalAceitaTextoLivreAgora` (`lib/channels/janela.ts`) é a mesma função
+    // da tela do Inbox e do `agenda-reminder`: uma só decide o que é "janela
+    // fechada". E a leitura é recortada à conversa do contato na sessão.
+    expect(fonte).toContain("canalAceitaTextoLivreAgora(input.provider, ultima, input.agora)");
+    const leitura = fonte.slice(fonte.indexOf('.from("conversations")'));
+    expect(leitura.slice(0, 300)).toContain('.eq("contact_id", input.contactId)');
+    expect(leitura.slice(0, 300)).toContain('.eq("channel_session_id", input.channelSessionId)');
+  });
+
+  it("a sessão escolhida é a MESMA que vai para `ensureConversation`", () => {
+    // A preferência só vale se chegar ao envio: é este `canalId` que abre a
+    // conversa e por onde o texto sai.
+    expect(fonte).toContain("ensureConversation(admin, tarefa.organization_id, contatoId, canalId)");
   });
 });

@@ -24,10 +24,13 @@ import { createHash, createHmac } from "node:crypto";
 import { z } from "zod";
 import { registerAction } from "@/lib/automation/actions";
 import type { ActionCtx, ActionResultDetail } from "@/lib/automation/types";
+import { fetchNoEnderecoConferido } from "@/lib/automation/outbound-fetch";
 import { assertDestinoResolvidoSeguro } from "@/lib/automation/outbound-ip";
 import { assertSafeOutboundUrl } from "@/lib/automation/outbound-url";
+import { itensDoNegocio } from "@/lib/automation/itens-do-negocio";
 import { mensagemDeErro } from "@/lib/automation/actions/erro-legivel";
 import { decryptWebhookSecret } from "@/lib/webhooks/secrets";
+import { nomesDosAtendentesCom } from "@/lib/users/nome-do-atendente";
 
 const TIMEOUT_MS = 10_000;
 const RETRY_DELAYS_MS = [1_000, 5_000]; // total 3 tentativas
@@ -193,6 +196,8 @@ function horaDoFato(criadoEm: string | undefined): string {
 // Projeções públicas do envelope — NUNCA repassar a row inteira do DB (vaza
 // organization_id, cpf_*, consent, source_metadata, owner_user_id etc. pra
 // endpoint externo do tenant). Só inclui as chaves presentes na row.
+// A única leitura de `source_metadata` é a CURADA do `attribution` do contato
+// (#5152), chave a chave em `atribuicaoPublica` — o jsonb em si não passa.
 const LEAD_PUBLIC_FIELDS = [
   "id",
   "title",
@@ -228,6 +233,64 @@ const CONTACT_PUBLIC_FIELDS = [
   "tags",
   "created_at",
 ] as const;
+
+/**
+ * O bloco `attribution` do contato (#5152): a origem do ANÚNCIO em lista
+ * FECHADA de chaves, montada da PRÓPRIA row (`contacts.source_metadata`) —
+ * sem consulta nova no caminho do webhook.
+ *
+ * O `source_metadata` cru NUNCA sai: é jsonb genérico e carrega `ad_raw` (o
+ * payload inteiro do transporte), `fbc`/`fbp` e o que mais for gravado. O caso
+ * de uso (ROAS por criativo) precisa cruzar anúncio/campanha, e para cada
+ * chave pública existe uma chave de origem conhecida — a primeira presente e
+ * não vazia vence. `click_id` é o clique (`ad_source_id`: `ctwa_clid` no
+ * clique-pro-WhatsApp, `fbclid`/`gclid` no formulário).
+ *
+ * Nome de campanha é o TEXTO que a metadata já traz (`utm_campaign`), nunca
+ * uma resolução por API: os nomes oficiais de campanha/conjunto/anúncio estão
+ * em `GET /api/v1/contacts/{id}/hierarquia-do-anuncio`, fora do caminho quente.
+ * Sem `source_metadata`, ou sem nenhuma destas chaves, o bloco nem nasce.
+ */
+const CAMPOS_DA_ATRIBUICAO = [
+  ["platform", ["ad_platform"]],
+  ["click_id", ["ad_source_id"]],
+  ["click_source", ["ad_click_source"]],
+  ["ad_id", ["ad_id", "google_ad_id"]],
+  ["campaign_id", ["google_campaign_id", "campaign_id"]],
+  ["campaign_name", ["utm_campaign", "campaign_name"]],
+] as const;
+
+function atribuicaoPublica(sourceMetadata: unknown): Record<string, string> | undefined {
+  if (!sourceMetadata || typeof sourceMetadata !== "object") return undefined;
+  const meta = sourceMetadata as Record<string, unknown>;
+  const out: Record<string, string> = {};
+  for (const [chavePublica, chavesDeOrigem] of CAMPOS_DA_ATRIBUICAO) {
+    for (const chave of chavesDeOrigem) {
+      const valor = meta[chave];
+      if (typeof valor === "string" && valor.trim()) {
+        out[chavePublica] = valor;
+        break;
+      }
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** O contato público + o `attribution`, quando o contato tem origem de anúncio. */
+function contatoPublico(row: unknown): Record<string, unknown> | undefined {
+  const contact = projectPublicFields(row, CONTACT_PUBLIC_FIELDS);
+  if (!contact) return undefined;
+  const linha = row as Record<string, unknown>;
+  // A prospecção grava em `source_metadata.campaign_id` o id da campanha
+  // INTERNA de abordagem (`lib/prospecting/store.ts`), não um anúncio: sair
+  // como `attribution.campaign_id` seria id interno no envelope.
+  const meta =
+    linha.source === "prospecting" && linha.source_metadata && typeof linha.source_metadata === "object"
+      ? { ...(linha.source_metadata as Record<string, unknown>), campaign_id: undefined }
+      : linha.source_metadata;
+  const atribuicao = atribuicaoPublica(meta);
+  return atribuicao ? { ...contact, attribution: atribuicao } : contact;
+}
 
 function projectPublicFields(
   row: unknown,
@@ -270,6 +333,19 @@ function payloadPublico(
   );
 }
 
+/**
+ * O negócio do evento para a leitura dos itens do ganho (#5726): o objeto
+ * hidratado pelo motor é a fonte; o payload e o `entity_id` cobrem a fixture e
+ * o Reenviar.
+ */
+function leadIdDoEvento(ctx: ActionCtx): string | null {
+  const lead = ctx.context.lead as Record<string, unknown> | undefined;
+  if (typeof lead?.id === "string" && lead.id) return lead.id;
+  const doPayload = ctx.event.payload?.lead_id;
+  if (typeof doPayload === "string" && doPayload) return doPayload;
+  return typeof ctx.event.entity_id === "string" && ctx.event.entity_id ? ctx.event.entity_id : null;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -306,10 +382,10 @@ function localDoCompromisso(appointment: unknown): Record<string, unknown> | und
  *
  * O id vem do COMPROMISSO já hidratado pelo motor (`context.appointment`) —
  * nenhuma consulta nova no caminho padrão. O NOME é que não viaja no payload:
- * ele mora em `auth.users.user_metadata`, então só é buscado aqui, dentro de
- * `try` — sem service role (ou num teste sem rede) o corpo sai com o id, que
- * já responde "de quem era", em vez da entrega inteira falhar por causa de um
- * apelido.
+ * ele mora em `auth.users.user_metadata`, então só é buscado aqui, por
+ * `nomeDeUsuario`, que nunca lança e só nomeia quem tem ou teve vínculo com a
+ * organização da regra. Sem nome, o corpo sai com o id, que já responde "de
+ * quem era", em vez da entrega inteira falhar por causa de um apelido.
  */
 async function responsavelPublico(
   ctx: ActionCtx,
@@ -326,20 +402,17 @@ async function responsavelPublico(
   return responsavelDoNegocio(ctx);
 }
 
-/** O nome do usuário, melhor esforço — nunca é motivo para a entrega falhar. */
+/**
+ * O nome do usuário, melhor esforço — nunca é motivo para a entrega falhar.
+ * Só sai para quem tem ou teve vínculo com a organização da regra (a mesma
+ * regra de `nomesDosAtendentes`, que nunca lança).
+ */
 async function nomeDeUsuario(
   ctx: ActionCtx,
   ownerId: string,
 ): Promise<{ name: string } | Record<string, never>> {
-  try {
-    const { data } = await ctx.admin.auth.admin.getUserById(ownerId);
-    const metadata = data?.user?.user_metadata as { full_name?: unknown } | undefined;
-    const nome =
-      typeof metadata?.full_name === "string" && metadata.full_name ? metadata.full_name : null;
-    return nome ? { name: nome } : {};
-  } catch {
-    return {};
-  }
+  const nome = (await nomesDosAtendentesCom(ctx.admin, ctx.organizationId, [ownerId])).get(ownerId);
+  return typeof nome === "string" && nome ? { name: nome } : {};
 }
 
 /**
@@ -352,7 +425,7 @@ async function nomeDeUsuario(
  * `{kind, id, name?}`: `kind` é o `owner_kind` GRAVADO no lead (`user`/`ai`),
  * sem tradução — é o vocabulário do banco, e inventar outro faria o integrador
  * casar um valor que o próprio sistema não produz. SEM email: a doutrina do
- * repo (cabeçalho de `lib/mcp/tools/_users.ts`) é expor só o nome do usuário,
+ * repo (cabeçalho de `lib/users/nome-do-atendente.ts`) é expor só o nome do usuário,
  * nunca o email — quem integra mapeia pelo id, como já faz no compromisso.
  * Nome vem melhor esforço: `full_name` do `auth.users` para dono humano,
  * `ai_agents.name` para dono IA; sem lookup o corpo sai com `kind` + `id` em
@@ -399,20 +472,32 @@ export async function executeCallWebhook(
 ): Promise<ActionResultDetail> {
   const url = typeof config.url === "string" ? config.url : null;
   if (!url) return { type: "call_webhook", status: "failed", error: "missing_url" };
+  // Os endereços que a guarda conferiu: é neles, e só neles, que a entrega
+  // conecta. Sem a conferência (só nos testes) vale apenas IP literal.
+  let enderecos: Awaited<ReturnType<typeof assertDestinoResolvidoSeguro>> = [];
   if (!opts.skipUrlCheck) {
     try {
       assertSafeOutboundUrl(url);
       // Guard textual não resolve nome: um hostname público apontando para
       // 169.254.169.254 (metadata da nuvem) ou para os serviços internos da rede do
       // compose passava por ele. Este segundo resolve e julga o IP.
-      await assertDestinoResolvidoSeguro(new URL(url).hostname);
+      enderecos = await assertDestinoResolvidoSeguro(new URL(url).hostname);
     } catch (err) {
       return { type: "call_webhook", status: "failed", error: (err as Error).message };
     }
   }
 
   const leadPublic = projectPublicFields(ctx.context.lead, LEAD_PUBLIC_FIELDS);
-  const contactPublic = projectPublicFields(ctx.context.contact, CONTACT_PUBLIC_FIELDS);
+  // O contato público + `attribution` (#5152): a origem sai curada, da própria
+  // row, e `source_metadata` cru continua fora do envelope.
+  const contactPublic = contatoPublico(ctx.context.contact);
+  // Os itens do pedido só no negócio ganho (#5726): a venda ligada ao negócio
+  // (`sale_items` via `crm_lead_links`) sai em `data.items`, com projeção
+  // pública. Sem venda, sem item ou falha de leitura, a chave nem nasce.
+  const items =
+    ctx.event.event_type === "lead.won"
+      ? await itensDoNegocio(ctx.admin, ctx.organizationId, leadIdDoEvento(ctx))
+      : undefined;
   const ownerPublic = await responsavelPublico(ctx, config);
   const compromissoPublic = localDoCompromisso(ctx.context.appointment);
   const entrega = idDaEntrega(ctx.event.id, ctx.ruleId, ctx.actionIndex ?? 0, ctx.ruleActions ?? []);
@@ -425,6 +510,7 @@ export async function executeCallWebhook(
       ...payloadPublico(ctx.event.event_type, ctx.event.payload ?? {}),
       ...(leadPublic ? { lead: leadPublic } : {}),
       ...(contactPublic ? { contact: contactPublic } : {}),
+      ...(items ? { items } : {}),
       ...(compromissoPublic ?? {}),
       // Só com `include_owner: true` (#1612) — ver `responsavelPublico`.
       ...(ownerPublic ? { owner: ownerPublic } : {}),
@@ -469,17 +555,15 @@ export async function executeCallWebhook(
       headersDaTentativa[CABECALHOS.assinaturaComCarimbo] = assinaturaComCarimbo(secret, carimbo, entrega, body);
     }
     try {
-      // redirect: "manual" — nunca seguir 3xx automaticamente. fetch por padrão
-      // segue redirect, e uma URL de tenant que passou no guard anti-SSRF pode
+      // Nunca seguir 3xx: uma URL de tenant que passou no guard anti-SSRF pode
       // 302 pra um endpoint interno (ex.: http://169.254.169.254/...). Um 3xx
-      // vira falha comum (conta pro retry), nunca é seguido.
-      const res = await fetch(url, {
-        method: "POST",
-        headers: headersDaTentativa,
-        body,
-        redirect: "manual",
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
+      // vira falha comum (conta pro retry), nunca é seguido —
+      // `fetchNoEnderecoConferido` não segue redirecionamento.
+      const res = await fetchNoEnderecoConferido(
+        url,
+        { method: "POST", headers: headersDaTentativa, body, signal: AbortSignal.timeout(TIMEOUT_MS) },
+        enderecos,
+      );
       lastStatus = res.status;
       if (res.ok) {
         return {

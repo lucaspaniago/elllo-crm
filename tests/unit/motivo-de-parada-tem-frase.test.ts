@@ -2,10 +2,14 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { MOTIVO_DA_RESPOSTA_PRIVADA } from "@/lib/automation/reply-private-comment-motivos";
+import { erroTecnicoConhecido } from "@/lib/automation/resultado-para-recibo";
+
 import {
   cobrarFrases,
   descrever,
   lerMapaDeMotivos,
+  literaisDoProdutor,
   varrerMotivosDeParada,
   type DeclaracaoDeOrigem,
 } from "./helpers/motivos-de-parada";
@@ -76,6 +80,13 @@ const COMO_CONSERTAR =
  */
 const ORIGENS: DeclaracaoDeOrigem[] = [
   {
+    arquivo: "lib/automation/actions/request-satisfaction.ts",
+    expressao: "guarda.reason",
+    porque:
+      "a ação de pedir nota usa a MESMA guarda das ações que falam com o cliente: o código do bloqueio chega pelo `reason` do resultado, e o produtor é o mesmo arquivo",
+    produtor: { arquivo: "lib/automation/guarda-do-contato.ts" },
+  },
+  {
     arquivo: "lib/automation/actions/send-ai-message.ts",
     expressao: "guarda.reason",
     porque:
@@ -88,6 +99,20 @@ const ORIGENS: DeclaracaoDeOrigem[] = [
     porque:
       "mesma guarda compartilhada da ação de IA: o código do bloqueio chega pelo `reason` do resultado, e o produtor é o mesmo arquivo",
     produtor: { arquivo: "lib/automation/guarda-do-contato.ts" },
+  },
+  {
+    arquivo: "lib/automation/actions/send-whatsapp.ts",
+    expressao: "MOTIVO_DO_PULO",
+    porque:
+      "#3813 — a escolha `nao_enviar` (\"quando o contato tiver horário marcado\") devolve o pulo pelo `reason` do resultado; o código possível é um só e está escrito em `MOTIVO_DO_PULO`, no produtor declarado ao lado",
+    produtor: { arquivo: "lib/agenda/escolha-no-envio.ts" },
+  },
+  {
+    arquivo: "lib/automation/actions/send-ai-message.ts",
+    expressao: "MOTIVO_DO_PULO",
+    porque:
+      "a irmã de IA devolve o MESMO código de pulo por compromisso na agenda (#3813), pelo `reason` do resultado; a constante é uma e mora no produtor declarado ao lado",
+    produtor: { arquivo: "lib/agenda/escolha-no-envio.ts" },
   },
   {
     arquivo: "lib/automation/actions/send-whatsapp.ts",
@@ -111,11 +136,54 @@ const ORIGENS: DeclaracaoDeOrigem[] = [
     produtor: { arquivo: "lib/agent-engine/agent/abordagem-de-formulario.ts" },
   },
   {
+    arquivo: "lib/automation/actions/assign-owner.ts",
+    expressao: "elegibilidade.motivo",
+    porque:
+      "#3804 — o vínculo de quem vai receber virou UMA régua (`conferirElegibilidade`), usada pelo modo fixo de sempre e por cada elo do destino dinâmico; os dois códigos que ela devolve (`user_not_in_org`, `invalid_owner`) estão escritos no tipo `Elegibilidade` deste mesmo arquivo, têm frase no mapa desde a #2041/#3514, e o produtor varrido ao lado é o próprio arquivo",
+    produtor: { arquivo: "lib/automation/actions/assign-owner.ts" },
+  },
+  {
     arquivo: "lib/automation/actions/create-task.ts",
     expressao: "resultado.codigo",
     porque:
       "a recusa da tarefa (sem alvo, sem dono, título vazio, falha de gravação) chega à tela pelo `reason` do resultado; os códigos possíveis são quatro e estão escritos no tipo ResultadoDaTarefa",
     produtor: { arquivo: "lib/tarefas/criar-tarefa.ts" },
+  },
+  {
+    arquivo: "lib/automation/actions/define-sector.ts",
+    expressao: "resultado.motivo",
+    porque:
+      "#3881 — a recusa da régua do setor (conversa encerrada, setor de outra organização, setor escolhido por uma pessoa) chega à tela pelo `error` do resultado; os códigos possíveis estão escritos no tipo RecusaDoSetor, em lib/atendimento/setor-da-conversa.ts, e a frase que o operador lê é a do mapa MOTIVO_DA_PARADA — o detalhe da recusa não leva `explicacao`, que venceria a tradução",
+    produtor: {
+      arquivo: "lib/atendimento/setor-da-conversa.ts",
+      // `limparSetorDaIaNaDevolucao` mora no mesmo módulo (é ele o dono da
+      // escrita do setor), mas só a retomada (`lib/escalacao/retomada.ts`) a
+      // chama: nenhuma ação de automação devolve estes códigos, então eles nunca
+      // chegam à aba Atividade. A retomada só os registra no log quando a
+      // limpeza não acontece.
+      excecoes: [
+        {
+          motivo: "sem_setor",
+          porque:
+            "desfecho de limparSetorDaIaNaDevolucao, chamada só pela retomada: vai para o log, nunca para o resultado de uma ação",
+        },
+        {
+          motivo: "setor_de_pessoa",
+          porque:
+            "desfecho de limparSetorDaIaNaDevolucao, chamada só pela retomada: vai para o log, nunca para o resultado de uma ação",
+        },
+        {
+          motivo: "corrida",
+          porque:
+            "desfecho de limparSetorDaIaNaDevolucao, chamada só pela retomada: vai para o log, nunca para o resultado de uma ação",
+        },
+        {
+          motivo: "devolucao_ao_automatico",
+          porque:
+            "é o `motivo` da auditoria conversation.sector_changed gravada pela limpeza na devolução, não o `reason` de uma ação de automação",
+        },
+      ],
+    },
   },
   {
     arquivo: "lib/automation/actions/apply-task-plan.ts",
@@ -132,11 +200,39 @@ const ORIGENS: DeclaracaoDeOrigem[] = [
     produtor: { arquivo: "lib/automation/decider.ts" },
   },
   {
+    arquivo: "lib/automation/actions/notify-team.ts",
+    expressao: "motivo",
+    porque:
+      "o resumo vazio devolve o motivo por `resumoVazio(motivo)`, e ele chega à tela como `reason` do resultado; os códigos possíveis são os literais do próprio arquivo, varridos no produtor declarado ao lado",
+    produtor: { arquivo: "lib/automation/actions/notify-team.ts" },
+  },
+  {
+    arquivo: "lib/automation/actions/notify-team.ts",
+    expressao: "bloqueio",
+    porque:
+      "o bloqueio vem de `motivoDeBloqueioDoCanal(canal)` (arquivado, pausado, desligado, sem provedor, sem texto livre) e é devolvido como `reason` do resultado",
+    produtor: { arquivo: "lib/automation/actions/notify-team.ts" },
+  },
+  {
     arquivo: "lib/automation/actions/send-email.ts",
     expressao: "para.motivo",
     porque:
       "o veredito do destinatário (sem contato, bloqueado, opt-out, sem e-mail, responsável sem e-mail) chega à tela pelo `reason` do resultado; os códigos possíveis são escritos nos retornos de `resolverDestinatario`, no próprio produtor",
     produtor: { arquivo: "lib/automation/actions/send-email.ts" },
+  },
+  {
+    arquivo: "lib/automation/actions/reply-private-comment.ts",
+    expressao: "guarda.reason",
+    porque:
+      "a resposta privada usa a guarda de contato SEM telefone: contato inexistente, bloqueado ou com recusa registrada chega à tela pelo `reason` do resultado; os códigos são os do produtor declarado ao lado",
+    produtor: { arquivo: "lib/automation/guarda-do-contato.ts" },
+  },
+  {
+    arquivo: "lib/automation/actions/reply-private-comment.ts",
+    expressao: "resultado.motivo",
+    porque:
+      "o desfecho do provedor (sessão, credencial, subcódigos 2534023/2534024/2534014/2534025/2534066, 429 not_sent, 502 unknown) chega à tela pelo `reason`/`error` do resultado; os literais possíveis são os retornos de `recusa` e `lerSessaoDaResposta`, no produtor declarado ao lado",
+    produtor: { arquivo: "lib/channels/social/resposta-privada.ts" },
   },
 ];
 
@@ -150,6 +246,13 @@ describe("o mapa de frases e o código que emite os motivos não podem divergir"
   const cobranca = cobrarFrases(varredura, mapa, ORIGENS, RAIZ);
 
   const motivosDoMapa = [...mapa.keys()];
+
+  it("cada recusa da resposta privada tem frase e sobrevive ao recibo", () => {
+    for (const motivo of Object.values(MOTIVO_DA_RESPOSTA_PRIVADA)) {
+      expect(mapa.has(motivo), motivo).toBe(true);
+      expect(erroTecnicoConhecido(motivo), motivo).toBe(true);
+    }
+  });
 
   it("a varredura enxerga de verdade — o verde abaixo não é vacuidade", () => {
     expect(varredura.arquivosVarridos, "nenhum arquivo varrido: o caminho das ações mudou?").toBeGreaterThan(
@@ -185,6 +288,27 @@ describe("o mapa de frases e o código que emite os motivos não podem divergir"
       `${semDeclaracao.length} motivo(s) que a guarda não sabe cobrar: declare a origem em ORIGENS, ` +
         `neste arquivo, com o \`porque\` escrito e o produtor varrido.\n  ${semDeclaracao.join("\n  ")}`,
     ).toEqual([]);
+  });
+
+  /**
+   * Frase no mapa não basta: o recibo (`resultadoParaRecibo`) troca por
+   * `internal_error` todo `reason`/`error` que `erroTecnicoConhecido` não
+   * reconhece, e a tela passa a mostrar "Falhou… internal_error" no lugar da
+   * frase. Foi o que aconteceu com `set_lead_date_field` (PR #3741): seis
+   * motivos com frase, nenhum em `CODIGOS_DAS_ACOES`.
+   */
+  it("todo motivo com frase sobrevive ao recibo (está em CODIGOS_DAS_ACOES)", () => {
+    const emitidos = [
+      ...varredura.literais,
+      ...ORIGENS.flatMap((o) => (o.produtor ? literaisDoProdutor(RAIZ, o.produtor.arquivo) : [])),
+    ];
+    const apagados = emitidos.filter((o) => mapa.has(o.motivo) && !erroTecnicoConhecido(o.motivo));
+    expect(
+      apagados.length,
+      `${apagados.length} motivo(s) com frase que o recibo troca por internal_error:\n` +
+        `${descrever(apagados)}\nConserto: acrescente o código a CODIGOS_DAS_ACOES em ` +
+        "lib/automation/resultado-para-recibo.ts.",
+    ).toBe(0);
   });
 
   it("declaração que o código não usa mais é vermelho — a lista só encolhe", () => {

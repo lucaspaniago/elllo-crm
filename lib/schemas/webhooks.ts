@@ -9,7 +9,11 @@
 import { z } from "zod";
 import { webhookFormFieldsSchema } from "@/lib/webhooks/formulario";
 
-import { conditionsSchema } from "@/lib/automation/conditions";
+import { ESCOLHAS_NO_ENVIO } from "@/lib/agenda/escolha-no-envio";
+import { condicoesDeCampo, conditionsSchema } from "@/lib/automation/conditions";
+import type { Conditions, RuleCondition } from "@/lib/automation/conditions";
+import { CAMPOS_DE_ETIQUETA_GOOGLE_ADS } from "@/lib/automation/etiquetas-google-ads";
+import { configDoAniversario } from "@/lib/automation/aniversario-do-contato";
 import {
   GATILHO_DE_DATA_DO_FUNIL,
   configDoGatilhoDeData,
@@ -20,6 +24,12 @@ import {
   configDaEtapaParada,
   configDoSilencio,
 } from "@/lib/automation/gatilhos-de-tempo";
+import {
+  MENSAGEM_DA_AGENDA_INVALIDA,
+  lerAgendaDoGatilho,
+} from "@/lib/automation/gatilho-de-agenda";
+import { GATILHO_COMENTARIO, configDoComentario } from "@/lib/automation/gatilho-do-comentario";
+import { exigirConfigDaEstadia } from "@/lib/hotelaria/gatilhos";
 
 /**
  * Os gatilhos que o motor reconhece, e a entidade que cada um tem que trazer.
@@ -101,9 +111,148 @@ export const ENTIDADE_ESPERADA_POR_GATILHO = {
   // regras do mesmo gatilho com N diferentes disparariam juntas.
   "lead.silent_for": "crm_lead",
   "lead.stage_stale": "crm_lead",
+  // O NEGÓCIO FOI EDITADO (#1749): o gatilho de "negócio alterado".
+  //
+  // O evento já existia e já era emitido — `updateLeadHandler` grava
+  // `lead.updated` com `payload: { fields }` (os NOMES das colunas que a edição
+  // mudou, por `lib/leads/campos-alterados.ts`) desde a wave 6. Faltava o
+  // consumidor: a linha nascia `done` porque o tipo estava na lista de REGISTRO
+  // (`fn_event_log_e_registro`, migration 0239), e nenhuma regra podia reagir a
+  // uma mudança de campo. A migration 9383 tira o tipo dessa lista — o mesmo
+  // conserto que a 0417 fez com `message.failed` —, e a partir daqui o motor o
+  // assina como qualquer outro gatilho de negócio.
+  //
+  // A entidade é `crm_lead` porque é o que `buildContext` hidrata: a regra vê o
+  // lead de AGORA (condições sobre valor atual, ex. `lead.custom_fields.status
+  // eq aprovado`, funcionam como em qualquer gatilho de lead), enquanto a lista
+  // de nomes em `event.fields` responde "o que mudou nesta edição". O payload
+  // NÃO carrega valor de campo — e a condição por campo (#1749) foi desenhada
+  // sobre os nomes justamente para manter isso (§9: nenhuma PII nova no evento).
+  "lead.updated": "crm_lead",
+  // A LIGAÇÃO RECEBIDA QUE NINGUÉM ATENDEU (#4365). Nasce do worker de voz
+  // (`workers/voice-agent`, via `lib/voip/evento-de-ligacao-perdida.ts`), que é
+  // quem encerra a linha `ringing` como `timeout`. A entidade é o CONTATO — é
+  // ele que a ação de WhatsApp precisa no contexto do motor; o telefone e o
+  // `call_id` viajam no payload.
+  "voice_call.missed": "contact",
+  // A NOTA DE 1 A 5 QUE O CLIENTE RESPONDEU (núcleo, PR da hotelaria). Nasce em
+  // `capturarRespostaDeSatisfacao` (`lib/atendimento/satisfacao.ts`), depois do
+  // UPDATE com CAS que gravou a nota — só a mensagem que ganhou emite. A
+  // entidade é o CONTATO; a nota, a conversa e o pedido viajam no payload
+  // (`event.nota`, `event.conversa_id`, `event.pedido_id`). Fecha o laço da
+  // pesquisa: nota alta → pedir avaliação pública; nota baixa → tarefa humana.
+  "satisfaction.rated": "contact",
+  // A HOTELARIA (módulo opcional, T5 do plano da hotelaria). Os seis por STATUS
+  // nascem da ingestão da reserva (`fn_hotelaria_gravar_reserva` grava no
+  // `event_log` com entidade `contact` e o `reserva_id` no payload); o da DATA
+  // DA ESTADIA nasce do relógio (`cron/hotelaria-data-da-estadia`, com
+  // `rule_id`). A lista mora em `lib/hotelaria/gatilhos.ts` e o teste de lá
+  // confere que os sete estão aqui. Na tela, somem do seletor sem a capacidade
+  // `hotelaria` (`CAPACIDADE_DO_GATILHO`).
+  "hotelaria.reserva_confirmada": "contact",
+  "hotelaria.checkin": "contact",
+  "hotelaria.checkout": "contact",
+  "hotelaria.reserva_cancelada": "contact",
+  "hotelaria.nao_compareceu": "contact",
+  "hotelaria.datas_alteradas": "contact",
+  "hotelaria.data_da_estadia": "contact",
+  // O CASO DA CENTRAL ABRIU (#4900). A ponte do agente para o card
+  // (`crm_stages.agent_stage_hint`, os sete passos de
+  // `lib/agent-engine/agent/lead-state.ts`) é de mão única e serve ao funil de
+  // VENDAS: num funil de ATENDIMENTO a etapa do meio ("Em atendimento",
+  // "Aguardando cliente", "Travado") depende do caso, não do passo do agente, e
+  // "resolvido" não é o `won` do contato. Estes dois gatilhos são a outra
+  // metade: quem diz a etapa é a regra, com a ação que já existe
+  // (`create_or_move_lead`), como em qualquer outro gatilho.
+  //
+  // O EMISSOR É UM SÓ, e já existia: o trigger `fn_emit_agent_case_event`
+  // (migration 0148) publica `ai.case_opened`/`ai.case_closed` em toda transição
+  // de status de `agent_cases` — INSERT nos dois status abertos, UPDATE para os
+  // três terminais. Nada de segundo emissor aqui: esta lista só passa a ASSINAR
+  // o que o barramento já entrega.
+  //
+  // O NOME DO GATILHO É O NOME DO EVENTO (`ai.case_opened`/`ai.case_closed`):
+  // não há tradução, e não é por gosto — é o que o banco aceita. A primeira
+  // versão desta issue gravava `case_opened` na regra e traduzia no motor, e o
+  // INSERT nunca passou: o CHECK de `automation_rules.trigger_event`
+  // (`supabase/baseline.sql:5801`) exige um ponto no nome
+  // (`^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$`). Adotar o nome do barramento
+  // conserta o CHECK e apaga a ponte de uma vez.
+  //
+  // A entidade é `agent_case`: é o `entity_kind` que o emissor grava. O
+  // `buildContext` hidrata o CONTATO a partir do payload, porque é ele (com o
+  // funil e a etapa da regra) que a ação precisa. O negócio NÃO é hidratado de
+  // propósito — o `lead_id` do caso costuma ser o card de VENDAS, e mover esse
+  // card para o funil de atendimento esvaziaria o board de quem vende.
+  "ai.case_opened": "agent_case",
+  // O CASO FECHOU (#4900): resolvido, passado para uma pessoa (`escalated`) ou
+  // cancelado. O desfecho vem no `status` do payload, então a regra filtra por
+  // `event.status` — é o que separa "caso resolvido leva o card para Resolvido"
+  // de "caso cancelado leva para Cancelado".
+  "ai.case_closed": "agent_case",
+
+  // O COMENTÁRIO de um post do Instagram (#4075): "comente QUERO que eu te
+  // mando o link". Diferente de todos os outros, ele nasce FORA do CRM (no
+  // webhook do canal social) e a entidade é o CONTATO que comentou — é ele que
+  // as ações de mensagem/tag/atribuição alcançam. O recorte "só neste post, só
+  // com esta palavra" mora em `trigger_config` e é aplicado por
+  // `lib/automation/recorte-do-gatilho.ts`.
+  "instagram.comment": "contact",
 } as const;
 
 export type GatilhoDeAutomacao = keyof typeof ENTIDADE_ESPERADA_POR_GATILHO;
+
+/** Os dois gatilhos de caso — o recorte que a ação consulta. */
+export const GATILHOS_DE_CASO = ["ai.case_opened", "ai.case_closed"] as const;
+
+/** O evento é de CASO? Comparação direta: o nome do gatilho É o do evento. */
+export function ehGatilhoDeCaso(eventType: string | null | undefined): boolean {
+  if (!eventType) return false;
+  return (GATILHOS_DE_CASO as readonly string[]).includes(eventType);
+}
+
+/**
+ * O que cada gatilho de CASO entrega no payload — lido do EMISSOR, não sonhado.
+ *
+ * O trigger do banco grava `case_id`, `conversation_id`, `contact_id`,
+ * `lead_id`, `agent_id`, `source` e `status` (`fn_emit_agent_case_event`,
+ * migration 0148). Destes, a ação `create_or_move_lead` precisa de DOIS: o
+ * `contact_id` (dono do card) e a etapa que a REGRA declara. `case_id` e
+ * `status` ficam como a identidade do fato e o desfecho.
+ *
+ * Gatilho de caso que chegue sem um destes não move card nenhum: o motor o pula
+ * com `payload_incompleto` e DIZ qual campo faltou, em vez de criar um card sem
+ * contato. É a mesma escolha do `entity_kind_mismatch` — silêncio na aba
+ * Atividade é o desfecho que ninguém consegue diagnosticar.
+ */
+export const CAMPOS_DO_PAYLOAD_DO_CASO = ["case_id", "contact_id", "conversation_id", "status"] as const;
+
+/**
+ * O payload obrigatório por gatilho. Só os que DECLARAM entram aqui; os demais
+ * seguem como sempre (qualquer payload, inclusive vazio).
+ *
+ * Esta é a razão de o teste de completude existir: um gatilho novo que aceite
+ * entidade nenhuma — ou que não diga de que payload a ação precisa — reprova
+ * antes de chegar à tela.
+ */
+export const PAYLOAD_EXIGIDO_POR_GATILHO: Partial<Record<GatilhoDeAutomacao, readonly string[]>> = {
+  "ai.case_opened": CAMPOS_DO_PAYLOAD_DO_CASO,
+  "ai.case_closed": CAMPOS_DO_PAYLOAD_DO_CASO,
+};
+
+/** O primeiro campo exigido que o payload não trouxe (ou vazio), ou `null`. */
+export function campoFaltandoNoPayload(
+  gatilho: string,
+  payload: Record<string, unknown> | null | undefined,
+): string | null {
+  const exigidos = (PAYLOAD_EXIGIDO_POR_GATILHO as Record<string, readonly string[] | undefined>)[gatilho];
+  if (!exigidos) return null;
+  for (const campo of exigidos) {
+    const valor = payload?.[campo];
+    if (typeof valor !== "string" || valor.trim() === "") return campo;
+  }
+  return null;
+}
 
 /**
  * Os gatilhos cujo `entity_kind` no `event_log` é `'lead'`: os quatro que o
@@ -212,10 +361,97 @@ function recusarLacoDeLead(
   ctx.addIssue({ code: "custom", path: ["actions"], message: MENSAGEM_DO_LACO_DE_LEAD });
 }
 
+/**
+ * A ação `reply_private_comment` só existe no gatilho de comentário (#5932).
+ *
+ * Ela depende de `comment_id`, `post_id` e `channel_session_id` no payload —
+ * ids que só o `instagram.comment` carrega. Oferecê-la em outro gatilho daria
+ * uma regra que salva e falha em TODA execução com `evento_sem_comentario`;
+ * pior, a tela a mostraria como uma opção válida. A recusa é na porta, como o
+ * laço do #1528.
+ *
+ * Vale também para a ação escondida dentro de um `ai_decide`: o `tiposDeAcao`
+ * desce nas opções, então a escolha da IA não vira uma porta dos fundos.
+ */
+export const MENSAGEM_DA_RESPOSTA_PRIVADA_FORA_DO_COMENTARIO =
+  "A ação “Responder no privado a quem comentou” só existe no gatilho de comentário do Instagram: troque o gatilho ou retire a ação.";
+
+export function acoesForaDoGatilhoDaRespostaPrivada(
+  triggerEvent: string | undefined,
+  actions: readonly { type: string; config?: Record<string, unknown> }[] | undefined,
+): string[] {
+  if (!triggerEvent || triggerEvent === GATILHO_COMENTARIO) return [];
+  return tiposDeAcao(actions).filter((tipo) => tipo === "reply_private_comment");
+}
+
+function recusarRespostaPrivadaForaDoComentario(
+  regra: { trigger_event?: string; actions?: readonly { type: string; config?: Record<string, unknown> }[] },
+  ctx: z.RefinementCtx,
+): void {
+  if (!acoesForaDoGatilhoDaRespostaPrivada(regra.trigger_event, regra.actions).length) return;
+  ctx.addIssue({ code: "custom", path: ["actions"], message: MENSAGEM_DA_RESPOSTA_PRIVADA_FORA_DO_COMENTARIO });
+}
+
+/**
+ * O gatilho cujo payload é a lista de NOMES de campo que a edição mudou (#1749).
+ *
+ * A condição `campo_alterado` lê `event.fields`, que SÓ o `lead.updated` carrega.
+ * Em qualquer outro evento ela seria sempre falsa — e uma regra salva que nunca
+ * dispara é o defeito que este repositório já pagou várias vezes (o operador
+ * acredita que configurou, e quem descobre é o cliente que não recebeu nada).
+ */
+export const GATILHO_DO_NEGOCIO_ALTERADO = "lead.updated" satisfies GatilhoDeAutomacao;
+
+/** A frase da recusa, a MESMA na porta da API (`t()`) e no desenho da regra. */
+export const MENSAGEM_DO_CAMPO_ALTERADO_FORA_DO_GATILHO =
+  "A condição “foi alterado” só existe no gatilho “negócio alterado” (quando um negócio for editado): troque o gatilho ou escolha outro operador.";
+
+/**
+ * As condições `campo_alterado` que NÃO podem existir com este gatilho.
+ *
+ * Mora aqui, e não em `lib/automation/conditions.ts`, porque é o único lugar
+ * que conhece os dois lados: o avaliador sabe ler `event.fields` e não sabe (nem
+ * precisa saber) de que gatilho veio a regra. A porta da criação cobra o par
+ * inteiro; o PATCH cobra o par MESCLADO (o patch pode trazer só o gatilho e
+ * deixar as condições gravadas) — a mesma forma do veto de laço da #1528, na
+ * rota irmã.
+ */
+export function condicoesQueSoExistemNoNegocioAlterado(
+  triggerEvent: string | undefined,
+  conditions: Conditions | undefined,
+): RuleCondition[] {
+  if (!conditions) return [];
+  const doCampoAlterado = condicoesDeCampo(conditions).filter((c) => c.op === "campo_alterado");
+  if (!doCampoAlterado.length) return [];
+  return triggerEvent === GATILHO_DO_NEGOCIO_ALTERADO ? [] : doCampoAlterado;
+}
+
+function recusarCampoAlteradoForaDoGatilho(
+  regra: { trigger_event?: string; conditions?: Conditions },
+  ctx: z.RefinementCtx,
+): void {
+  if (!condicoesQueSoExistemNoNegocioAlterado(regra.trigger_event, regra.conditions).length) return;
+  ctx.addIssue({
+    code: "custom",
+    path: ["conditions"],
+    message: MENSAGEM_DO_CAMPO_ALTERADO_FORA_DO_GATILHO,
+  });
+}
+
 export const TRIGGER_EVENTS = Object.keys(ENTIDADE_ESPERADA_POR_GATILHO) as [
   GatilhoDeAutomacao,
   ...GatilhoDeAutomacao[],
 ];
+
+/**
+ * Os `event_type` que o motor precisa ASSINAR — hoje a MESMA lista de
+ * `TRIGGER_EVENTS`, porque o nome do gatilho é o nome do evento (#4900).
+ *
+ * O alias fica: quando um gatilho precisar assinar um evento de outro nome, é
+ * aqui que a tradução entra, e o handler não muda. Enquanto não houver, é
+ * identidade — e o teste de fonte única cobra as duas pontas.
+ */
+export const EVENTOS_DOS_GATILHOS = [...TRIGGER_EVENTS];
 
 /**
  * As condições de uma regra (#2727): o schema e o avaliador vivem juntos em
@@ -227,6 +463,35 @@ export const TRIGGER_EVENTS = Object.keys(ENTIDADE_ESPERADA_POR_GATILHO) as [
 export { conditionSchema } from "@/lib/automation/conditions";
 
 /**
+ * A FILA do rodízio — a mesma forma em dois lugares: o modo `rodizio` (#2041) e
+ * o `fallback` do destino dinâmico (#3804). Uma regra, escrita uma vez: a fila
+ * não pode divergir entre os dois (o banco lê a mesma chave `fila` nos dois).
+ */
+const filaDoRodizioSchema = z
+  .array(z.object({ user_id: z.string().uuid(), pausado: z.boolean() }))
+  .min(1)
+  .max(50)
+  .superRefine((fila, ctx) => {
+    const vistos = new Set<string>();
+    for (const [indice, pessoa] of fila.entries()) {
+      if (vistos.has(pessoa.user_id)) {
+        ctx.addIssue({
+          code: "custom",
+          path: [indice, "user_id"],
+          message: "Cada pessoa entra uma vez só na fila do rodízio.",
+        });
+      }
+      vistos.add(pessoa.user_id);
+    }
+  });
+
+/**
+ * Os destinos que a regra pode pedir no modo `destino` (#3804) — o vocabulário
+ * é o MESMO de `CandidatoDoDestino`, em `lib/automation/destino-do-atribuir`.
+ */
+export const DESTINOS_DO_ATRIBUTO = ["responsavel_do_negocio", "dono_da_carteira"] as const;
+
+/**
  * O `config` de `assign_owner` (#2041): uma pessoa fixa, a forma de sempre, ou
  * um RODÍZIO, em que a posição na `fila` é a ordem e `pausado` tira a pessoa da
  * vez sem tirá-la da fila.
@@ -235,33 +500,84 @@ export { conditionSchema } from "@/lib/automation/conditions";
  * do rodízio têm só `{ user_id }` e continuam válidas sem migração de dados. O
  * union discriminado (e não `z.union`) mantém o caminho do erro no campo
  * (`fila`, `user_id`), que é o que a tela usa para dizer o que corrigir.
+ *
+ * ─── As duas opções da #3514, e por que são OPT-IN ────────────────────────
+ *
+ * `contato` passa também a carteira do cliente (`contacts.carteira_user_id`) e
+ * `conversas` passa as conversas ABERTAS do contato para o novo responsável —
+ * a passagem SDR → Closer. As duas são `optional()` e o executor só as lê com
+ * `=== true`: payload gravado antes desta mudança (sem as chaves) continua
+ * válido e continua fazendo SÓ o que fazia. Nenhuma automação existente passa a
+ * mover conversa porque o schema ganhou um campo.
+ *
+ * No rodízio elas não entram NESTA entrega, e não por acaso: a vez é decidida
+ * dentro de `fn_automation_rodizio_atribuir`, que grava o dono do negócio na
+ * MESMA transação em que registra a escolha. Passar cliente e conversas ali
+ * seria uma SEGUNDA passada, com um destinatário que o banco escolheu e que a
+ * ação só conhece depois do commit — desenho que merece issue própria em vez de
+ * vir de carona nesta.
+ *
+ * ─── O modo `destino` (#3804) ────────────────────────────────────────────
+ *
+ * `destinos` é a CADEIA, na ordem: o responsável do negócio e/ou o dono da
+ * carteira do contato. Quem decide é `resolverDestinoDoAtribuir` (função pura,
+ * mesmo módulo), e a mesma pessoa que ela devolve passa pela régua de vínculo da
+ * ação (membro ativo, não `viewer`).
+ *
+ * `fallback` é OBRIGATÓRIO aqui — e é o item 2 da issue: sem responsável e sem
+ * carteira, a regra atribui a uma pessoa fixa ou entra no rodízio, nunca "não
+ * atribui e segue em silêncio". A obrigatoriedade é da porta, não do executor:
+ * uma regra sem fallback salvaria e só falharia no disparo, que é a regra
+ * quebrada que ninguém percebe.
  */
 export const configDoAtribuirSchema = z.discriminatedUnion("modo", [
-  z.object({ modo: z.literal("fixo").optional(), user_id: z.string().uuid() }),
+  z.object({
+    modo: z.literal("fixo").optional(),
+    user_id: z.string().uuid(),
+    /** #3514 — o cliente vai junto com o negócio? Desligado por padrão. */
+    contato: z.boolean().optional(),
+    /** #3514 — as conversas abertas do cliente vão junto? Desligado por padrão. */
+    conversas: z.boolean().optional(),
+  }),
   z.object({
     modo: z.literal("rodizio"),
-    fila: z
-      .array(z.object({ user_id: z.string().uuid(), pausado: z.boolean() }))
+    fila: filaDoRodizioSchema,
+  }),
+  z.object({
+    modo: z.literal("destino"),
+    destinos: z
+      .array(z.enum(DESTINOS_DO_ATRIBUTO))
       .min(1)
-      .max(50)
-      .superRefine((fila, ctx) => {
-        const vistos = new Set<string>();
-        for (const [indice, pessoa] of fila.entries()) {
-          if (vistos.has(pessoa.user_id)) {
-            ctx.addIssue({
-              code: "custom",
-              path: [indice, "user_id"],
-              message: "Cada pessoa entra uma vez só na fila do rodízio.",
-            });
-          }
-          vistos.add(pessoa.user_id);
+      .max(DESTINOS_DO_ATRIBUTO.length)
+      .superRefine((destinos, ctx) => {
+        if (new Set(destinos).size !== destinos.length) {
+          ctx.addIssue({
+            code: "custom",
+            message: "Cada destino entra uma vez só: a ordem deles é a ordem em que são tentados.",
+          });
         }
       }),
+    fallback: z.discriminatedUnion("modo", [
+      z.object({ modo: z.literal("fixo"), user_id: z.string().uuid() }),
+      z.object({ modo: z.literal("rodizio"), fila: filaDoRodizioSchema }),
+    ]),
+    contato: z.boolean().optional(),
+    conversas: z.boolean().optional(),
   }),
 ]);
 
-const ehRodizio = (acao: { type: string; config?: unknown }) =>
-  acao.type === "assign_owner" && (acao.config as { modo?: unknown } | undefined)?.modo === "rodizio";
+/**
+ * O rodízio está nesta ação? Vale para os DOIS lugares onde ele mora: o modo
+ * `rodizio` de sempre e o `fallback` do destino dinâmico (#3804). A vez é
+ * contada por REGRA (`fn_automation_rodizio_atribuir` lê a fila da própria
+ * regra), então um rodízio escondido no fallback de outra ação andaria pela
+ * fila do primeiro — o mesmo defeito que este teto existe para barrar.
+ */
+const ehRodizio = (acao: { type: string; config?: unknown }) => {
+  if (acao.type !== "assign_owner") return false;
+  const config = acao.config as { modo?: unknown; fallback?: { modo?: unknown } } | undefined;
+  return config?.modo === "rodizio" || config?.fallback?.modo === "rodizio";
+};
 
 export const MENSAGEM_DO_RODIZIO_FORA_DO_LUGAR =
   "Uma automação tem no máximo um rodízio de atendentes, como ação direta: a vez de cada pessoa é contada pela automação.";
@@ -311,7 +627,31 @@ function umRodizioPorRegra(
  * Os objetos são os MESMOS de sempre, byte a byte — só mudou onde moram.
  */
 const acoesFixas = [
-  z.object({ type: z.literal("create_or_move_lead"), config: z.object({ pipeline_id: z.string().uuid(), stage_id: z.string().uuid() }) }),
+  z.object({
+    type: z.literal("create_or_move_lead"),
+    config: z.object({
+      pipeline_id: z.string().uuid(),
+      stage_id: z.string().uuid(),
+      /**
+       * #4297 — O MOTIVO DA PERDA, quando a etapa de destino é de perda.
+       *
+       * A etapa exige motivo (issue #917: `decideMotivoDaPerda`), e sem esta
+       * chave a ação não tinha como informá-lo: toda regra que apontava para a
+       * etapa de perda falhava em execução. Opcional aqui de propósito — as
+       * regras JÁ gravadas não têm a chave e continuam válidas; elas é que
+       * passam a falhar com o código real no recibo em vez de `internal_error`.
+       * Quem exige o preenchimento é a porta de gravação, que sabe ler
+       * `is_lost` da etapa (`lib/automation/motivo-da-perda-na-acao.ts`).
+       *
+       * O editor deixa o campo como "" quando a etapa não é de perda; "" vira
+       * AUSÊNCIA aqui, e não um motivo vazio que o trigger recusaria.
+       */
+      lost_reason: z.preprocess(
+        (v) => (v === "" ? undefined : v),
+        z.string().trim().min(1).max(500).optional(),
+      ),
+    }),
+  }),
   z.object({
     type: z.literal("send_whatsapp_message"),
     config: z.object({
@@ -319,27 +659,44 @@ const acoesFixas = [
       template: z.string().min(1).max(2000),
       /**
        * #2734 — MÍDIA OPCIONAL por URL. Quando presente, o `template` deixa de ser
-       * a mensagem inteira e vira a LEGENDA da imagem/PDF. Opcional de propósito: a
-       * regra antiga (só texto) não tem a chave e continua idêntica. O `nullish`
-       * deixa o editor gravar `null`/ausente sem recusar a regra.
+       * a mensagem inteira e vira a LEGENDA da mídia (imagem, vídeo, áudio ou
+       * documento). Opcional de propósito: a regra antiga (só texto) não tem a
+       * chave e continua idêntica. O `nullish` deixa o editor gravar
+       * `null`/ausente sem recusar a regra.
        *
-       * O `type` (imagem × PDF) NÃO mora aqui: quem o decide é o envio, a partir do
-       * MIME — a extensão da URL quando não há MIME. Guardar uma cópia do tipo no
-       * config criaria uma segunda verdade que envelhece se a URL mudar.
+       * O `type` (imagem × vídeo × áudio × documento) NÃO mora aqui: quem o
+       * decide é o envio, a partir do MIME — a extensão da URL quando não há
+       * MIME. Guardar uma cópia do tipo no config criaria uma segunda verdade
+       * que envelhece se a URL mudar.
        */
       media_url: z.string().url().max(2000).nullish(),
+      /**
+       * #3813 — "Quando o contato tiver horário marcado": `adiar` (padrão, o
+       * comportamento de hoje), `enviar` ou `nao_enviar` (pulo registrado com
+       * motivo). Opcional de propósito: toda regra já gravada não tem a chave e
+       * continua idêntica — sem esta linha o `z.object` abaixo DESCARTA a chave
+       * no save e a tela mostraria uma escolha que não foi gravada.
+       */
+      quando_ha_compromisso: z.enum(ESCOLHAS_NO_ENVIO).optional(),
     }),
   }),
   // #2726 — o e-mail como SAÍDA. O transporte não é configuração da regra: ele
   // já existe em `lib/email` (SMTP ou Resend, escolhido em Admin › E-mail), e
   // esta ação só diz QUEM recebe, o ASSUNTO e o CORPO. `destinatario` é o modo
-  // (contato / responsável / endereço fixo) e `email_fixo` só existe para o
-  // terceiro — por isso é opcional: exigir endereço num envio ao contato
-  // recusaria na porta a regra que não precisa dele.
+  // (contato / responsável / pessoa da equipe / endereço fixo) e `email_fixo`
+  // só existe para o último — por isso é opcional: exigir endereço num envio ao
+  // contato recusaria na porta a regra que não precisa dele.
+  //
+  // #2642 (recorte do PR #2834) — o modo `membro_da_equipe` é o e-mail para uma
+  // PESSOA da equipe, que antes morava no `notify_team`. Duas peças vieram
+  // juntas: o vínculo do membro é conferido NO MOMENTO DO ENVIO (membro
+  // removido da organização não recebe — o defeito do #2794) e o modelo ganha a
+  // variável `{{resumo}}` com o resumo automático do negócio. O teto de envios
+  // por organização desta ação vale para tudo isso sem mudar uma linha.
   z.object({
     type: z.literal("send_email"),
     config: z.object({
-      destinatario: z.enum(["contato", "dono_do_lead", "fixo"]),
+      destinatario: z.enum(["contato", "dono_do_lead", "membro_da_equipe", "fixo"]),
       // O editor guarda o campo como "" (input controlado) quando o modo não
       // é `fixo`; "" vira AUSÊNCIA aqui, na porta que o editor e a API
       // dividem, e não um e-mail inválido. Quem EXIGE o endereço é o
@@ -348,8 +705,18 @@ const acoesFixas = [
         (v) => (v === "" ? undefined : v),
         z.string().email("E-mail inválido").max(320).optional(),
       ),
+      // Mesma tolerância de `email_fixo`: o editor deixa o campo em "" quando o
+      // modo não é `membro_da_equipe`. O endereço NÃO mora aqui — só o vínculo;
+      // o e-mail sai do GoTrue da própria pessoa, no disparo.
+      membro_id: z.preprocess(
+        (v) => (v === "" ? undefined : v),
+        z.string().uuid().optional(),
+      ),
       // Assunto e corpo levam as MESMAS variáveis do WhatsApp: `{{nome}}`,
       // `{{primeiro_nome}}`, `{{lead.*}}` e o campo do funil (`{{destino}}`).
+      // `{{resumo}}` é a variável desta ação (#2642): o resumo do negócio
+      // montado no disparo, com a pontuação, o motivo e o que a passagem
+      // combinou. Só é resolvida quando o modelo a referencia.
       assunto: z.string().min(1).max(200),
       corpo: z.string().min(1).max(5000),
       // Texto simples (padrão) ou HTML simples — negrito, links e quebras.
@@ -364,12 +731,33 @@ const acoesFixas = [
           message: "Informe o endereço de e-mail que recebe os envios desta regra.",
         });
       }
+      // Mesma régua do endereço fixo: sem a pessoa escolhida, a regra salvaria
+      // e só falharia no disparo (`sem_membro` em send-email.ts).
+      if (config.destinatario === "membro_da_equipe" && !config.membro_id) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["membro_id"],
+          message: "Escolha a pessoa da equipe que recebe os envios desta regra.",
+        });
+      }
+    }),
+  }),
+  // #5932 — a resposta privada a quem comentou. Só o TEXTO é configuração: a
+  // conta que responde é a que recebeu o comentário (o executor a resolve pela
+  // linha, nunca por um id escrito na regra). O teto de 1000 é o mesmo de uma
+  // instrução de IA; o Instagram aceita mais, mas uma DM de automação com mais
+  // de 1000 caracteres é quase sempre um modelo colado errado.
+  z.object({
+    type: z.literal("reply_private_comment"),
+    config: z.object({
+      template: z.string().trim().min(1).max(1000),
     }),
   }),
   z.object({
     type: z.literal("add_tag"),
     config: z.object({
-      tags: z.array(z.string().min(1).max(60)).min(1).max(10),
+      tags: z.array(z.string().min(1).max(60)).max(10),
+      google_ads_fields: z.array(z.enum(CAMPOS_DE_ETIQUETA_GOOGLE_ADS)).max(5).optional(),
       /**
        * #2498 — onde a etiqueta é GRAVADA: `card` (padrão, o comportamento de
        * sempre) ou `contato`. Opcional de propósito: as regras antigas não têm
@@ -377,9 +765,43 @@ const acoesFixas = [
        * no save e a tela mostraria uma escolha que não foi gravada.
        */
       destino: z.enum(["card", "contato"]).optional(),
+    }).superRefine((config, ctx) => {
+      const campos = config.google_ads_fields ?? [];
+      const quantidade = config.tags.length + campos.length;
+      if (quantidade < 1 || quantidade > 10) {
+        ctx.addIssue({ code: "custom", path: ["tags"], message: "Escolha de uma a dez etiquetas, incluindo os campos do Google Ads." });
+      }
+      if (new Set(campos).size !== campos.length) {
+        ctx.addIssue({ code: "custom", path: ["google_ads_fields"], message: "Escolha cada campo do Google Ads uma única vez." });
+      }
+    }),
+  }),
+  // A irmã da `add_tag`: TIRA as etiquetas, do card ou do contato, com a mesma
+  // forma de config e o mesmo destino padrão (`card`).
+  z.object({
+    type: z.literal("remove_tag"),
+    config: z.object({
+      tags: z.array(z.string().min(1).max(60)).min(1).max(10),
+      destino: z.enum(["card", "contato"]).optional(),
     }),
   }),
   z.object({ type: z.literal("assign_owner"), config: configDoAtribuirSchema }),
+  /**
+   * #3881 — a automação classifica a conversa num SETOR (a fila que decide para
+   * quem ela é distribuída, 9062). `sector_id` é obrigatório: setor é destino
+   * nomeado, e uma ação sem destino salvaria e só falharia no disparo.
+   *
+   * `sobrescrever_setor_manual` é OPT-IN e nasce desligado — a regra que já
+   * existe não ganha comportamento novo, e a escolha feita por uma pessoa não é
+   * apagada por uma regra sem que alguém tenha marcado a caixa.
+   */
+  z.object({
+    type: z.literal("define_sector"),
+    config: z.object({
+      sector_id: z.string().uuid(),
+      sobrescrever_setor_manual: z.boolean().optional(),
+    }),
+  }),
   z.object({
     type: z.literal("send_ai_message"),
     config: z.object({
@@ -392,6 +814,8 @@ const acoesFixas = [
        * mais que isso está tentando pôr o prompt do agente aqui dentro.
        */
       instruction: z.string().min(1).max(1000),
+      /** #3813 — mesma escolha da irmã `send_whatsapp_message`. */
+      quando_ha_compromisso: z.enum(ESCOLHAS_NO_ENVIO).optional(),
     }),
   }),
   z.object({
@@ -423,6 +847,14 @@ const acoesFixas = [
     config: z.object({
       flow_pointer_id: z.string().uuid(),
       surface: z.enum(["followup", "atendimento"]).optional(),
+      /**
+       * Se o contato já está em OUTRO fluxo (ativo ou esperando), encerra aquele
+       * e inscreve neste. Desligado por padrão: o contato só tem uma inscrição
+       * viva, e sem isto a regra perde para o fluxo que chegou antes. Só vale
+       * para o follow-up (`surface` ausente ou `followup`); o roteiro de
+       * atendimento não lê esta chave.
+       */
+      replace_live_flow: z.boolean().optional(),
     }),
   }),
   // #1540 — a ação que NUNCA fala com o cliente: grava `crm_tasks` e avisa o
@@ -437,9 +869,30 @@ const acoesFixas = [
       vence_em_dias: z.number().int().min(0).max(365),
       atribuir_a: z.union([
         z.literal("dono_do_lead"),
+        // A32: o dono da carteira do contato (`contacts.carteira_user_id`), o mesmo nome do `assign_owner`.
+        z.literal("dono_da_carteira"),
         z.object({ usuario_id: z.string().uuid() }),
       ]),
       prioridade: z.enum(["low", "medium", "high", "urgent"]),
+      /**
+       * ANEXAR À TAREFA PENDENTE DO MESMO NEGÓCIO (#5357). Desligado por
+       * padrão: ausente/`false` mantém a criação de uma linha nova; `true`
+       * acrescenta título e origem à pendente do mesmo negócio. Sem a chave
+       * aqui o Zod descarta o valor ao salvar a regra.
+       */
+      anexar_a_pendente: z.boolean().optional(),
+    }),
+  }),
+  // A PESQUISA DE SATISFAÇÃO PELA AUTOMAÇÃO (núcleo, PR da hotelaria): abre o
+  // pedido de nota na conversa mais recente do contato e manda a pergunta pelo
+  // mesmo caminho do encerramento. `pergunta` vence a da empresa (aceita
+  // variáveis); `channel_session_id` escolhe o número cuja conversa recebe a
+  // pergunta. Os dois são opcionais. A resposta vira `satisfaction.rated`.
+  z.object({
+    type: z.literal("request_satisfaction"),
+    config: z.object({
+      pergunta: z.string().trim().min(1).max(500).optional(),
+      channel_session_id: z.string().uuid().optional(),
     }),
   }),
   // #1752 — a SEQUÊNCIA: aplicar um plano de tarefas (`task_plans[]` em
@@ -452,6 +905,57 @@ const acoesFixas = [
     type: z.literal("apply_task_plan"),
     config: z.object({
       plano_id: z.string().trim().min(1).max(64),
+    }),
+  }),
+  // #3727 — a PONTE para o gatilho de data do funil (#989): grava a data do
+  // atendimento num campo de DATA do negócio, e é a regra "Quando faltarem N
+  // dias para uma data do funil" (com N negativo) que manda a mensagem N dias
+  // depois. Dois campos e nada mais: o `pipeline_id` é o funil dono do campo (é
+  // ele que a varredura consulta) e o `campo` é a CHAVE em
+  // `pipelines.settings.fields`, nunca o rótulo — o mesmo par que o
+  // `trigger_config` do gatilho de data guarda. Quem espera NÃO é esta ação:
+  // ela grava e sai na hora do comparecimento, e por isso não segura a vaga de
+  // "um follow-up vivo por contato".
+  z.object({
+    type: z.literal("set_lead_date_field"),
+    config: z.object({
+      pipeline_id: z.string().uuid(),
+      campo: z.string().trim().min(1).max(80),
+    }),
+  }),
+  // #2642 — a ação que avisa a EQUIPE na virada para ganho. O recorte do
+  // mantenedor no PR #2834 deixou UM caminho: o WhatsApp para o número que o
+  // ADMIN já registrou em Avisos. Por isso a configuração é só isto — não tem
+  // número, endereço, pessoa nem texto: colar destino aqui seria a mesma porta
+  // de spam que a disciplina da #1347 fechou, e "quem recebe" deixou de ser
+  // escolha (o destino é o da empresa).
+  //
+  // O e-mail para uma pessoa da equipe não mora mais nesta ação: ele é o
+  // destinatário `membro_da_equipe` do `send_email`, com o teto de envios por
+  // organização valendo e a variável `{{resumo}}` disponível no modelo.
+  // #5619 — a ação que tira a conversa da frente quando o negócio foi dado como
+  // perdido. Config vazia DE PROPÓSITO: não há destino, número nem texto a
+  // escolher. O que a regra declara é o GESTO (arquivar), e o alvo é a conversa
+  // do contato do próprio evento. Qualquer campo aqui seria uma segunda decisão
+  // escondida numa ação que a issue pediu explícita.
+  z.object({
+    type: z.literal("archive_conversation"),
+    config: z.object({}),
+  }),
+  z.object({
+    type: z.literal("notify_team"),
+    // `strictObject` SÓ aqui, entre as ações: é o único destino que a regra não
+    // pode carregar. As irmãs aceitam campos extras por tolerância a round-trip
+    // do editor; esta ação não tem o que tolerar — qualquer `telefone`/`email`
+    // colado na regra é a porta de spam que a disciplina da #1347 fechou, e o
+    // destinatário é sempre o que o ADMIN registrou (ver notify-team.ts).
+    //
+    // `canal` é `literal` e não `enum` de propósito: `z.enum(["whatsapp",
+    // "email"])` era o ramo de e-mail que o recorte tirou, e o literal faz a
+    // regra que ainda peça e-mail morrer aqui, na porta, em vez de sair pelo
+    // WhatsApp como se o pedido tivesse sido respeitado.
+    config: z.strictObject({
+      canal: z.literal("whatsapp"),
     }),
   }),
 ] as const;
@@ -471,10 +975,24 @@ export const acaoAlvoSchema = z.discriminatedUnion("type", [...acoesFixas]);
  * executa nada, ação sem id não é escolhível, e nenhum dos dois diz em
  * português o que aquela opção significa.
  */
+export const MENSAGEM_DA_RESPOSTA_PRIVADA_DENTRO_DA_DECISAO =
+  "A ação “Responder no privado a quem comentou” não pode ficar dentro de uma decisão da IA: use-a como ação direta da regra.";
+
 export const opcaoDoAiDecideSchema = z.object({
   id: z.string().min(1).max(60),
   rotulo: z.string().min(1).max(120),
   acao: acaoAlvoSchema,
+}).superRefine((opcao, ctx) => {
+  // O recorte do #5932 só suporta a ação DIRETA: o executor lê a posição do
+  // topo, não a opção escolhida pela IA. Recusar na porta é melhor que salvar
+  // uma regra que sempre para em `regra_sem_acao`.
+  if (opcao.acao.type === "reply_private_comment") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["acao", "type"],
+      message: MENSAGEM_DA_RESPOSTA_PRIVADA_DENTRO_DA_DECISAO,
+    });
+  }
 });
 
 export const aiDecideSchema = z.object({
@@ -549,6 +1067,57 @@ export const updateWebhookSourceSchema = createWebhookSourceSchema.partial().ext
    * como antes do #2316, sem a integração poder reescrever edição manual.
    */
   update_existing_lead_on_capture: z.boolean().optional(),
+  /**
+   * A opção do #3101: quando o envio NÃO traz `external_id` e o contato casado
+   * já tem card ABERTO no mesmo funil, ATUALIZAR esse card (campos e etapa) em
+   * vez de abrir outro.
+   *
+   * Só entra no PATCH, como a opção irmã: nasce DESLIGADA por DEFAULT na coluna
+   * (migration 0722), e quem nunca mexer aqui segue exatamente como antes —
+   * cada envio vira um card novo.
+   *
+   * Como `update_existing_lead_on_capture`, só liga em fonte com assinatura
+   * configurada — mesma régua da opção irmã (`opcaoSemAssinatura`, conferida
+   * na rota do PATCH): reescrever um card que já existe é integração entre
+   * sistemas.
+   */
+  reuse_open_lead_on_capture: z.boolean().optional(),
+  /**
+   * A PÁGINA da Meta que esta fonte representa (issue #3768, migration 9320).
+   *
+   * É a chave de ROTEAMENTO do aviso: a plataforma tem UMA URL de destino para o
+   * objeto page, então o token do path não distingue de quem é o lead — a página
+   * distingue. `null` limpa a reivindicação e devolve a fonte ao modo "recebo o
+   * que chegar na minha URL".
+   *
+   * `string` de dígitos e não `number`: id de página da plataforma passa de
+   * 2^53 em alguns casos, e virar número perderia precisão em silêncio.
+   */
+  meta_page_id: z
+    .string()
+    .regex(/^\d{1,32}$/, "O id da página é só de dígitos.")
+    .nullish(),
+  /**
+   * O token de PÁGINA, em texto claro, só nesta entrada (issue #3768).
+   *
+   * Write-only, como `secret`: a leitura da fonte devolve `has_meta_page_token`.
+   * Ele é cifrado por `encryptWebhookSecret` antes de tocar a coluna, e sem a
+   * chave mestra de cifra o PATCH RECUSA em vez de degradar para texto claro.
+   * `null` remove o token.
+   *
+   * O mínimo é 32 porque o que a plataforma emite é bem maior: um valor curto
+   * aqui é quase sempre um id de página ou um token truncado ao copiar.
+   */
+  meta_page_token: z.string().min(32).max(1000).nullish(),
+  /**
+   * A opção da fatia 1-bis: quando o aviso chega sem as respostas (o normal),
+   * buscar as respostas na Graph API com o token da página.
+   *
+   * Nasce DESLIGADA por DEFAULT na coluna (migration 9320), pelo critério da doc
+   * 235: no núcleo, desligada por padrão, quem administra liga. Ligar sem token
+   * é recusado na rota do PATCH — a opção não promete o que não pode cumprir.
+   */
+  meta_lead_retrieval: z.boolean().optional(),
 });
 
 export const createAutomationRuleSchema = z
@@ -569,8 +1138,40 @@ export const createAutomationRuleSchema = z
   })
   .superRefine(exigirConfigDoGatilhoDeData)
   .superRefine(exigirConfigDosGatilhosDeTempo)
+  .superRefine(exigirConfigDoComentario)
+  // A data da estadia (Hotelaria): âncora e N dias, a mesma leitura da varredura.
+  .superRefine(exigirConfigDaEstadia)
   .superRefine(exigirIdDaFonteWebhook)
-  .superRefine(recusarLacoDeLead);
+  .superRefine(recusarLimitePorContatoTorto)
+  .superRefine(recusarAntecedenciaTorta)
+  .superRefine(recusarLacoDeLead)
+  .superRefine(recusarRespostaPrivadaForaDoComentario)
+  .superRefine(recusarCampoAlteradoForaDoGatilho);
+
+/**
+ * "Dias de antecedência" do aniversário (#3726) é um inteiro de 0 a 365.
+ *
+ * A varredura lê a chave com `configDoAniversario`, que devolve `null` para
+ * qualquer coisa que não seja inteiro na faixa — e uma regra dessas seria salva
+ * e nunca dispararia, com a tela dizendo que foi salva. Recusar na porta é o
+ * único desfecho honesto, como nas demais chaves do gatilho.
+ *
+ * Ausente passa: é o `{}` de toda regra criada antes desta feature, que
+ * continua valendo com 0 (no dia).
+ */
+function recusarAntecedenciaTorta(
+  regra: { trigger_config?: Record<string, unknown> },
+  ctx: z.RefinementCtx,
+): void {
+  const config = regra.trigger_config;
+  if (!config || !("dias_antecedencia" in config)) return;
+  if (configDoAniversario(config)) return;
+  ctx.addIssue({
+    code: "custom",
+    path: ["trigger_config", "dias_antecedencia"],
+    message: "Escolha entre 0 e 365 dias de antecedência (0 = no dia do aniversário).",
+  });
+}
 
 function exigirIdDaFonteWebhook(
   regra: { trigger_config?: Record<string, unknown> },
@@ -585,6 +1186,30 @@ function exigirIdDaFonteWebhook(
       message: "Escolha uma fonte de formulário válida.",
     });
   }
+}
+
+/**
+ * "No máximo uma vez por contato" (#2974) é LIGADO/DESLIGADO — booleano.
+ *
+ * O motor lê a chave com `=== true` (`regraRodaUmaVezPorContato`), então um
+ * `"sim"` ou um `1` gravado por outra porta seria silenciosamente DESLIGADO: a
+ * tela diria que a regra roda uma vez por contato e ela rodaria sempre. Recusar
+ * na porta é o único desfecho honesto, como nas demais chaves do gatilho.
+ *
+ * Ausente (ou `null`, que é o mesmo "não configurado") passa: é o comportamento
+ * de antes desta feature.
+ */
+function recusarLimitePorContatoTorto(
+  regra: { trigger_config?: Record<string, unknown> },
+  ctx: z.RefinementCtx,
+): void {
+  const valor = regra.trigger_config?.uma_vez_por_contato;
+  if (valor === undefined || valor === null || typeof valor === "boolean") return;
+  ctx.addIssue({
+    code: "custom",
+    path: ["trigger_config", "uma_vez_por_contato"],
+    message: "A opção “uma vez por contato” só aceita ligado ou desligado.",
+  });
 }
 
 /**
@@ -605,12 +1230,29 @@ function exigirConfigDosGatilhosDeTempo(
   regra: { trigger_event: string; trigger_config?: Record<string, unknown> },
   ctx: z.RefinementCtx,
 ): void {
+  // #4595 — a janela de relógio da regra ("só na sexta às 18h") tem frase
+  // própria: "escolha N dias de silêncio" não diz o que corrigir quando o
+  // problema é o dia da semana ou a hora. A leitura é a MESMA da varredura, e
+  // agenda ausente (ou `null`) segue valendo — é o modo de antes da feature.
+  const ehGatilhoDeTempo =
+    regra.trigger_event === GATILHO_SILENCIO || regra.trigger_event === GATILHO_ETAPA_PARADA;
+  const agendaInvalida =
+    ehGatilhoDeTempo && lerAgendaDoGatilho(regra.trigger_config?.agenda).estado === "invalida";
+  if (agendaInvalida) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["trigger_config", "agenda"],
+      message: MENSAGEM_DA_AGENDA_INVALIDA,
+    });
+    return;
+  }
   if (regra.trigger_event === GATILHO_SILENCIO) {
     if (configDoSilencio(regra.trigger_config)) return;
     ctx.addIssue({
       code: "custom",
       path: ["trigger_config"],
-      message: "Escolha há quantos dias de silêncio e de quem é o silêncio (equipe, cliente ou qualquer).",
+      message:
+        "Escolha há quantos dias (ou horas, na espera do cliente) de silêncio e de quem é o silêncio (equipe, cliente ou qualquer).",
     });
     return;
   }
@@ -634,6 +1276,28 @@ function exigirConfigDoGatilhoDeData(
     code: "custom",
     path: ["trigger_config"],
     message: "Escolha o funil, o campo de data e em quantos dias avisar.",
+  });
+}
+
+/**
+ * O gatilho do COMENTÁRIO sem a configuração dele é uma regra que NUNCA dispara
+ * (não há post nem palavra para casar) — ou, pior, uma regra que dispararia em
+ * TODO comentário, se o leitor tratasse ausência como "qualquer". Recusar na
+ * porta é o único desfecho honesto, como nos irmãos de data e de tempo.
+ */
+function exigirConfigDoComentario(
+  // `trigger_event` OPCIONAL: no PATCH parcial o campo pode faltar, e exigir o
+  // tipo obrigatório aqui fazia o `.superRefine` do update não casar com o
+  // schema (TS2345) — o irmão de tempo sobrevive a um cast, este não precisa.
+  regra: { trigger_event?: string; trigger_config?: Record<string, unknown> },
+  ctx: z.RefinementCtx,
+): void {
+  if (regra.trigger_event !== GATILHO_COMENTARIO) return;
+  if (configDoComentario(regra.trigger_config)) return;
+  ctx.addIssue({
+    code: "custom",
+    path: ["trigger_config"],
+    message: "Escolha pelo menos uma palavra-chave (e, se quiser, os posts em que ela vale).",
   });
 }
 
@@ -665,9 +1329,19 @@ export const updateAutomationRuleSchema = z
     exigirConfigDosGatilhosDeTempo(patch as { trigger_event: string; trigger_config?: Record<string, unknown> }, ctx);
   })
   .superRefine(exigirIdDaFonteWebhook)
+  .superRefine(recusarLimitePorContatoTorto)
+  .superRefine(recusarAntecedenciaTorta)
+  // O PATCH que troca o gatilho PARA o do comentário sem a configuração: mesma
+  // recusa da criação (#4075).
+  .superRefine(exigirConfigDoComentario)
+  // O PATCH que troca o gatilho PARA o da data da estadia sem a configuração.
+  .superRefine(exigirConfigDaEstadia)
   // Só vê o laço quando o PATCH traz gatilho E ações; o PATCH parcial é
   // conferido contra a regra gravada na rota.
-  .superRefine(recusarLacoDeLead);
+  .superRefine(recusarLacoDeLead)
+  // Mesma regra da criação: a ação só serve ao comentário. O PATCH parcial
+  // (só gatilho ou só ações) é conferido com o par MESCLADO na rota.
+  .superRefine(recusarRespostaPrivadaForaDoComentario);
 
 export type CreateWebhookSourceInput = z.infer<typeof createWebhookSourceSchema>;
 export type UpdateWebhookSourceInput = z.infer<typeof updateWebhookSourceSchema>;

@@ -121,15 +121,19 @@ describe("a etapa de perda sem motivo vira AÇÃO para o humano, não incidente"
     expect(aviso!.title).not.toContain("inconsistente");
   });
 
-  it("diz para qual etapa o assistente quis levar o negócio", () => {
+  it("diz para qual etapa do FUNIL o assistente quis levar o negócio", () => {
     // Sem o nome da etapa o dono não sabe QUAL perda o assistente enxergou, e o
-    // aviso vira um pedido genérico de atenção.
+    // aviso vira um pedido genérico de atenção. O nome vem do funil do dono
+    // (`etapaDoFunil`) — o passo interno do agente nunca aparece neste texto
+    // (issue #3148).
     const aviso = avisoDoEspelhoRecusado({
       motivo: "perda_sem_motivo",
       detalhe: "…",
-      etapaDeDestino: "Cancelado pelo paciente",
+      etapaDeDestino: "lost",
+      etapaDoFunil: "Cancelado pelo paciente",
     });
     expect(aviso!.body).toContain("Cancelado pelo paciente");
+    expect(aviso!.body).not.toContain("lost");
   });
 });
 
@@ -195,7 +199,7 @@ describe("abrir o aviso na Central", () => {
     const { db, chamadas } = bancoQueRegistra();
 
     await abreAvisoDoEspelhoRecusado(db, "org-1", {
-      leadId: "lead-1",
+      negocioId: "negocio-1",
       motivo: "perda_sem_motivo",
       detalhe: "d",
       etapaDeDestino: ETAPA,
@@ -213,14 +217,14 @@ describe("abrir o aviso na Central", () => {
     // ref_kind, ref_id, "casa a ref?", "casa o título?".
     expect(params.slice(0, 2)).toEqual(["org-1", "other"]);
     expect(params[3]).toBe(titulo);
-    expect(params.slice(5)).toEqual(["lead", "lead-1", true, true]);
+    expect(params.slice(5)).toEqual(["lead", "negocio-1", true, true]);
   });
 
   it("warn-only não chega ao banco", async () => {
     const { db, chamadas } = bancoQueRegistra();
 
     await abreAvisoDoEspelhoRecusado(db, "org-1", {
-      leadId: "lead-1",
+      negocioId: "negocio-1",
       motivo: "human_conflict",
       detalhe: "d",
       etapaDeDestino: ETAPA,
@@ -230,9 +234,9 @@ describe("abrir o aviso na Central", () => {
   });
 
   it("o turno do agente abre o aviso por ESTA função, e não com um insert escrito à mão", () => {
-    // O corpo do `update_lead_state` é inalcançável sem o runtime inteiro (LLM,
-    // fila, pool). O que se prende aqui é a fiação: a chamada existe no ramo de
-    // espelho recusado, e o insert manual — o que perdia o `dedupe` — não voltou.
+    // A fiação sai do turno pelo executor compartilhado. Sua execução é medida
+    // em lead-state-operation.test.ts; aqui se prende o caminho até a função
+    // de aviso e se impede que o insert manual, que perdia o dedupe, volte.
     const fonte = readFileSync(
       join(process.cwd(), "lib/agent-engine/agent/inbound-turn.ts"),
       "utf8",
@@ -242,7 +246,18 @@ describe("abrir o aviso na Central", () => {
     expect(i).toBeGreaterThan(-1);
     expect(j).toBeGreaterThan(i);
     const ramo = fonte.slice(i, j);
-    expect(ramo).toMatch(/if \(!mirror\.ok\) \{[\s\S]*await abreAvisoDoEspelhoRecusado\(pool, tenantId, \{/);
+    expect(fonte).toMatch(/import \{ applyLeadStateUpdateAndMirror \} from ['"]\.\/lead-state-operation['"]/);
+    expect(ramo).toMatch(/await applyLeadStateUpdateAndMirror\(\s*pool,\s*deps\.crmCfg,/);
     expect(ramo).not.toMatch(/insertInboxItem\(/);
+
+    const operacao = readFileSync(
+      join(process.cwd(), "lib/agent-engine/agent/lead-state-operation.ts"),
+      "utf8",
+    );
+    expect(operacao).toMatch(/if \(!update\.ok \|\| update\.transition === null\) return update;/);
+    expect(operacao).toMatch(/const mirror = await mirrorLeadStageToCrm\(db, crmCfg, \{/);
+    expect(operacao).toMatch(/if \(!mirror\.ok\) \{[\s\S]*await abreAvisoDoEspelhoRecusado\(db, ids\.tenantId, \{[\s\S]*\n  \}\n  return update;/);
+    expect(operacao.match(/await abreAvisoDoEspelhoRecusado\(/g)).toHaveLength(1);
+    expect(operacao).not.toMatch(/insertInboxItem\(/);
   });
 });

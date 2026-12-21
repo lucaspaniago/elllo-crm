@@ -61,8 +61,12 @@ const sheetVariants = cva("ds-gaveta fixed z-50 gap-4 bg-background p-6 shadow-l
     side: {
       top: "inset-x-0 top-0 border-b",
       bottom: "inset-x-0 bottom-0 border-t",
-      left: "inset-y-0 left-0 h-full w-3/4 border-r sm:max-w-sm",
-      right: "inset-y-0 right-0 h-full w-3/4 border-l sm:max-w-sm",
+      // `overflow-x-hidden` + `[touch-action:pan-y_pinch-zoom]`: na gaveta
+      // lateral o dedo só rola na vertical e amplia com pinça; sem isso
+      // `overflow-y-auto` do conteúdo transforma o eixo X em `auto` e o dedo
+      // arrasta a Ficha do contato para os lados (#6269).
+      left: "inset-y-0 left-0 h-full w-3/4 border-r sm:max-w-sm overflow-x-hidden overscroll-x-none [touch-action:pan-y_pinch-zoom] [&>*]:min-w-0",
+      right: "inset-y-0 right-0 h-full w-3/4 border-l sm:max-w-sm overflow-x-hidden overscroll-x-none [touch-action:pan-y_pinch-zoom] [&>*]:min-w-0",
     },
   },
   defaultVariants: {
@@ -114,8 +118,13 @@ const SheetContent = React.forwardRef<
           não precisa mexer no desenho.
 
           `lg:m-0 lg:p-0` devolve o desktop idêntico ao que era.
+
+          `z-20`: o X vem ANTES do conteúdo no DOM, então qualquer faixa
+          `sticky z-10` do conteúdo (a da lateral do Inbox, #3585) pintava por
+          cima dele e engolia o toque. Acima das faixas, abaixo do próprio
+          Sheet (z-50).
         */}
-        <SheetPrimitive.Close className="absolute top-4 right-4 -m-3.5 rounded-sm p-3.5 opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none data-[state=open]:bg-secondary lg:m-0 lg:p-0">
+        <SheetPrimitive.Close className="absolute top-4 right-4 z-20 -m-3.5 rounded-sm p-3.5 opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none data-[state=open]:bg-secondary lg:m-0 lg:p-0">
           <X className="h-4 w-4" />
           <span className="sr-only">{t("Fechar")}</span>
         </SheetPrimitive.Close>

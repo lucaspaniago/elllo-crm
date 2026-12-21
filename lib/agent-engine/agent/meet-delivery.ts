@@ -65,13 +65,19 @@ export function createMeetDeliveryHandler(deps: {
             archived_at: string | null;
             contact_locale: string | null;
             organization_locale: string;
+            meeting_delivery_body: string | null;
+            meeting_rescheduled_body: string | null;
           }
         >(
-          `select a.meeting_url,a.location_kind,a.starts_at,a.time_zone,c.source,c.consent,c.is_anonymized,c.locale as contact_locale,o.locale as organization_locale,v.channel_session_id,s.daily_message_limit,to_jsonb(s)->>'archived_at' as archived_at
+          // O texto do tipo entra pela ESQUERDA: compromisso sem tipo (ou com
+          // tipo apagado) continua entregando a frase de fábrica. `event_type_id`
+          // é `on delete set null`, então o LEFT JOIN é o normal, não exceção.
+          `select a.meeting_url,a.location_kind,a.starts_at,a.time_zone,c.source,c.consent,c.is_anonymized,c.locale as contact_locale,o.locale as organization_locale,v.channel_session_id,s.daily_message_limit,to_jsonb(s)->>'archived_at' as archived_at,t.meeting_delivery_body,t.meeting_rescheduled_body
            from calendar_appointments a join contacts c on c.organization_id=a.organization_id and c.id=a.contact_id
            join organizations o on o.id=a.organization_id
            join conversations v on v.organization_id=a.organization_id and v.contact_id=c.id and v.id=$3
            join channel_sessions s on s.organization_id=v.organization_id and s.id=v.channel_session_id
+           left join calendar_event_types t on t.organization_id=a.organization_id and t.id=a.event_type_id
            where a.organization_id=$1 and a.id=$2 and a.contact_id=$4`,
           [
             job.organization_id,
@@ -98,6 +104,11 @@ export function createMeetDeliveryHandler(deps: {
             ...deps.crmCfg,
             agentActorId: "agent-engine:meet-delivery",
           });
+        // O motivo decide QUAL texto do tipo vale: repetir a frase de primeiro
+        // envio numa remarcação faria o cliente achar que o sistema errou.
+        // Sem motivo no payload, `primeiro_envio` — o certo para toda entrega
+        // que já estava na fila antes deste campo existir.
+        const motivo = (job.payload.motivo as MotivoDaEntrega | undefined) ?? "primeiro_envio";
         const result = await runBeforeSend({
           pool,
           log: deps.log,
@@ -107,16 +118,17 @@ export function createMeetDeliveryHandler(deps: {
           meetingDelivery: context,
           channelSessionId: row.channel_session_id,
           crmDailyLimit: row.daily_message_limit,
-          body: textoDoCompromisso({
-            // O motivo viaja no payload do job, posto por quem enfileirou. Sem
-            // ele, `primeiro_envio` — o comportamento de antes desta mudança, e
-            // o certo para toda entrega que já estava na fila.
-            motivo: (job.payload.motivo as MotivoDaEntrega | undefined) ?? "primeiro_envio",
+          body: textoDoEnvioDoMeet({
+            // O motivo viaja no payload do job, posto por quem enfileirou.
+            motivo,
             startsAt: row.starts_at,
             timeZone: row.time_zone,
             // Sem Meet não há link, e o texto não inventa um.
             url: ehMeet ? url : null,
             idioma: normalizarIdioma(row.contact_locale ?? row.organization_locale),
+            // Os dois textos do TIPO; qual vale é a regra de `textoDoEnvioDoMeet`.
+            entregaDoTipo: row.meeting_delivery_body,
+            remarcacaoDoTipo: row.meeting_rescheduled_body,
           }),
           optedOutThisTurn: false,
           now: new Date(),
@@ -136,14 +148,7 @@ export function createMeetDeliveryHandler(deps: {
           },
         });
         if (result.status === "vetoed") {
-          const reason =
-            result.code === "contato_bloqueado"
-              ? "opt_out"
-              : result.code.startsWith("lgpd_")
-                ? "lgpd"
-                : result.code === "messaging_window_closed"
-                  ? "limits"
-                  : "guardrail";
+          const reason = motivoDoBloqueioDaEntrega(result.code);
           await settle(result.nextAllowedAt ? "queued" : `blocked:${reason}`, result.nextAllowedAt);
           return;
         }
@@ -174,6 +179,52 @@ export function createMeetDeliveryHandler(deps: {
       );
     }
   };
+}
+
+/**
+ * O código do veto do `runBeforeSend` no vocabulário de `fn_meet_delivery_settle`
+ * (`blocked:<motivo>`). A lista do banco é FECHADA: motivo fora dela lança
+ * `meet_reason_invalid`, o settle cai no `retry` e a entrega termina `failed`.
+ */
+export function motivoDoBloqueioDaEntrega(code: string): string {
+  if (code === "contato_bloqueado") return "opt_out";
+  // #3310: a pausa por handoff não é opt-out. "opt_out" mandava quem opera a
+  // entrega procurar um descadastro que não existe; `force_human` é o nome
+  // exato, e já está na lista do banco.
+  if (code === "atendimento_com_humano") return "force_human";
+  if (code.startsWith("lgpd_")) return "lgpd";
+  if (code === "messaging_window_closed") return "limits";
+  return "guardrail";
+}
+
+/**
+ * O texto que o WORKER manda, a partir dos dois textos do tipo.
+ *
+ * Existe separada do handler porque é a única decisão de texto do envio: com o
+ * motivo `remarcado` vale `meeting_rescheduled_body`; nos demais,
+ * `meeting_delivery_body`. Vazio/NULL em qualquer um cai na frase de fábrica
+ * dentro de `textoDoCompromisso` — a mesma régua de sempre, nunca uma segunda.
+ *
+ * Pura e exportada para o teste medir a ESCOLHA sem banco; o handler não tem
+ * outro lugar onde montar a frase.
+ */
+export function textoDoEnvioDoMeet(input: {
+  motivo: MotivoDaEntrega;
+  startsAt: string;
+  timeZone: string;
+  url: string | null;
+  idioma: Idioma;
+  entregaDoTipo: string | null;
+  remarcacaoDoTipo: string | null;
+}): string {
+  return textoDoCompromisso({
+    motivo: input.motivo,
+    startsAt: input.startsAt,
+    timeZone: input.timeZone,
+    url: input.url,
+    idioma: input.idioma,
+    molde: input.motivo === "remarcado" ? input.remarcacaoDoTipo : input.entregaDoTipo,
+  });
 }
 
 /**

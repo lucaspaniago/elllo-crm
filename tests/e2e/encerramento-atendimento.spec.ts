@@ -3,8 +3,10 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdirSync } from "node:fs";
 import { createClient } from "@supabase/supabase-js";
-import { test, expect, type Page } from "./helpers/test";
+import { esperarARevelacaoNasCargas, test, expect, type Page } from "./helpers/test";
 import { credenciaisSupabaseDeTeste } from "../../scripts/lib/env-de-teste";
+import { trocarIdiomaPelaTela } from "./helpers/idioma";
+import { abrirAbaDoBloco } from "./helpers/abas-do-contato";
 import { MedidorDeHops } from "./helpers/medir-hops";
 
 const credentials = credenciaisSupabaseDeTeste();
@@ -72,6 +74,7 @@ test("fechar canal preserva demanda, desfecho explícito e nova entrada volta à
 }) => {
   test.setTimeout(180_000);
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  context.on("page", esperarARevelacaoNasCargas);
   const page = await context.newPage();
   // Medição por elo da rajada do inbox (#2399) — inerte sem E2E_MEDIR_HOPS=1.
   const medidor = new MedidorDeHops(page);
@@ -191,6 +194,10 @@ test("fechar canal preserva demanda, desfecho explícito e nova entrada volta à
     await page.getByRole("button", { name: "Entrar", exact: true }).click();
     await page.waitForURL(/\/app(?:\/|$)/);
     await abrirConversa(page, conversation);
+    // O painel do contato abre na aba Resumo (#5472): demandas e memória moram na
+    // aba Negócio, e "Novo negócio" (bloco Contato) fica no Resumo. A aba vem do
+    // mapa do produto (`lib/inbox/abas-do-contato.ts`), não de uma cópia aqui.
+    await abrirAbaDoBloco(page, "demandas");
     const panel = page.getByTestId("inbox-demandas");
     await expect(panel.getByText("Demanda vigente neste canal")).toBeVisible(PRAZO_DA_RECARGA);
     await expect(page.getByTestId("inbox-memoria")).toContainText("Preferência de horário");
@@ -199,7 +206,9 @@ test("fechar canal preserva demanda, desfecho explícito e nova entrada volta à
     // longo — se ele quebrar a fileira ou sumir, é aqui que aparece. Cabe nesta
     // spec, e não numa nova, porque o painel já está montado neste ponto: spec
     // nova custaria mais um login e mais um seed ao relógio do CI.
-    await expect(page.getByRole("button", { name: "Novo Lead", exact: true })).toBeVisible();
+    await abrirAbaDoBloco(page, "contato");
+    await expect(page.getByRole("button", { name: "Novo negócio", exact: true })).toBeVisible();
+    await abrirAbaDoBloco(page, "demandas");
     // Fechar não é mais `window.confirm()` (bloqueado em iframe, ignora o
     // tema) — é o `AlertDialog` da casa. O botão que abre e o que confirma
     // têm o MESMO rótulo "Fechar"; o segundo clique escopado ao
@@ -246,6 +255,7 @@ test("fechar canal preserva demanda, desfecho explícito e nova entrada volta à
     medidor.marcar("depois_da_asseracao_240");
     await page.goto("/app/inbox?filter=unassigned");
     await page.getByText("Voltei para novo atendimento", { exact: true }).first().click();
+    await abrirAbaDoBloco(page, "demandas");
     await expect(
       page.getByTestId("inbox-demandas").getByText("Demanda vigente neste canal"),
     ).toBeVisible(PRAZO_DA_RECARGA);
@@ -267,6 +277,11 @@ test("fechar canal preserva demanda, desfecho explícito e nova entrada volta à
     await expect(
       page.getByText("Olá, vamos cuidar deste novo atendimento.", { exact: true }).first(),
     ).toBeVisible();
+    // Depois do "Assumir" o painel voltou à aba padrão (Resumo) — medido no CI
+    // do #5792: o bloco de demandas ficou numa aba inativa e `boundingBox` de
+    // bloco escondido é `null`, o que derrubou a prova de largura sem que nada
+    // tivesse encolhido. Reabrir a aba é o gesto que a pessoa faz para reler.
+    await abrirAbaDoBloco(page, "demandas");
     const box = await page.getByTestId("inbox-demandas").boundingBox();
     expect(box?.width).toBeGreaterThan(150);
     await page.screenshot({ path: `${evidence}/task4-reaberto-respondido.png`, fullPage: true });
@@ -298,9 +313,8 @@ test("fechar canal preserva demanda, desfecho explícito e nova entrada volta à
     await page.screenshot({ path: `${evidence}/task4-caso-obsoleto-aviso.png`, fullPage: true });
     await abrirConversa(page, conversation);
     await expect(page.getByTestId("inbox-memoria")).toContainText("Histórico encerrado", PRAZO_DA_RECARGA);
-    const language = await db.auth.admin.updateUserById(user, { user_metadata: { locale: "es" } });
-    if (language.error) throw language.error;
-    await page.reload();
+    // Pela tela: o idioma viaja no cache curto da autorização (#3696), e quem invalida é o `trocarIdioma`.
+    await trocarIdiomaPelaTela(page, "es");
     await expect(page.getByTestId("inbox-memoria")).toContainText("Historial cerrado — sin tareas pendientes", PRAZO_DA_RECARGA);
     await expect(page.getByTestId("inbox-memoria")).toContainText("Resuelto");
     await page.screenshot({ path: `${evidence}/task4-historico-es.png`, fullPage: true });

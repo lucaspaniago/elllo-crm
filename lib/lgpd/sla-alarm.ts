@@ -28,13 +28,19 @@ import * as Sentry from "@sentry/nextjs";
 import { NEUTROS_DE_SAIDA, type MarcaDeSaida } from "@/lib/branding/saida";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { sendEmail } from "@/lib/email/roteador";
+import { botaoDeEmail, estruturaDeEmail } from "@/lib/email/templates/estrutura";
 import { audit } from "@/lib/audit";
 import { env } from "@/lib/env";
 import { valorDaInstalacao } from "@/lib/instalacao/config";
-import { citacaoDaLei, PAIS_PADRAO, perfilDoPais, type PerfilDoPais } from "@/lib/legal/perfil-do-pais";
+import {
+  citacaoDaLei,
+  PAIS_PADRAO,
+  perfilDoPais,
+  type PerfilDoPais,
+} from "@/lib/legal/perfil-do-pais";
 import { traduzir } from "@/lib/i18n/dicionario";
 import { idiomaDoTexto } from "@/lib/i18n/idiomas";
-import { diasAtePrazo, diasDeAtraso, prazoEmBr } from "./sla";
+import { diaDoPrazo, diasAtePrazo, diasDeAtraso, prazoEmBr } from "./sla";
 import type { LgpdRequest } from "./types";
 
 export type AlarmThreshold = "data_request_d5" | "redact_d10";
@@ -76,9 +82,7 @@ export interface TriggerSlaAlarmResult {
 
 const DEDUP_MS = 24 * 60 * 60 * 1_000; // 24 h
 
-export async function triggerSlaAlarm(
-  args: TriggerSlaAlarmArgs,
-): Promise<TriggerSlaAlarmResult> {
+export async function triggerSlaAlarm(args: TriggerSlaAlarmArgs): Promise<TriggerSlaAlarmResult> {
   const { request, threshold, organizationDpoEmail, organizationName, marca } = args;
   const perfil = perfilDoPais(args.country);
   const noBrasil = perfil.codigo === PAIS_PADRAO;
@@ -145,8 +149,7 @@ export async function triggerSlaAlarm(
   // ──────────────────────────────────────────────────────────────────────────
   // 4. Email DPO
   // ──────────────────────────────────────────────────────────────────────────
-  const recipientEmail =
-    organizationDpoEmail || (await valorDaInstalacao("LGPD_DPO_EMAIL")).valor;
+  const recipientEmail = organizationDpoEmail || (await valorDaInstalacao("LGPD_DPO_EMAIL")).valor;
   let emailOk = false;
 
   if (!recipientEmail) {
@@ -213,7 +216,8 @@ export async function triggerSlaAlarm(
       // `toLocaleString` com `timeZone: America/Sao_Paulo` devolvia o dia
       // ANTERIOR (a meia-noite UTC do dia 05 é 21:00 do dia 04 em São Paulo).
       // Ver `prazoEmBr` — e, junto, `diaDoPrazo`.
-      const dueFmt = prazoEmBr(request.due_at) ?? new Date(request.due_at).toISOString().slice(0, 10);
+      const dueFmt =
+        prazoEmBr(request.due_at) ?? new Date(request.due_at).toISOString().slice(0, 10);
 
       // A frase do limiar: no Brasil ela nomeia a lei ("A solicitação LGPD") e
       // fica em duro, byte a byte como sempre foi; fora do Brasil sai pelo
@@ -251,22 +255,22 @@ export async function triggerSlaAlarm(
           : `<p>${t("O prazo vence em {data}.").replace("{data}", `<strong>${dueFmt}</strong>`)}</p>`;
       // O texto puro diz o prazo curto ("Prazo: 20/10/2026."), e não "O prazo
       // vence em" — duas frases que sempre foram diferentes.
-      const notaDePrazoTexto = daysOverdue > 0 ? notaDeAtraso : t("Prazo: {data}.").replace("{data}", dueFmt);
+      const notaDePrazoTexto =
+        daysOverdue > 0 ? notaDeAtraso : t("Prazo: {data}.").replace("{data}", dueFmt);
 
-      const html = `<!doctype html>
-<html lang="${idioma}">
-<body style="font-family:-apple-system,Helvetica,Arial,sans-serif;color:${NEUTROS_DE_SAIDA.texto};line-height:1.5;max-width:560px;margin:0 auto;padding:24px;">
+      const html = estruturaDeEmail(
+        marca,
+        `
   <h2 style="margin:0 0 12px;font-size:18px;">${etiqueta} ${t("Alerta de SLA — Solicitação {id}").replace("{id}", `#${shortId}`)}</h2>
   <p>${t("Olá,")}</p>
   <p>${fraseHtml}</p>
   ${overdueNote}
   <p>${t("Status atual:")} <code>${request.request_type}</code> / <code>${request.status}</code></p>
-  <p style="margin:24px 0;">
-    <a href="${requestUrl}" style="background:${marca.accent};color:${marca.accentFg};padding:10px 18px;border-radius:6px;text-decoration:none;display:inline-block;">${t("Ver solicitação no painel")}</a>
-  </p>
-  <p style="font-size:12px;color:${NEUTROS_DE_SAIDA.suave};">${rodapeHtml}</p>
-</body>
-</html>`;
+  ${botaoDeEmail(marca, t("Ver solicitação no painel"), escapeHtml(requestUrl))}
+  <p style="font-size:12px;color:${NEUTROS_DE_SAIDA.secundario};">${rodapeHtml}</p>
+`,
+        { idioma, preheader: subject },
+      );
 
       // Texto puro não escapa: `&amp;` no corpo de um alarme é ruído.
       const text = `${etiqueta} ${t("Alerta de SLA — Solicitação {id}").replace("{id}", `#${shortId}`)}
@@ -376,7 +380,9 @@ function prazoInternoForaDoBrasil(
   const rgpd = perfil.lei?.nome === "RGPD" && citacaoDaLei(perfil) !== null;
   if (!rgpd) return t("Prazo interno do sistema, mais curto que o prazo legal.");
   if (mesLegalVencido) return t("O prazo do art. 12.º, n.º 3 do RGPD (um mês) venceu.");
-  return t("Prazo interno do sistema, mais curto que o prazo legal (RGPD: um mês, art. 12.º, n.º 3).");
+  return t(
+    "Prazo interno do sistema, mais curto que o prazo legal (RGPD: um mês, art. 12.º, n.º 3).",
+  );
 }
 
 /**
@@ -387,23 +393,53 @@ function prazoInternoForaDoBrasil(
  * de 40 dias o rodapé continuava prometendo um prazo legal à frente.
  *
  * "Um mês" é um MÊS DE CALENDÁRIO, não 30 dias: 31/01 + um mês acaba em 28/02,
- * e não em 03/03 como o estouro de `Date` faria. O instante do dia é o do
- * recebimento — o prazo corre da hora do pedido. `received_at` ausente ou
- * inválido devolve `false`: sem data não se afirma vencimento legal.
+ * e não em 03/03 como o estouro de `Date` faria.
+ *
+ * ─── O último dia VALE ATÉ O FIM DELE ──────────────────────────────────────
+ *
+ * O Regulamento (CEE) n.º 1182/71 conta prazo em meses até o FIM do dia que
+ * corresponde ao dia do evento inicial: pedido recebido em 20/08 às 12h tem o
+ * mês do art. 12.º, n.º 3 até o fim de 20/09. A primeira versão somava um mês ao
+ * INSTANTE (`setUTCMonth` na mesma hora) e anunciava vencimento legal às 12h de
+ * 20/09, com o dia legal ainda correndo — e ao lado de um `due_at` que este
+ * mesmo módulo lê como dia civil que vale até o fim do dia (`diasDeAtraso`).
+ * Eram duas réguas para o mesmo prazo.
+ *
+ * Agora a conta devolve o DIA do último dia legal e quem decide é
+ * `diasDeAtraso`, a mesma âncora dos outros prazos: só o dia civil seguinte
+ * conta como vencido. `received_at` ausente ou inválido devolve `false`: sem
+ * data não se afirma vencimento legal.
  */
 function mesLegalDoPedidoVencido(receivedAt: string | null | undefined, agora: Date): boolean {
-  if (!receivedAt) return false;
+  const ultimoDia = ultimoDiaDoMesLegal(receivedAt);
+  if (ultimoDia === null) return false;
+  // `diasDeAtraso` casa a unidade com a do resto do alarme e a do `due_at`:
+  // dias civis, contados a partir do dia seguinte ao do prazo. Comparar
+  // instantes aqui reintroduziria a hora do recebimento como vencimento.
+  return diasDeAtraso(ultimoDia, agora) > 0;
+}
+
+/**
+ * O DIA (`YYYY-MM-DD`) do último dia do mês legal — o dia em que o prazo do
+ * art. 12.º, n.º 3 ainda vale inteiro. `null` quando `received_at` não é data.
+ *
+ * O eixo é o mesmo do motor de prazo (`lib/lgpd/sla.ts`): dias civis em UTC, e
+ * o prazo vale até o fim do dia guardado. Um mês de calendário que não existe
+ * no mês seguinte é cortado no último dia dele (31/01 → 28/02).
+ */
+function ultimoDiaDoMesLegal(receivedAt: string | null | undefined): string | null {
+  if (!receivedAt) return null;
   const recebidoMs = Date.parse(receivedAt);
-  if (!Number.isFinite(recebidoMs)) return false;
+  if (!Number.isFinite(recebidoMs)) return null;
   const recebido = new Date(recebidoMs);
-  const vencimento = new Date(recebidoMs);
-  vencimento.setUTCMonth(vencimento.getUTCMonth() + 1);
-  if (vencimento.getUTCDate() !== recebido.getUTCDate()) {
+  const ultimo = new Date(recebidoMs);
+  ultimo.setUTCMonth(ultimo.getUTCMonth() + 1);
+  if (ultimo.getUTCDate() !== recebido.getUTCDate()) {
     // O dia não existe no mês seguinte (31/01 → 03/03): o mês legal acaba no
     // ÚLTIMO dia do mês seguinte.
-    vencimento.setUTCDate(0);
+    ultimo.setUTCDate(0);
   }
-  return agora.getTime() > vencimento.getTime();
+  return diaDoPrazo(ultimo);
 }
 
 /**

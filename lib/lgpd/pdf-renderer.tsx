@@ -35,6 +35,7 @@ import { Document, Page, StyleSheet, Text, View, renderToBuffer } from "@react-p
 import React from "react";
 
 import { env } from "@/lib/env";
+import { rotuloDoValorGuardado } from "@/lib/lgpd/documento";
 import { mascaraCpf } from "@/lib/lgpd/mask";
 import {
   COPIA_DO_NUMERO_3,
@@ -340,14 +341,26 @@ export function LgpdExportPdf({ data, unsignedWarning }: Props): React.ReactElem
               <Text style={styles.label}>Telefone:</Text>
               <Text style={styles.value}>{data.contact.phone_number ?? "—"}</Text>
             </View>
+            {/* Endereço da pessoa física (issue #3494): só aparece quando há, como na ficha. */}
+            {enderecoDoContato(data.contact) ? (
+              <View style={styles.row}>
+                <Text style={styles.label}>Endereço:</Text>
+                <Text style={styles.value}>{enderecoDoContato(data.contact)}</Text>
+              </View>
+            ) : null}
             <View style={styles.row}>
               {/* O valor "informado na conversa" vem só da pergunta de roteiro
                   do tipo `cpf`, validada como CPF (`lib/lgpd/campos-personalizados.ts`):
-                  é sempre CPF, mesmo numa organização de fora do Brasil. */}
+                  é sempre CPF, mesmo numa organização de fora do Brasil.
+                  Já o valor GUARDADO vem da coluna `cpf_encrypted`, que não
+                  registra o tipo do documento: em Portugal, onde o país rotula
+                  o documento de "NIF", ele sai como "NIF ou CPF" (#2347). */}
               <Text style={styles.label}>
-                {data.contact.cpf_present || !data.contact.cpf_informado_na_conversa
-                  ? data.documento_rotulo
-                  : "CPF"}:
+                {data.contact.cpf_present
+                  ? rotuloDoValorGuardado(data.documento_rotulo)
+                  : data.contact.cpf_informado_na_conversa
+                    ? "CPF"
+                    : data.documento_rotulo}:
               </Text>
               <Text style={styles.value}>
                 {data.contact.cpf_present
@@ -675,6 +688,10 @@ export function LgpdExportPdf({ data, unsignedWarning }: Props): React.ReactElem
       </Page>
     </Document>
   );
+}
+
+function enderecoDoContato(c: NonNullable<ExportPayload["contact"]>): string {
+  return [c.street, c.number, c.complement, c.district, c.city, c.state, c.zip_code].filter(Boolean).join(", ");
 }
 
 export async function renderLgpdPdf(

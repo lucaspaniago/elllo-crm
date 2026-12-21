@@ -49,6 +49,7 @@ import {
 } from "@/lib/webhooks/formulario";
 import { useT } from "@/hooks/i18n/useT";
 import { WebhookFormFieldsEditor } from "./WebhookFormFieldsEditor";
+import { LeadAdsDaMeta } from "./LeadAdsDaMeta";
 
 interface Props {
   source: WebhookSourceRow;
@@ -134,8 +135,18 @@ export function SourceDetail({ source, open, onOpenChange }: Props) {
     atualizacaoDeCard?.id === source.id
       ? atualizacaoDeCard.ativa
       : source.update_existing_lead_on_capture;
+  /**
+   * A opção do #3101, com o mesmo cuidado de estado das irmãs: a resposta do
+   * PATCH é o dado mais fresco que esta tela alcança (`source` é snapshot), e o
+   * id junto evita pintar o estado de uma fonte no painel de outra.
+   */
+  const [reusoDoCardAberto, setReusoDoCardAberto] = React.useState<{ id: string; ativa: boolean } | null>(null);
+  const reusaCardAberto =
+    reusoDoCardAberto?.id === source.id
+      ? reusoDoCardAberto.ativa
+      : source.reuse_open_lead_on_capture;
   const [testing, setTesting] = React.useState(false);
-  const [testOk, setTestOk] = React.useState(false);
+  const [testLeadId, setTestLeadId] = React.useState<string | null>(null);
   const [formFields, setFormFields] = React.useState<WebhookFormField[]>(source.form_fields ?? []);
   const [savedFormFields, setSavedFormFields] = React.useState<WebhookFormField[]>(source.form_fields ?? []);
   const sourceIdDosCampos = React.useRef(source.id);
@@ -237,7 +248,7 @@ export function SourceDetail({ source, open, onOpenChange }: Props) {
 
   const sendTestLead = async () => {
     setTesting(true);
-    setTestOk(false);
+    setTestLeadId(null);
     try {
       // URL relativa de propósito: o teste bate no host que está servindo a
       // página, mesmo que NEXT_PUBLIC_APP_URL (usada na URL exibida p/ forms
@@ -262,7 +273,9 @@ export function SourceDetail({ source, open, onOpenChange }: Props) {
         return;
       }
       toast.success(t("Funcionou! Um lead de teste entrou no seu funil."));
-      setTestOk(true);
+      const result = (await res.json().catch(() => null)) as { data?: { lead_id?: unknown } } | null;
+      const leadId = result?.data?.lead_id;
+      if (typeof leadId === "string" && leadId.length > 0) setTestLeadId(leadId);
       void refetchEvents();
     } catch {
       toast.error(t("Não conseguimos falar com o endereço. Confira sua internet e tente de novo."));
@@ -368,9 +381,10 @@ export function SourceDetail({ source, open, onOpenChange }: Props) {
                 type="button"
                 variant="secondary"
                 size="icon"
+                aria-label={t("Copiar endereço")}
                 onClick={() => copy(url, t("Endereço copiado."), t)}
               >
-                <Copy />
+                <Copy aria-hidden />
               </Button>
             </div>
           </section>
@@ -417,6 +431,28 @@ export function SourceDetail({ source, open, onOpenChange }: Props) {
               {t("Configure a assinatura da fonte antes de deixar a integração atualizar o card. Para remover a assinatura, desligue primeiro a atualização pelo external_id.")}
             </p>}
           </section>
+
+          <section className="space-y-2 rounded-sm border border-border p-3">
+            <div className="flex items-center justify-between gap-3">
+              <label htmlFor="reuse-open-lead-on-capture" className="block text-sm font-medium text-text">
+                {t("Reaproveitar o card aberto do contato")}
+              </label>
+              <Switch id="reuse-open-lead-on-capture" checked={Boolean(reusaCardAberto)}
+                disabled={!podeGerirWebhooks || update.isPending || (!temAssinatura && !reusaCardAberto)}
+                onCheckedChange={(ativa) => update.mutate(
+                  { id: source.id, reuse_open_lead_on_capture: ativa },
+                  { onSuccess: (res) => setReusoDoCardAberto({ id: source.id, ativa: res.data.reuse_open_lead_on_capture }) },
+                )} />
+            </div>
+            <p className="text-sm text-muted-foreground">
+              {t("Só para fontes com assinatura: ligado, um envio de quem já tem card aberto neste funil atualiza esse card — os campos novos e a etapa da fonte, sempre para a frente — em vez de abrir um segundo card. Desligado, o padrão, cada envio continua virando um card novo.")}
+            </p>
+            {!temAssinatura && <p className="text-sm text-muted-foreground">
+              {t("Configure a assinatura da fonte antes de reaproveitar o card aberto do contato. Para remover a assinatura, desligue primeiro o reaproveitamento do card aberto.")}
+            </p>}
+          </section>
+
+          <LeadAdsDaMeta source={source} />
 
           <section className="space-y-2">
             <p className="text-sm font-medium text-text">{t("Personalizar perguntas do formulário")}</p>
@@ -508,9 +544,9 @@ export function SourceDetail({ source, open, onOpenChange }: Props) {
                 {t("Com assinatura ativa, teste a partir do sistema que envia os dados.")}
               </p>
             ) : null}
-            {testOk ? (
+            {testLeadId ? (
               <p className="text-sm">
-                <Link href="/app/kanban" className="text-accent underline underline-offset-4">
+                <Link href={`/app/leads/${encodeURIComponent(testLeadId)}`} className="text-accent underline underline-offset-4">
                   {t("Ver no Kanban")}
                 </Link>
               </p>
@@ -552,12 +588,13 @@ export function SourceDetail({ source, open, onOpenChange }: Props) {
                     type="button"
                     variant="secondary"
                     size="icon"
+                    aria-label={t("Copiar segredo")}
                     onClick={() => copy(secretRevelado, t("Segredo copiado."), t)}
                   >
-                    <Copy />
+                    <Copy aria-hidden />
                   </Button>
                 </div>
-                <p className="text-xs text-error">
+                <p className="text-xs text-error-fg">
                   {t("Guarde agora. Ele não será mostrado de novo.")}
                 </p>
               </div>
@@ -656,7 +693,7 @@ export function SourceDetail({ source, open, onOpenChange }: Props) {
                       {relativeReceivedAt(ev.created_at, localeDaData)}
                     </span>
                     {ev.valid_signature === false ? (
-                      <span className="text-xs text-error">{t("assinatura inválida")}</span>
+                      <span className="text-xs text-error-fg">{t("assinatura inválida")}</span>
                     ) : null}
                   </li>
                 ))}

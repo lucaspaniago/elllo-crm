@@ -550,6 +550,62 @@ describe("POST /api/v1/webhooks/in/[token] (Task 6)", () => {
     // si (insertErr.code === "23505") fica sem cobertura direta de teste.
   });
 
+  it("caso 8 — só nome e e-mail: cria o contato (sem telefone) e liga o card a ele (#3719)", async () => {
+    // O bloco de contato da rota existia só dentro de `if (mapped.phone)`. Um
+    // formulário de isca — material, newsletter, e-book — mandava nome e e-mail,
+    // o card entrava no funil com `contact_id = null` e a pessoa não aparecia em
+    // Contatos.
+    const email = "isca.sem.telefone@example.com";
+    const res = await POST(jsonReq(TOKEN_JSON, { nome: "Isca Sem Telefone", email }), reqCtx(TOKEN_JSON));
+    expect(res.status).toBe(200);
+    const leadId = ((await res.json()) as { data: { lead_id: string } }).data.lead_id;
+
+    const lead = rows(`select * from public.crm_leads where id = '${leadId}'`)[0]!;
+    expect(lead.contact_id, "o card nasceu sem contato").not.toBeNull();
+
+    const contato = rows(`select * from public.contacts where id = '${lead.contact_id}'`)[0]!;
+    expect(contato.organization_id).toBe(GOV_ORG);
+    expect(contato.name).toBe("Isca Sem Telefone");
+    expect(contato.email_normalized).toBe(email);
+    expect(contato.phone_number).toBeNull();
+    expect(contato.source).toBe("webhook");
+  });
+
+  it("caso 9 — telefone que chega DEPOIS com o mesmo e-mail: completa o contato e emite contact.phone_added (#3719)", async () => {
+    // O defeito mais caro: o INSERT colidia em `uniq_contacts_org_email`, o
+    // vencedor era achado pelo e-mail e o telefone do envio era DESCARTADO — o
+    // card ficava num contato sem número e o WhatsApp parava para esse lead.
+    const email = "completa.telefone@example.com";
+    const telefone = "+5511977770042";
+    const preexistente = "dddddddd-8888-4000-8000-000000000001";
+    sql(`
+      insert into public.contacts (id, organization_id, name, email, source)
+      values ('${preexistente}', '${GOV_ORG}', 'Completa Telefone', '${email}', 'manual')
+      on conflict do nothing;
+    `);
+
+    const res = await POST(
+      jsonReq(TOKEN_JSON, { nome: "Completa Telefone", email, telefone }),
+      reqCtx(TOKEN_JSON),
+    );
+    expect(res.status).toBe(200);
+    const leadId = ((await res.json()) as { data: { lead_id: string } }).data.lead_id;
+
+    const lead = rows(`select * from public.crm_leads where id = '${leadId}'`)[0]!;
+    expect(lead.contact_id, "criou um segundo contato em vez de completar o existente").toBe(preexistente);
+
+    const contato = rows(`select * from public.contacts where id = '${preexistente}'`)[0]!;
+    expect(contato.phone_number, "o telefone do envio foi descartado").toBe(telefone);
+
+    // A transição que as regras com o gatilho esperam — emitida DEPOIS da
+    // gravação, com o número já no contato.
+    const eventos = rows(
+      `select * from public.event_log where event_type = 'contact.phone_added' and entity_id = '${preexistente}'`,
+    );
+    expect(eventos.length, "a transição não foi anunciada").toBe(1);
+    expect((eventos[0]!.payload as Record<string, unknown>).phone_number).toBe(telefone);
+  });
+
   // ponytail: rate limit cai no fallback in-memory sem Upstash (sem env
   // configurada no vitest.db.config.ts) — esse fallback já é coberto por
   // unit test em lib/ai/dispatcher/rate-limit.ts. Provar o 429 aqui exigiria
@@ -686,6 +742,78 @@ describe("POST /api/v1/webhooks/in/[token] — Respondi (payload aninhado, achad
       .consent as { marketing: { granted_at: string | null; declined_at?: string | null } };
     expect(depois.marketing.declined_at).toBeTruthy();
     expect(depois.marketing.granted_at).toBeNull();
+  });
+
+  it("caso 3d — a recusa do atendimento automatizado registrada pelo titular permanece quando um envio posterior regrava o consentimento", async () => {
+    // A regra: regravar o consentimento de marketing não remove a recusa de
+    // `automated_service`. O envio seguinte só afirma `marketing`, e é só
+    // `marketing` que muda. A recusa entra no formato que
+    // `fn_authorize_ai_form_capture` grava (declined_at + source).
+    const telefone = "55 15988880041";
+    const email = "maria.exemplo+0041@example.com";
+
+    const primeiro = respondiPayload("resp-int-auto-0041-a", telefone, email);
+    const r1 = await POST(jsonReq(TOKEN_RESPONDI, primeiro), reqCtx(TOKEN_RESPONDI));
+    expect(r1.status).toBe(200);
+    const lead1 = ((await r1.json()) as { data: { lead_id: string } }).data.lead_id;
+    const contactId = rows(`select contact_id from public.crm_leads where id = '${lead1}'`)[0]!
+      .contact_id as string;
+
+    sql(
+      `update public.contacts set force_human = true, consent = jsonb_set(consent, '{automated_service}', '{"declined_at":"2026-12-17T12:00:00Z","source":"formulario:teste"}'::jsonb) where id = '${contactId}'`,
+    );
+
+    // Segundo envio do MESMO contato, agora recusando o marketing: a regravação acontece de verdade.
+    const segundo = respondiPayload("resp-int-auto-0041-b", telefone, email, (p) => {
+      const respondent = p.respondent as Record<string, unknown>;
+      const rawAnswers = respondent.raw_answers as Array<Record<string, unknown>>;
+      const legaltext = rawAnswers.find(
+        (r) => (r.question as Record<string, unknown>).question_type === "legaltext",
+      )!;
+      legaltext.answer = "no";
+      (respondent.answers as Record<string, unknown>)["Autorização de contato"] = "Não aceito";
+    });
+    const r2 = await POST(jsonReq(TOKEN_RESPONDI, segundo), reqCtx(TOKEN_RESPONDI));
+    expect(r2.status).toBe(200);
+
+    const depois = rows(`select consent, force_human from public.contacts where id = '${contactId}'`)[0]!;
+    const consent = depois.consent as {
+      marketing: { declined_at?: string | null };
+      automated_service?: { declined_at?: string; source?: string };
+    };
+    // Controle: o envio regravou o que ele afirma.
+    expect(consent.marketing.declined_at).toBeTruthy();
+    // A regra: a recusa do titular saiu como entrou.
+    expect(consent.automated_service).toEqual({
+      declined_at: "2026-12-17T12:00:00Z",
+      source: "formulario:teste",
+    });
+    expect(depois.force_human).toBe(true);
+  });
+
+  it("caso 3e — CONTROLE: sem recusa do atendimento automatizado, a regravação grava só as 3 finalidades do envio", async () => {
+    const telefone = "55 15988880042";
+    const email = "maria.exemplo+0042@example.com";
+
+    const r1 = await POST(
+      jsonReq(TOKEN_RESPONDI, respondiPayload("resp-int-auto-0042-a", telefone, email)),
+      reqCtx(TOKEN_RESPONDI),
+    );
+    expect(r1.status).toBe(200);
+    const lead1 = ((await r1.json()) as { data: { lead_id: string } }).data.lead_id;
+    const contactId = rows(`select contact_id from public.crm_leads where id = '${lead1}'`)[0]!
+      .contact_id as string;
+
+    const r2 = await POST(
+      jsonReq(TOKEN_RESPONDI, respondiPayload("resp-int-auto-0042-b", telefone, email)),
+      reqCtx(TOKEN_RESPONDI),
+    );
+    expect(r2.status).toBe(200);
+
+    const consent = rows(`select consent from public.contacts where id = '${contactId}'`)[0]!
+      .consent as Record<string, unknown>;
+    expect(Object.keys(consent).sort()).toEqual(["marketing", "profiling", "transactional"]);
+    expect((consent.marketing as { granted_at: string | null }).granted_at).not.toBeNull();
   });
 
   it("caso 3c — formulário SEM a pergunta de autorização: nada é carimbado (ninguém perguntou ≠ disse não)", async () => {
@@ -1260,7 +1388,7 @@ describe("POST /api/v1/webhooks/in/[token] — RD Station (envelope leads[])", (
     expect(lead.external_id).toBe("rdstation:lead:5035999003");
   });
 
-  it("rd 4 — nome + email e SEM telefone em lugar nenhum: ainda cria lead (regra atual)", async () => {
+  it("rd 4 — nome + email e SEM telefone em lugar nenhum: cria o contato só com e-mail e liga o card (#3719)", async () => {
     const payload = rdStationEnvelope({
       eventUuid: "aaaa0004-0000-4000-8000-000000000004",
       leadId: "5035999004",
@@ -1272,7 +1400,16 @@ describe("POST /api/v1/webhooks/in/[token] — RD Station (envelope leads[])", (
     const leadId = ((await res.json()) as { data: { lead_id: string } }).data.lead_id;
     const lead = rows(`select * from public.crm_leads where id = '${leadId}'`)[0]!;
     expect(lead.title).toBe("Maria RD");
-    expect(lead.contact_id).toBeNull(); // sem telefone → contato não é criado (mesma regra do genérico)
+    // A regra ANTIGA era "sem telefone → contato não é criado". A #3719 mudou
+    // isso: o e-mail também identifica contato, então o card nasce com vínculo
+    // mesmo quando o envio não traz número — achando o contato pelo
+    // `email_normalized` ou criando um só com e-mail.
+    expect(lead.contact_id, "o card nasceu sem contato").not.toBeNull();
+    const contato = rows(`select * from public.contacts where id = '${lead.contact_id}'`)[0]!;
+    // O contato pode ser o que um caso ANTERIOR desta suíte já criou para este
+    // e-mail (rd 1 manda o mesmo `maria.rd@example.com`) — o que este caso mede
+    // é o VÍNCULO que antes não existia, não o estado da ficha.
+    expect(contato.email_normalized).toBe("maria.rd@example.com");
   });
 
   it("rd 5 — sem identidade nenhuma (nome/email/telefone ausentes): 400 invalid_request, sem lead", async () => {

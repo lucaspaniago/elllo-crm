@@ -1,6 +1,7 @@
 import { observeServiceOrigin } from "@/lib/atendimento/origem";
 import type { RiskBucket } from "@/lib/leads/risk-radar";
 import {
+  camposComAnexo,
   recusaDeCamposObrigatorios,
   settingsDoFunil,
   validaCamposExigidos,
@@ -78,8 +79,13 @@ export type DestinoDoAgente =
    * ninguém ter afirmado nada sobre esta. É a causa inventada do parágrafo de
    * cima, entrando pela porta do dado velho. Quem arrasta vê o card e decide; o
    * agente não vê o que mudou desde a primeira perda.
+   *
+   * ⚠️ `stageName` entra AQUI e não só no sucesso (issue #3148): o aviso da
+   * Central precisa nomear a etapa do FUNIL do dono ("Perdido"), e este é o ponto
+   * onde o nome é conhecido — `alvo` já veio da leitura de etapas. Sem propagá-lo,
+   * o espelho recusado só teria à mão o passo interno do agente, que é o defeito.
    */
-  | { move: false; motivo: "perda_sem_motivo"; passo: string };
+  | { move: false; motivo: "perda_sem_motivo"; passo: string; stageName: string };
 
 /**
  * Para onde o negócio vai quando o agente avança para `passo`.
@@ -106,7 +112,9 @@ export function resolveDestinoDoAgente(
   // SEM `motivoAtual`: o agente não manda motivo, e o que está na linha é o da
   // perda anterior de um negócio reaberto (ver `perda_sem_motivo` acima).
   const veredito = decideMotivoDaPerda({ etapaDeDestino: alvo });
-  if (!veredito.ok) return { move: false, motivo: "perda_sem_motivo", passo };
+  // O NOME viaja com a recusa (issue #3148): o aviso da Central diz ao dono a
+  // etapa do FUNIL dele, não o passo interno que o agente usou para chegar aqui.
+  if (!veredito.ok) return { move: false, motivo: "perda_sem_motivo", passo, stageName: alvo.name };
   return { move: true, stageId: alvo.id, stageName: alvo.name };
 }
 
@@ -129,11 +137,14 @@ export type { RiskBucket };
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { logger } from "@/lib/logger";
+import type { Actor } from "@/lib/api/handlers/types";
+import { escritaComMarca, marcaDoAssistido } from "@/lib/automation/parada-no-assistido";
 import { emitLeadActivity } from "@/lib/leads/activity-emitter";
 import { registraFalhaDeAtividade } from "@/lib/leads/activity-write-failure";
 import { resolveActiveLeadForContact } from "@/lib/leads/active-lead";
 import { stageChangeReason } from "@/lib/leads/activity-emitter";
 import { podeOperarNoFunil } from "./escopo-de-funil";
+import { lerPosicaoDeEntrada } from "@/lib/leads/posicao-de-entrada";
 
 export interface ResultadoDaSincronizacao {
   moveu: boolean;
@@ -220,6 +231,8 @@ export async function sincronizaEstagioDoAgente(
      * caminho que ainda não foi migrado, em silêncio.
      */
     escopoDeFunis?: readonly string[];
+    /** Ausente/automático preserva o caminho legado; assistido segura as saídas. */
+    operationMode?: "automatic" | "assisted";
   },
 ): Promise<ResultadoDaSincronizacao> {
   // ⚠️ O erro do SELECT É LIDO, e isso não é zelo: o supabase-js NÃO LANÇA em
@@ -305,7 +318,18 @@ export async function sincronizaEstagioDoAgente(
     input.passo,
     lead.stage_id,
   );
-  if (!destino.move) return { moveu: false, motivo: destino.motivo, leadId: lead.id };
+  if (!destino.move) {
+    return {
+      moveu: false,
+      motivo: destino.motivo,
+      leadId: lead.id,
+      // O NOME da etapa do funil viaja com a recusa de PERDA (#3148): o aviso da
+      // Central nomeia o quadro do dono ("Perdido"), nunca o passo interno do
+      // agente. `sem_mapeamento`/`ja_esta_la` não têm etapa de destino (são
+      // warn-only, sem aviso) e por isso não carregam nome.
+      ...(destino.motivo === "perda_sem_motivo" ? { stageName: destino.stageName } : {}),
+    };
+  }
 
   // ── A RÉGUA DE CAMPOS OBRIGATÓRIOS (issue #1536) ────────────────────────────
   //
@@ -321,7 +345,7 @@ export async function sincronizaEstagioDoAgente(
   // transforma em item de inbox acionável. `settingsDoFunil` é fail-open por
   // decisão escrita em `campos-exigidos.ts`: leitura indisponível = nada exigido,
   // como em todo o resto.
-  const settings = await settingsDoFunil(admin, lead.pipeline_id);
+  const settings = await settingsDoFunil(admin, lead.pipeline_id, input.organizationId);
   const etapasCandidatas = (stageRows ?? []) as Array<{
     id: string;
     is_lost?: boolean | null;
@@ -331,6 +355,7 @@ export async function sincronizaEstagioDoAgente(
   const vereditoDeCampos = validaCamposExigidos({
     lead: lead as unknown as Record<string, unknown>,
     settingsDoFunil: settings,
+    camposComAnexo: await camposComAnexo(admin, settings, input.organizationId, lead.id),
     destino: {
       stageId: destino.stageId,
       desfecho: etapaDeDestino?.is_won ? "won" : etapaDeDestino?.is_lost ? "lost" : null,
@@ -342,6 +367,9 @@ export async function sincronizaEstagioDoAgente(
       motivo: "campos_obrigatorios",
       leadId: lead.id,
       detalhe: recusaDeCamposObrigatorios(vereditoDeCampos.faltando, null).mensagem,
+      // O destino JÁ resolvido conhece o nome da etapa do funil (#3148) — o aviso
+      // da Central mostra "Proposta enviada", não o passo interno "negotiating".
+      stageName: destino.stageName,
     };
   }
 
@@ -357,9 +385,16 @@ export async function sincronizaEstagioDoAgente(
     .maybeSingle();
 
   const serviceOrigin = await observeServiceOrigin(admin, input.organizationId, input.contactId);
-  const { data: atualizadas, error } = await admin
+  const posicao = await lerPosicaoDeEntrada(admin, input.organizationId, destino.stageId);
+  const actor: Actor = {
+    type: "webhook_source",
+    id: "agent-stage-sync",
+    ...(input.operationMode === "assisted" ? { operation_mode: "assisted" as const } : {}),
+  };
+  // O cabeçalho também alcança os eventos de ganho/perda emitidos pelo trigger.
+  const escrita = admin
     .from("crm_leads")
-    .update({ stage_id: destino.stageId })
+    .update({ stage_id: destino.stageId, ...(posicao === null ? {} : { position_in_stage: posicao }) })
     .eq("id", lead.id)
     // Trava otimista pelo estágio de ORIGEM: se um humano arrastou o card entre
     // a leitura e a escrita, o agente não atropela a decisão dele.
@@ -369,6 +404,7 @@ export async function sincronizaEstagioDoAgente(
     // um movimento que não aconteceu — história fabricada na timeline do
     // cliente, que é pior que não mover.
     .select("id");
+  const { data: atualizadas, error } = await escritaComMarca(escrita, actor);
   if (error) {
     // ── Rede de segurança (#917) ──────────────────────────────────────────────
     // Com a decisão acima esta linha não dispara no caminho normal — ela existe
@@ -379,7 +415,14 @@ export async function sincronizaEstagioDoAgente(
     // motivo fora do vocabulário do funil) e mantém o rótulo honesto.
     const recusa = recusaDeMotivoDaPerdaPeloBanco(error);
     if (recusa) {
-      return { moveu: false, motivo: "perda_sem_motivo", leadId: lead.id, detalhe: recusa.mensagem };
+      return {
+        moveu: false,
+        motivo: "perda_sem_motivo",
+        leadId: lead.id,
+        detalhe: recusa.mensagem,
+        // Nome da etapa do funil, como nas outras recusas de estado legítimo (#3148).
+        stageName: destino.stageName,
+      };
     }
     return { moveu: false, motivo: "falha_de_escrita", leadId: lead.id, detalhe: error.message };
   }
@@ -399,7 +442,7 @@ export async function sincronizaEstagioDoAgente(
     type: "stage_changed",
     sourceModule: "crm",
     sourceId: lead.id,
-    actor: { type: "webhook_source", id: "agent-stage-sync" },
+    actor,
     reason: stageChangeReason(
       (origem as { name: string } | null)?.name ?? null,
       destino.stageName,
@@ -453,7 +496,10 @@ export async function sincronizaEstagioDoAgente(
     // Quem moveu vai no metadata, como nas rotas — lá é `actor_user_id`, aqui é
     // o assistente. Sem isto, um evento sem ator nenhum se parece com um bug de
     // quem for depurar a regra que ele disparou.
-    p_metadata: { actor_kind: "ai", source: "agent-stage-sync", passo_do_agente: input.passo },
+    p_metadata: {
+      actor_kind: "ai", source: "agent-stage-sync", passo_do_agente: input.passo,
+      ...marcaDoAssistido(actor),
+    },
     p_organization_id: input.organizationId,
   });
   if (erroEvento) {
