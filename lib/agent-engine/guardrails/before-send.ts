@@ -64,6 +64,7 @@ import { loadPromiseTable } from './promise/table';
 import type { PromiseTable } from './promise/table';
 import { renderSemanticPromiseVeto } from './promise/semantic';
 import { decisaoAutoriza, ensinoDePromessaSemCaso } from './voz-da-helo';
+import { simAutoriza, type SimDoDono } from './sim-do-dono';
 import type { PromiseClassification } from './promise/semantic';
 import {
   bodyContainsDisclosure,
@@ -398,6 +399,8 @@ export interface GateContext {
    * compra e pagamento, nunca. Ausente = o de sempre.
    */
   decisaoDoDono?: string;
+  /** Fork elllo (sim1): o dia e a hora da pergunta do caso que o "sim" do dono aceitou (`./sim-do-dono.ts`). */
+  simDoDono?: SimDoDono;
   /**
    * Arma o `clinicalClaimGate` (diagnóstico, prescrição, promessa de resultado,
    * afirmação de câncer — `./afirmacao-clinica.ts`). Ausente = DESARMADO, pelas DUAS
@@ -716,6 +719,10 @@ export const semanticPromiseGate: Gate = {
     if (ctx.semanticPromise === null || !ctx.semanticPromise.isPromise) return { pass: true };
     // Fork elllo (voz2): na volta do caso, repetir a decisão do dono não é promessa nova.
     if (ctx.decisaoDoDono !== undefined && decisaoAutoriza(ctx.semanticPromise.suspectPhrase, ctx.decisaoDoDono)) {
+      return { pass: true };
+    }
+    // Fork elllo (sim1): "sim" não repete a data; ela está na pergunta que ele respondeu.
+    if (ctx.simDoDono !== undefined && simAutoriza(ctx.semanticPromise.suspectPhrase, ctx.body, ctx.simDoDono, ctx.now)) {
       return { pass: true };
     }
     return {
@@ -1827,6 +1834,8 @@ export interface RunBeforeSendArgs {
   /** Fork elllo (voz2): ver `GateContext.vozDaHelo` e `GateContext.decisaoDoDono`. */
   vozDaHelo?: boolean;
   decisaoDoDono?: string;
+  /** Fork elllo (sim1): ver `GateContext.simDoDono`. */
+  simDoDono?: SimDoDono;
   /**
    * Arma o `clinicalClaimGate` — ver `GateContext.clinicalClaimEnforced`. Ausente
    * (default) = no-op. O turno do agente passa a escolha da organização
@@ -2276,6 +2285,7 @@ export async function runBeforeSend(args: RunBeforeSendArgs): Promise<BeforeSend
       ...(args.trechosDoLucas !== undefined ? { trechosDoLucas: args.trechosDoLucas } : {}),
       ...(args.vozDaHelo === true ? { vozDaHelo: true } : {}),
       ...(args.decisaoDoDono !== undefined && args.decisaoDoDono !== '' ? { decisaoDoDono: args.decisaoDoDono } : {}),
+      ...(args.simDoDono !== undefined ? { simDoDono: args.simDoDono } : {}),
       clinicalClaimEnforced: args.enforceClinicalClaim ?? false,
       commercialRestrictionEnforced: restricaoComercial,
       ...(args.agenda !== undefined ? { agenda: args.agenda } : {}),

@@ -27,6 +27,7 @@ import { ritualBlocks, runAgentTurn, type InboundTurnDeps, type LeadCheckpointRo
 import { sondarEMissaoLigado } from './abertura/recados-abertos';
 import { pausaComCaso } from '@/lib/escalacao/passagem-vira-caso';
 import { soltarPausaDoCaso } from './pausa-com-caso';
+import type { PerguntaDoCaso } from '../guardrails/sim-do-dono';
 import type { LeadStateRow } from './lead-state';
 
 /**
@@ -108,6 +109,27 @@ async function resolveCaseConversation(
     return { ok: false, motivo: `a conversa do caso #${casoCurto} não tem número associado` };
   }
   return { ok: true, conversationId: row.conversation_id, channelSessionId: row.channel_session_id };
+}
+
+/**
+ * Fork elllo (sim1): a pergunta DESTE caso, que o "sim" curto do dono respondeu. `null` quando não há o texto que
+ * ele leu, ou quando algo entrou no caso depois dele (dado do cliente, nota, outra resposta): aí o "sim" pode ser
+ * a outra coisa. Falha de leitura = `null`: a trava fica como estava, e o turno segue.
+ */
+export async function lerPerguntaDoCaso(db: Pick<pg.Pool, 'query'>, tenantId: string, caseId: string): Promise<PerguntaDoCaso | null> {
+  const { rows } = await db.query<{ aviso: string | null; title: string; summary: string; created_at: Date; mudou: boolean }>(
+    `select ac.context_snapshot->>'aviso_ao_dono' as aviso, ac.title, ac.summary, ac.created_at,
+            exists (select 1 from agent_case_events e
+                     where e.organization_id = ac.organization_id and e.case_id = ac.id
+                       and (e.kind in ('lead_asked', 'lead_provided', 'lead_unresponsive', 'agent_noted')
+                            or (e.kind = 'human_replied' and e.human_action is distinct from 'resolved'))) as mudou
+       from agent_cases ac
+      where ac.organization_id = $1 and ac.id = $2`,
+    [tenantId, caseId],
+  );
+  const c = rows[0];
+  if (c === undefined || !c.aviso || c.mudou) return null;
+  return { aviso: c.aviso, assunto: `${c.title} ${c.summary}`, abertoEm: new Date(c.created_at) };
 }
 
 /**
@@ -215,11 +237,21 @@ export function createCaseReplyTurnHandler(deps: InboundTurnDeps) {
     // `disporJobAposFalha` é a porta única — aviso na Central, nota no caso e
     // cancelamento com o lease original (#5336).
     const naVozDaHelo = sondarEMissaoLigado(tenantId);
+    const perguntaDoCaso =
+      naVozDaHelo && action === 'resolved' && payload.body
+        ? await lerPerguntaDoCaso(pool, tenantId, payload.case_id).catch((err: unknown) => {
+            runLog.warn('pergunta do caso não lida (a trava de promessa fica como estava)', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return null;
+          })
+        : null;
     await runAgentTurn(deps, job, pool, ctx, {
       channelSessionId: caseConversation.channelSessionId,
       conversationId: caseConversation.conversationId,
       // Fork elllo (voz2): a nota do dono no caso concluído vira autorização do que ela repete.
       ...(naVozDaHelo && action === 'resolved' && payload.body ? { decisaoDoDono: payload.body } : {}),
+      ...(perguntaDoCaso !== null ? { perguntaDoCaso } : {}),
       buildOpening: ({ previous, leadState, context, notesIndexBlock, projeta }) =>
         buildCaseReplyOpeningMessage(action, payload.case_id, payload.body, previous, leadState, context, notesIndexBlock, projeta, naVozDaHelo),
     });

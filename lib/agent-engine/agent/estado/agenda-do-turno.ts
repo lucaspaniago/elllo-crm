@@ -54,6 +54,8 @@ export function criarAgendaDoTurno(args: {
    * como do contato (o dono autorizou repetir). Ausente = o turno de sempre.
    */
   decisaoDoDono?: string;
+  /** Fork elllo (sim1): o instante da pergunta do caso que o "sim" do dono aceitou. */
+  instanteDoSim?: string | null;
   /** Fork elllo (voz2): a saída vai na voz da Helô (forma das travas). */
   saidaNaVozDaHelo?: boolean;
 }): AgendaDoTurno {
@@ -114,6 +116,7 @@ export function criarAgendaDoTurno(args: {
           : horariosCitados(args.decisaoDoDono, new Date(), fuso ?? 'America/Sao_Paulo').map((c) =>
               new Date(c.instante).toISOString(),
             )),
+        ...(args.instanteDoSim ? [args.instanteDoSim] : []),
       ],
       marcouNesteTurno: marcou,
       vetosAnteriores: vetos,

@@ -15,7 +15,7 @@
  */
 
 /** Compra, pagamento e dinheiro: a decisão do dono nunca libera promessa disso pela fala. */
-const DINHEIRO = /compr|pag(a|o|ar|amento|uei|ou)|\bpix\b|transfer|boleto|dep[oó]sit|r\$|reais|\bvalor|pre[çc]o|desconto|cobr|parcel/i;
+export const DINHEIRO = /compr|pag(a|o|ar|amento|uei|ou)|\bpix\b|transfer|boleto|dep[oó]sit|r\$|reais|\bvalor|pre[çc]o|desconto|cobr|parcel/i;
 
 const VAZIAS = new Set([
   'que', 'para', 'pra', 'com', 'como', 'uma', 'umas', 'uns', 'dos', 'das', 'nos', 'nas', 'pelo', 'pela', 'pelos',
@@ -24,7 +24,7 @@ const VAZIAS = new Set([
   'hora', 'horas', 'então', 'entao', 'também', 'tambem', 'muito', 'mais', 'sim', 'não', 'nao', 'tudo', 'certo',
 ]);
 
-function semAcento(t: string): string {
+export function semAcento(t: string): string {
   return t.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 }
 
@@ -33,7 +33,7 @@ function numeros(t: string): string[] {
 }
 
 /** Raiz curta (5 letras) das palavras de conteúdo: "confirmou" e "confirme" se encontram. */
-function raizes(t: string): Set<string> {
+export function raizes(t: string): Set<string> {
   return new Set(
     semAcento(t)
       .split(/[^a-z]+/)

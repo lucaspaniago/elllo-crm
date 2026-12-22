@@ -431,6 +431,7 @@ import type { DependenciasDoPonto } from '@/lib/ai/decisao/ponto';
 import { fatosDaOrganizacao } from './fatos-da-organizacao';
 import { traduzir } from '@/lib/i18n/dicionario';
 import { fusoDaOrganizacao } from './fuso-da-org';
+import { instanteDoSim, lerSimDoDono, type PerguntaDoCaso } from '../guardrails/sim-do-dono';
 import { blocoDoFeriado, lerFeriadoDoTurno } from './feriado-nacional';
 import { blocosNoIdioma, conjuncaoDeFerramentas, diretivaDeIdioma, falaDoMotor, ferramentasNoIdioma } from './idioma-do-turno';
 import type { Idioma } from './idioma-do-turno';
@@ -2452,6 +2453,8 @@ export interface AgentTurnInput {
    * e a promessa que só a repete passa no semântico — ver `guardrails/voz-da-helo.ts`.
    */
   decisaoDoDono?: string;
+  /** Fork elllo (sim1): a pergunta do MESMO caso, que completa um "sim" curto — ver `guardrails/sim-do-dono.ts`. */
+  perguntaDoCaso?: PerguntaDoCaso;
   /**
    * A apresentação do catálogo retomada no início do job foi vetada por um gate
    * de envio: o turno segue pelo modelo, sem a ferramenta, e as mensagens dela
@@ -4782,6 +4785,11 @@ async function executarTurnoDoAgente(
   // Os dois entram na agenda do turno (`estado/agenda-do-turno.ts`), que os devolve na foto.
   const vozDaHelo = sondarEMissaoLigado(tenantId);
   const decisaoDoDono = vozDaHelo && input.decisaoDoDono ? input.decisaoDoDono : undefined;
+  // Fork elllo (sim1): o "sim" curto vale para o dia e a hora da pergunta do mesmo caso.
+  const simDoDono =
+    decisaoDoDono !== undefined && input.perguntaDoCaso !== undefined
+      ? (lerSimDoDono(decisaoDoDono, input.perguntaDoCaso, deps.clock?.() ?? new Date(), fusoDaOrg) ?? undefined)
+      : undefined;
   const agendaDoTurno = criarAgendaDoTurno({
     pool,
     tenantId,
@@ -4789,6 +4797,7 @@ async function executarTurnoDoAgente(
     ativo: agentConfig !== null && temFerramentaDeAgenda(agentConfig.toolIds),
     log: runLog,
     ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
+    ...(simDoDono !== undefined ? { instanteDoSim: instanteDoSim(simDoDono) } : {}),
     ...(vozDaHelo ? { saidaNaVozDaHelo: true } : {}),
   });
   // ── O PREDICADO ÚNICO DO EFEITO (#3333) ────────────────────────────────────────────────
@@ -6001,6 +6010,7 @@ async function executarTurnoDoAgente(
             ...(await travasDoCorpoDoModelo()),
             ...(vozDaHelo ? { vozDaHelo: true } : {}),
             ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
+            ...(simDoDono !== undefined ? { simDoDono } : {}),
             followup: {
               disponivel: rawTools.schedule_followup !== undefined,
               agendadoNesteTurno: estadoDoTurno.followupAgendadoNesteTurno,
@@ -7552,6 +7562,7 @@ async function executarTurnoDoAgente(
               horariosDaAgenda: agendaDoTurno.paraOEnvio(),
               ...(vozDaHelo ? { vozDaHelo: true } : {}),
               ...(decisaoDoDono !== undefined ? { decisaoDoDono } : {}),
+              ...(simDoDono !== undefined ? { simDoDono } : {}),
               // Síncrono: sem a leitura das enviadas fora da janela — o Testar pode mostrar
               // um veto que a produção resolveria com elas.
               lastroComercial: lastroDoTurno(),
