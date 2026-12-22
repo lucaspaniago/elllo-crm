@@ -382,6 +382,19 @@ Hermes (D0–D3); aqui a ficha é `lead_notes`.
 - **Nunca afrouxa:** nota "só para você", Pix fora do caso, família, agenda do dono, nome da agenda do celular, compra e
   pagamento, vocabulário interno.
 
+### K2 — o "sim" do dono vale para a data e a hora da pergunta do caso (sim1, 22/12/2026)
+
+- **Defeito:** `decisaoAutoriza` compara a frase só com a resposta. "sim" e "pode confirmar" não têm número nem assunto,
+  e a Helô não conseguia repetir o horário aceito (vetos de 03/12 e 11/12). `horario_da_agenda` barrava pelo mesmo motivo.
+- **Conserto** (`guardrails/sim-do-dono.ts`): resposta que é SÓ um sim (lista fechada de palavras) usa o dia e a hora do
+  `aviso_ao_dono` do mesmo caso (`lerPerguntaDoCaso`, em `case-reply-turn.ts`). Dia ou hora escritos na resposta valem no lugar.
+- **Continua barrado:** não, condição, dúvida; pergunta com mais de uma opção, com "ou", ou que propõe recusar ou trocar;
+  caso sem `aviso_ao_dono`, ou com nota ou dado do cliente depois dele; número não entendido; dinheiro, na pergunta ou em
+  qualquer parte da mensagem; outro dia ou outra hora.
+- **Opção:** a mesma `SONDAR_E_MISSAO_ORGS`. **Teste que quebra:** `tests/unit/sim-do-dono.test.ts`.
+- **No rebase:** `simDoDono` em `GateContext`, nos args da cadeia e no `semanticPromiseGate`; `instanteDoSim` em
+  `agenda-do-turno.ts`; `perguntaDoCaso` e as duas passagens em `inbound-turn.ts`; os três `export` em `voz-da-helo.ts`.
+
 ### L — o modo teste do Hermes pelo CRM (26/11/2026)
 
 - **Rota:** `POST /api/v1/hermes/teste` (`app/api/v1/hermes/teste/route.ts`), só por token `dsk_…` com `mcp:write`

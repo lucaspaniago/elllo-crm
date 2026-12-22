@@ -21,7 +21,7 @@ vi.mock("@/lib/agent-engine/agent/inbound-turn", async (importOriginal) => {
 });
 
 import { runAgentTurn, type InboundTurnDeps } from "@/lib/agent-engine/agent/inbound-turn";
-import { createCaseReplyTurnHandler } from "@/lib/agent-engine/agent/case-reply-turn";
+import { createCaseReplyTurnHandler, lerPerguntaDoCaso } from "@/lib/agent-engine/agent/case-reply-turn";
 import type { JobRow } from "@/lib/agent-engine/queue/queue";
 import type { LeadContext } from "@/lib/agent-engine/edge/crm/get-lead-context";
 import type { Logger } from "@/lib/agent-engine/obs/logger";
@@ -230,5 +230,41 @@ describe("case_reply_turn — re-entrada do agente pela resposta do humano", () 
     await expect(handler(job, pool, { workerId: "test-worker" })).resolves.toBeUndefined();
     expect(runAgentTurn).not.toHaveBeenCalled();
     expect(log.entries.some((e) => e.level === "info")).toBe(true);
+  });
+});
+
+/** Fork elllo (sim1): a pergunta que completa o "sim" do dono é a DESTE caso, lida no banco de verdade. */
+describe("lerPerguntaDoCaso — só a pergunta do mesmo caso", () => {
+  const A = "eeeeeeee-2000-4000-8000-000000000001";
+  const B = "eeeeeeee-2000-4000-8000-000000000002";
+  const SEM_AVISO = "eeeeeeee-2000-4000-8000-000000000003";
+  const COM_NOTA = "eeeeeeee-2000-4000-8000-000000000004";
+  const novoCaso = async (id: string, aviso: string | null, eventos: Array<[string, string, string | null]>) => {
+    await pool.query(
+      `insert into agent_cases (id, organization_id, conversation_id, title, summary, blocker, status, closed_at, context_snapshot)
+       values ($1, $2, $3, 'título', 'resumo', 'bloqueio', 'resolved', now(), $4::jsonb) on conflict (id) do nothing`,
+      [id, ORG, CONV, JSON.stringify(aviso === null ? {} : { aviso_ao_dono: aviso })],
+    );
+    for (const [kind, ator, acao] of eventos) {
+      await pool.query(
+        `insert into agent_case_events (organization_id, case_id, kind, actor_kind, human_action) values ($1, $2, $3, $4, $5)`,
+        [ORG, id, kind, ator, acao],
+      );
+    }
+  };
+  const respondido: Array<[string, string, string | null]> = [["opened", "agent", null], ["alert_sent", "system", null], ["human_replied", "human", "resolved"], ["resolved", "human", null]];
+
+  it("dois casos da mesma conversa: cada um devolve a sua; outra organização, nada", async () => {
+    await novoCaso(A, "Dia 16/12 às 9h20 serve?", respondido);
+    await novoCaso(B, "Dia 20/12 às 15h serve?", respondido);
+    expect((await lerPerguntaDoCaso(pool, ORG, A))?.aviso).toBe("Dia 16/12 às 9h20 serve?");
+    expect((await lerPerguntaDoCaso(pool, ORG, B))?.aviso).toBe("Dia 20/12 às 15h serve?");
+    expect(await lerPerguntaDoCaso(pool, "eeeeeeee-0000-4000-8000-0000000000ff", A)).toBeNull();
+  });
+  it("sem o texto que o dono leu, ou com nota depois dele: nada", async () => {
+    await novoCaso(SEM_AVISO, null, respondido);
+    await novoCaso(COM_NOTA, "Dia 16/12 às 9h20 serve?", [...respondido, ["agent_noted", "agent", null]]);
+    expect(await lerPerguntaDoCaso(pool, ORG, SEM_AVISO)).toBeNull();
+    expect(await lerPerguntaDoCaso(pool, ORG, COM_NOTA)).toBeNull();
   });
 });
